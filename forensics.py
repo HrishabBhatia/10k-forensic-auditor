@@ -713,14 +713,33 @@ SECTION_PATTERNS = {
 SECTION_BUDGET = {"risk_factors": 60_000, "mdna": 80_000, "footnotes": 25_000}
 
 
+_XREF_BEFORE = re.compile(r"(?:\b(?:in|see|under|and|to|of|within|also|our|the)\s*|[\"“‘'(])\s*$", re.I)
+
+
+def _is_xref(text: str, start: int, end: int) -> bool:
+    """True for in-sentence references like 'discussed in “Item 1A-Risk Factors”' or
+    'see Item 7A', which match heading patterns but aren't headings."""
+    before = text[max(0, start - 25):start]
+    after = text[end:end + 1]
+    return bool(_XREF_BEFORE.search(before)) or after in ('"', "”", "’", "'", ")")
+
+
 def extract_section(text: str, start_pat: str, end_pat: str) -> tuple[str, tuple[int, int] | None]:
-    """The table of contents also matches the headings, so take the longest
-    start→end span: that's the real section body."""
-    best: tuple[int, int] | None = None
+    """Find the real section body. Three traps: the table of contents repeats every
+    heading (short spans), forward-looking-statement boilerplate cross-references
+    sections in quotes, and MD&A refers ahead to Item 7A. Skip references, then take
+    the longest heading-to-next-heading span."""
     end_re = re.compile(end_pat, re.I)
-    for s in re.finditer(start_pat, text, re.I):
-        e = end_re.search(text, s.end())
-        end = e.start() if e else min(len(text), s.start() + 150_000)
+    starts = list(re.finditer(start_pat, text, re.I))
+    headings = [s for s in starts if not _is_xref(text, s.start(), s.end())] or starts
+    best: tuple[int, int] | None = None
+    for s in headings:
+        end = None
+        for e in end_re.finditer(text, s.end()):
+            if not _is_xref(text, e.start(), e.end()):
+                end = e.start()
+                break
+        end = end if end is not None else min(len(text), s.start() + 150_000)
         if best is None or end - s.start() > best[1] - best[0]:
             best = (s.start(), end)
     if best is None or best[1] - best[0] < 500:

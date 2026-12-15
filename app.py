@@ -452,7 +452,7 @@ with tab_a:
         steps = [last["net_income"], last["da"], -last["capex_used"], -last["wc_investment"]]
         steps = [0 if v != v else v for v in steps]
         wf = go.Figure(go.Waterfall(
-            x=["Net income", "+ D&A", "− CapEx", "− ΔWC", "Owner earnings"],
+            x=["Net income", "+ D&A", "− CapEx", "− ΔWC", "= Owner<br>earnings"],
             measure=["absolute", "relative", "relative", "relative", "total"],
             y=[v / div for v in steps] + [0],
             text=[fx.fmt_money(v, cur) for v in steps] + [fx.fmt_money(sum(steps), cur)],
@@ -460,7 +460,9 @@ with tab_a:
             increasing=dict(marker_color=C["oe"]), decreasing=dict(marker_color=C["red"]),
             totals=dict(marker_color=C["ocf"]), connector=dict(line=dict(color="rgba(255,255,255,.3)")),
         ))
-        st.plotly_chart(style(wf, f"{fy[-1]} bridge: GAAP profit → owner earnings", ytitle), width="stretch")
+        wf_fig = style(wf, f"{fy[-1]} bridge: GAAP profit → owner earnings", ytitle)
+        wf_fig.update_xaxes(tickangle=0)
+        st.plotly_chart(wf_fig, width="stretch")
 
     a_rows = [r for r in fx.TABLE_ROWS if r[1] in
               ("net_income", "da", "capex_used", "wc_investment", "owner_earnings", "ocf", "fcf", "sbc",
