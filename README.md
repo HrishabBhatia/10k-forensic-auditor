@@ -6,6 +6,8 @@ This app answers that in two passes. First it runs hard accounting tests on four
 
 **Live app: [10k-forensic-auditor.streamlit.app](https://10k-forensic-auditor.streamlit.app)**
 
+![Costco audit: verdict, plain-English summary and live valuation](assets/screenshot-verdict.png)
+
 ## What it does
 
 | Module | What you get |
@@ -16,6 +18,10 @@ This app answers that in two passes. First it runs hard accounting tests on four
 | B · Red-Flag Dashboard | Automated pass / watch / red-flag badges for accruals, cash divergence, receivables and inventory bloat, CapEx intensity and owner-earnings conversion, with charts for each |
 | C · 10-K Cross-Examiner | Pulls the latest 10-K from SEC EDGAR (or takes a PDF upload or pasted text), isolates Item 1A and Item 7, and writes a four-part memo **for free, with no API key**: numbers vs narrative, footnote risks, a moat verdict and a 1–10 management candor score, all backed by verbatim quotes. Claude can optionally write the memo instead if you have a key |
 | D · Export | One-click `.md` / `.txt` research memo with the numbers, flags and Claude's analysis |
+
+| Owner earnings vs GAAP profit (Nvidia) | Red-flag dashboard (Nvidia) |
+|---|---|
+| ![Owner earnings chart and GAAP-to-cash bridge](assets/screenshot-owner-earnings.png) | ![Red-flag badges with plain-language explanations](assets/screenshot-red-flags.png) |
 
 ## Two data sources
 
@@ -141,6 +147,9 @@ Everything works free with no keys. `ANTHROPIC_API_KEY` is only for the optional
 - The SEC source derives the working-capital change from the balance sheet (current assets − cash − current liabilities + short-term debt), which can differ a little from the cash flow statement's line.
 - Foreign issuers file a 20-F, not a 10-K, so EDGAR auto-fetch won't find them. Upload or paste instead.
 - Some companies incorporate MD&A by reference to a separate annual report. The app warns you when Item 7 comes back empty.
-- Banks and insurers don't fit these tests: their working capital and "CapEx" mean different things.
+- Banks, insurers, brokers and REITs don't fit these tests because their working capital and "CapEx" mean different things. The app detects them and says so instead of giving a misleading verdict.
+- Loss-making companies get a "Loss-making business" verdict that focuses on cash burn rather than profit quality.
+- ETFs and funds are recognised and explained; the tool audits individual companies.
+- Foreign companies that report in another currency are valued by converting market cap at the live exchange rate.
 
 Educational research tool. Not investment advice.
