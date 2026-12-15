@@ -243,6 +243,10 @@ def detect_flags(
             hits = pair[material]
             worst = excess[material].max()
             level = "red" if (worst >= 3 * materiality or material.sum() >= 2) else "amber"
+            caveat = ""
+            if name == "Receivables" and (hits["rev_growth"] > 0.5).any():
+                caveat = (" Caveat: in hypergrowth, year-end receivables track the last quarter's sales, which run "
+                          "ahead of the full-year total, so check days sales outstanding in the 10-K before concluding.")
             flags.append(Flag(
                 level, "Working capital bloat",
                 f"{name} piling up faster than sales",
@@ -250,7 +254,7 @@ def detect_flags(
                     f"{fy_label(d)}: {name.lower()} {r[col]:+.1%} vs revenue {r['rev_growth']:+.1%} "
                     f"(excess build {excess[d]:.1%} of revenue)"
                     for d, r in hits.iterrows()
-                ) + ". " + why[name],
+                ) + ". " + why[name] + caveat,
             ))
         elif over.any():
             flags.append(Flag(
@@ -281,7 +285,7 @@ def detect_flags(
     elif not ci.empty:
         latest, d = ci.iloc[-1], ci.index[-1]
         steps = ci.diff().dropna()
-        rising = len(ci) >= 3 and bool((steps.iloc[-2:] > 0).all())
+        rising = len(ci) >= 3 and bool((steps.iloc[-2:] > 0).all()) and latest > 0.35
         trend = " and has risen for consecutive years" if rising else ""
         if latest > capex_limit:
             flags.append(Flag(
@@ -344,6 +348,8 @@ def fmt_money(v, cur: str = "$") -> str:
     if v is None or pd.isna(v):
         return "n/a"
     sign, a = ("-" if v < 0 else ""), abs(v)
+    if a >= 1e12:
+        return f"{sign}{cur}{a / 1e12:,.2f}T"
     if a >= 1e9:
         return f"{sign}{cur}{a / 1e9:,.2f}B"
     if a >= 1e6:
@@ -431,9 +437,24 @@ def sec_headers(user_agent: str | None) -> dict:
     return {"User-Agent": user_agent or SEC_DEFAULT_UA, "Accept-Encoding": "gzip, deflate"}
 
 
-def sec_cik(ticker: str, user_agent: str | None = None) -> int:
-    r = requests.get("https://www.sec.gov/files/company_tickers.json", headers=sec_headers(user_agent), timeout=30)
+class SECAccessError(RuntimeError):
+    pass
+
+
+def _sec_get(url: str, user_agent: str | None, timeout: int = 30) -> requests.Response:
+    r = requests.get(url, headers=sec_headers(user_agent), timeout=timeout)
+    if r.status_code == 403:
+        raise SECAccessError(
+            "The SEC refused the request. It requires a real contact email in every request: set "
+            "SEC_USER_AGENT in the app's Secrets (e.g. \"Your Name you@example.com\") or fill in the "
+            "SEC contact field in the sidebar."
+        )
     r.raise_for_status()
+    return r
+
+
+def sec_cik(ticker: str, user_agent: str | None = None) -> int:
+    r = _sec_get("https://www.sec.gov/files/company_tickers.json", user_agent)
     want = ticker.upper().replace(".", "-")
     cik = next((row["cik_str"] for row in r.json().values() if row["ticker"].upper() == want), None)
     if cik is None:
@@ -445,16 +466,14 @@ def edgar_latest_10k(ticker: str, user_agent: str | None = None) -> dict:
     """Latest 10-K for a ticker straight from SEC EDGAR (no API key needed)."""
     headers = sec_headers(user_agent)
     cik = sec_cik(ticker, user_agent)
-    r = requests.get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", headers=headers, timeout=30)
-    r.raise_for_status()
+    r = _sec_get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", user_agent)
     sub = r.json()
     recent = sub["filings"]["recent"]
     for i, form in enumerate(recent["form"]):
         if form == "10-K":
             acc = recent["accessionNumber"][i].replace("-", "")
             url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc}/{recent['primaryDocument'][i]}"
-            doc = requests.get(url, headers=headers, timeout=90)
-            doc.raise_for_status()
+            doc = _sec_get(url, user_agent, timeout=90)
             return {
                 "text": html_to_text(doc.text),
                 "url": url,
@@ -540,9 +559,7 @@ def statements_from_companyfacts(facts: dict):
 
 def sec_statements(ticker: str, user_agent: str | None = None):
     cik = sec_cik(ticker, user_agent)
-    r = requests.get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json",
-                     headers=sec_headers(user_agent), timeout=60)
-    r.raise_for_status()
+    r = _sec_get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json", user_agent, timeout=60)
     facts = r.json()
     inc, bal, cf = statements_from_companyfacts(facts)
     return inc, bal, cf, facts.get("entityName", ticker)

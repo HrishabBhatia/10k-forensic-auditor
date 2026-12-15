@@ -4,7 +4,7 @@ Is a company generating real cash for its shareholders, or do its GAAP earnings 
 
 This app answers that in two passes. First it runs hard accounting tests on four years of financial statements. Then it hands those exact numbers, plus the company's own 10-K text, to Claude and asks it to cross-examine management's story.
 
-**Live app:** _add your Streamlit URL here_
+**Live app: [10k-forensic-auditor.streamlit.app](https://10k-forensic-auditor.streamlit.app)**
 
 ## What it does
 
@@ -86,7 +86,7 @@ Claude is told to quote verbatim and to say so when the filing doesn't support a
 ## Run it locally
 
 ```bash
-git clone https://github.com/<you>/10k-forensic-auditor.git
+git clone https://github.com/HrishabBhatia/10k-forensic-auditor.git
 cd 10k-forensic-auditor
 pip install -r requirements.txt
 cp .streamlit/secrets.toml.example .streamlit/secrets.toml   # then fill in your key + email

@@ -122,6 +122,12 @@ def load_market(ticker: str) -> dict:
                    industry=info.get("industry"), fin_currency=info.get("financialCurrency"))
     except Exception:
         pass
+    if not out.get("name"):
+        try:
+            meta = yf.Ticker(ticker).get_history_metadata()
+            out["name"] = meta.get("longName") or meta.get("shortName")
+        except Exception:
+            pass
     try:
         out["treasury_10y"] = yf.Ticker("^TNX").fast_info.last_price / 100
     except Exception:
@@ -168,7 +174,7 @@ def style(fig: go.Figure, title: str, ytitle: str = "", pct: bool = False, h: in
         template="plotly_dark", height=h,
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
         margin=dict(l=10, r=10, t=50, b=10),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        legend=dict(orientation="h", yanchor="top", y=-0.12, xanchor="left", x=0),
         hovermode="x unified",
     )
     fig.update_yaxes(title=ytitle, gridcolor="rgba(255,255,255,.07)", zerolinecolor="rgba(255,255,255,.25)",
@@ -227,8 +233,9 @@ with st.sidebar:
             or secret("ANTHROPIC_API_KEY")
         if secret("ANTHROPIC_API_KEY"):
             st.caption("✓ The app owner's key is active.")
-        sec_ua = st.text_input("SEC contact (optional)", value=secret("SEC_USER_AGENT"),
-                               help="Name + email sent to the SEC with each request. A default is used if blank.")
+        sec_ua = st.text_input("SEC contact (name + email)", value=secret("SEC_USER_AGENT"),
+                               help="The SEC requires a contact email on every request. The app owner's is used "
+                                    "if set; otherwise enter yours to use EDGAR features.")
         model = st.text_input("Claude model", value=DEFAULT_MODEL)
 
     st.divider()
@@ -296,8 +303,8 @@ k2.metric(f"Owner earnings / NI ({len(m)} yrs)", fx.fmt_pct(cum_ratio))
 k3.metric(f"Accruals ratio {fy[-1]}", fx.fmt_pct(last["accruals_ratio"]),
           "above limit" if last["accruals_ratio"] > accrual_limit else "within limit",
           delta_color="inverse" if last["accruals_ratio"] > accrual_limit else "off")
-k4.metric("Automated checks", f"{n_red} red · {n_amber} amber",
-          f"{len(flags) - n_red - n_amber} pass", delta_color="off")
+k4.metric("Red / amber flags", f"{n_red} / {n_amber}",
+          f"{len(flags) - n_red - n_amber} checks pass", delta_color="off")
 
 if val:
     v1, v2, v3, v4 = st.columns(4)
