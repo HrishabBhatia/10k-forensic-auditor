@@ -30,8 +30,27 @@ _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z“\"(])")
 _WORD = re.compile(r"[A-Za-z][A-Za-z'-]*")
 
 
+_PAGE_FURNITURE = re.compile(r"\b\d{1,3}\s+Table of Contents\b|\bTable of Contents\b")
+_CAPS_PREFIX = re.compile(r"^(?:[A-Z][A-Z&,'\-]+\s+){2,}(?=[A-Z][a-z])")
+_NUM_TOKEN = re.compile(r"^[\$\(]*[\d][\d,.]*[%\)]*$")
+
+
+def _is_table(s: str) -> bool:
+    """Flattened financial tables look like sentences full of bare numbers."""
+    toks = s.split()
+    nums = sum(bool(_NUM_TOKEN.match(t)) for t in toks)
+    return (nums >= 6 and nums / max(len(toks), 1) > 0.18) or s.count("$") >= 4 or \
+        bool(re.search(r"\b(?:19|20)\d\d\s+(?:19|20)\d\d\b", s)) or "following table" in s.lower()
+
+
 def sentences(text: str) -> list[str]:
-    return [s.strip() for s in _SENT_SPLIT.split(text or "") if 40 <= len(s.strip()) <= 900]
+    text = _PAGE_FURNITURE.sub(" ", text or "")
+    out = []
+    for raw in _SENT_SPLIT.split(text):
+        sent = _CAPS_PREFIX.sub("", raw.strip())
+        if 40 <= len(sent) <= 700 and not _is_table(sent):
+            out.append(sent)
+    return out
 
 
 def words(text: str) -> list[str]:
@@ -127,7 +146,9 @@ def numbers_vs_narrative(m: pd.DataFrame, flags: list[Flag], mdna_sents: list[st
         f"{fmt_money(last['net_income'], cur)}, so cash {'beat' if gap >= 0 else 'lagged'} profit by "
         f"{fmt_money(abs(gap), cur)}."
     )
-    cash_talk = _find(mdna_sents, FLAG_TOPICS["Accruals ratio"], limit=1, need_number=True)
+    cause = r"due to|driven by|primarily|result(?:ed|ing)? (?:from|of)|reflect|because|increase|decrease"
+    cash_talk = [x for x in _find(mdna_sents, FLAG_TOPICS["Accruals ratio"], limit=6, need_number=True)
+                 if re.search(cause, x, re.I)] or _find(mdna_sents, FLAG_TOPICS["Accruals ratio"], limit=1)
     if cash_talk:
         lines.append(f"Management's own explanation of cash flow: {_quote(cash_talk[0])}")
     else:
@@ -158,29 +179,39 @@ def numbers_vs_narrative(m: pd.DataFrame, flags: list[Flag], mdna_sents: list[st
 
 RISK_PATTERNS = [
     ("Non-GAAP measures", r"non-gaap|adjusted (?:ebitda|earnings|operating income|net income|eps|free cash flow)", False),
-    ("Purchase obligations and commitments", r"purchase obligations?|unconditional purchase|purchase commitments?", True),
+    ("Purchase obligations and commitments", r"purchase obligations?|unconditional purchase|purchase commitments?", False),
     ("Lease obligations", r"(?:operating|finance) lease (?:liabilities|obligations|commitments)", True),
-    ("Customer or supplier concentration",
-     r"(?:customer|customers|distributor|distributors|supplier)s? (?:accounted|represented) for|"
-     r"\d+(?:\.\d+)?% of (?:our )?(?:total |net )?(?:revenue|sales|net sales)", True),
+    ("Customer concentration",
+     r"(?:customer|customers|distributor|distributors|reseller|resellers|client|clients)\b.{0,80}?"
+     r"(?:accounted|represented|comprised)\s+(?:for\s+)?(?:approximately\s+)?\d", True),
+    ("Supplier dependence",
+     r"(?:single|sole|limited number of)[- ](?:source|supplier|suppliers|manufacturers?|foundr)|"
+     r"depend\w* (?:up)?on (?:a limited number of |third[- ]party )?(?:suppliers|manufacturers|contract manufacturers|foundr)", False),
+    ("Geographic concentration",
+     r"(?:U\.S\.|United States|China|international|Canadian|countr\w+|region\w*|operations)\b.{0,80}?"
+     r"\d+(?:\.\d+)?\s?%.{0,30}of (?:our )?(?:total |net |consolidated )?(?:revenue|sales|net sales)", True),
     ("Off-balance-sheet arrangements", r"off-balance[ -]sheet", False),
-    ("Material weakness in controls", r"material weakness", False),
-    ("Impairments and restructuring", r"impairment (?:charge|of goodwill|loss)|goodwill impairment|restructuring charge", False),
-    ("Legal and tax contingencies", r"(?:litigation|legal proceedings|contingenc|tax dispute|notice of deficiency).{0,120}\$\s?[\d.,]+", True),
+    ("Material weakness in controls",
+     r"(?:identified|disclosed|remediat\w*|have|has|had)\s+(?:a|two|three|certain|the|these)?\s*material weakness|"
+     r"material weakness(?:es)?\s+(?:was|were|has been|have been)\s+identified", False),
+    ("Impairments and restructuring", r"impairment (?:charge|of goodwill|loss)|goodwill impairment|restructuring charge", True),
+    ("Legal and tax contingencies",
+     r"(?:litigation|legal proceedings|contingenc|tax dispute|notice of deficiency|settlement).{0,120}\$\s?[\d.,]+", True),
 ]
+_BOILERPLATE = re.compile(r"risk that a material weakness|no material weakness|not identified any|a material weakness is a "
+                          r"deficiency|could result in a material weakness|if we (?:fail|identify)", re.I)
 
 
 def hidden_risks(sents: list[str]) -> list[str]:
     lines = []
     for name, pat, need_num in RISK_PATTERNS:
-        hits = _find(sents, pat, limit=1, need_number=need_num)
+        pool = [x for x in sents if not _BOILERPLATE.search(x)] if name == "Material weakness in controls" else sents
+        hits = _find(pool, pat, limit=1, need_number=need_num)
         if not hits:
             continue
         s = hits[0]
         if name == "Off-balance-sheet arrangements" and re.search(r"\b(?:no|not have any|do not)\b", s, re.I):
             lines.append(f"**{name}:** the filing says there are none. {_quote(s, 220)}")
-        elif name == "Material weakness in controls" and re.search(r"\bno material weakness|not identified any", s, re.I):
-            lines.append(f"**{name}:** none reported. {_quote(s, 220)}")
         else:
             lines.append(f"**{name}:** {_quote(s)}")
     if not lines:
@@ -213,7 +244,17 @@ def moat(m: pd.DataFrame, all_sents: list[str], risk_sents: list[str]) -> tuple[
             + ("Holding or widening margins while growing is the clearest sign of pricing power."
                if gm_trend >= -0.01 else "Shrinking margins suggest the company is absorbing cost or price pressure.")
         )
-    power = _find(all_sents, POWER, limit=3)
+    neg = re.compile(r"adverse|declin|lower|decrease|negativ|exclud|calculation|defined as|trailing|may not|could|"
+                     r"might|if we|unable|fail|loss of|risk", re.I)
+    cands = [x for x in all_sents if re.search(POWER, x, re.I) and not neg.search(x)]
+    cands.sort(key=lambda x: not re.search(r"\d", x))  # sentences with numbers first, order otherwise kept
+    power, seen = [], set()
+    for x in cands:
+        if x[:80] not in seen:
+            power.append(x)
+            seen.add(x[:80])
+        if len(power) == 3:
+            break
     pressure = _find(risk_sents or all_sents, PRESSURE, limit=2)
     for s in power:
         lines.append(f"Evidence for: {_quote(s, 280)}")
@@ -281,10 +322,10 @@ def candor(mdna: str, mdna_sents: list[str], coverage: float) -> tuple[float, li
                 and re.search(r"increase|decrease|due to|driven by|primarily|because", s, re.I)]
     if concrete:
         best = max(concrete[:200], key=lambda s: len(re.findall(r"\d", s)) - 3 * _hedge_count(s))
-        lines.append(f"Most candid line (specific numbers and a stated cause): {_quote(best)}")
+        lines += [f"**Most candid line** (specific numbers and a stated cause): {_quote(best)}", ""]
     hedgy = sorted(mdna_sents[:400], key=_hedge_count, reverse=True)
     if hedgy and _hedge_count(hedgy[0]) >= 3:
-        lines.append(f"Most hedged line ({_hedge_count(hedgy[0])} hedge words): {_quote(hedgy[0])}")
+        lines += [f"**Most hedged line** ({_hedge_count(hedgy[0])} hedge words): {_quote(hedgy[0])}", ""]
     return score, lines
 
 
