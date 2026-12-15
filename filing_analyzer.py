@@ -155,15 +155,22 @@ def numbers_vs_narrative(m: pd.DataFrame, flags: list[Flag], mdna_sents: list[st
         lines.append("MD&A never gives a numbers-based explanation of operating cash flow, which is unusual.")
 
     concerns = [f for f in flags if f.level in ("red", "amber")]
-    covered = 0
+    covered = 0.0
+    hypo = re.compile(r"\b(?:could|may|might|would|if)\b", re.I)
     for f in concerns:
         topic = _topic_for(f)
         if not topic:
             continue
-        hit = _find(mdna_sents, topic, limit=1)
-        if hit:
+        hits = _find(mdna_sents, topic, limit=8)
+        factual = [h for h in hits if not hypo.search(h)]
+        factual.sort(key=lambda h: not re.search(r"\d", h))
+        if factual:
             covered += 1
-            lines.append(f"Flag “{f.title}”: MD&A does address it. {_quote(hit[0], 260)}")
+            lines.append(f"Flag “{f.title}”: MD&A does address it. {_quote(factual[0], 260)}")
+        elif hits:
+            covered += 0.5
+            lines.append(f"Flag “{f.title}”: MD&A only mentions it as a hypothetical risk, not as something that "
+                         f"happened. {_quote(hits[0], 220)}")
         else:
             lines.append(f"Flag “{f.title}”: **MD&A is silent on it.** The numbers raise the issue and "
                          "management doesn't discuss it.")
@@ -179,8 +186,8 @@ def numbers_vs_narrative(m: pd.DataFrame, flags: list[Flag], mdna_sents: list[st
 
 RISK_PATTERNS = [
     ("Non-GAAP measures", r"non-gaap|adjusted (?:ebitda|earnings|operating income|net income|eps|free cash flow)", False),
-    ("Purchase obligations and commitments", r"purchase obligations?|unconditional purchase|purchase commitments?", False),
-    ("Lease obligations", r"(?:operating|finance) lease (?:liabilities|obligations|commitments)", True),
+    ("Purchase obligations and commitments", r"(?:purchase obligations?|unconditional purchase|purchase commitments?).*\$\s?[\d.,]+|\$\s?[\d.,]+.*(?:purchase obligations?|purchase commitments?)", False),
+    ("Lease obligations", r"(?:operating|finance) lease (?:liabilities|obligations|commitments).*\$\s?[\d.,]+|\$\s?[\d.,]+.*(?:operating|finance) lease (?:liabilities|obligations)", False),
     ("Customer concentration",
      r"(?:customer|customers|distributor|distributors|reseller|resellers|client|clients)\b.{0,80}?"
      r"(?:accounted|represented|comprised)\s+(?:for\s+)?(?:approximately\s+)?\d", True),
@@ -196,7 +203,8 @@ RISK_PATTERNS = [
      r"material weakness(?:es)?\s+(?:was|were|has been|have been)\s+identified", False),
     ("Impairments and restructuring", r"impairment (?:charge|of goodwill|loss)|goodwill impairment|restructuring charge", True),
     ("Legal and tax contingencies",
-     r"(?:litigation|legal proceedings|contingenc|tax dispute|notice of deficiency|settlement).{0,120}\$\s?[\d.,]+", True),
+     r"(?:litigation|lawsuit|class action|legal proceedings|loss contingenc|tax (?:dispute|assessment)|notice of deficiency|"
+     r"internal revenue service|antitrust).{0,160}\$\s?[\d.,]+", True),
 ]
 _BOILERPLATE = re.compile(r"risk that a material weakness|no material weakness|not identified any|a material weakness is a "
                           r"deficiency|could result in a material weakness|if we (?:fail|identify)", re.I)
@@ -205,7 +213,9 @@ _BOILERPLATE = re.compile(r"risk that a material weakness|no material weakness|n
 def hidden_risks(sents: list[str]) -> list[str]:
     lines = []
     for name, pat, need_num in RISK_PATTERNS:
-        pool = [x for x in sents if not _BOILERPLATE.search(x)] if name == "Material weakness in controls" else sents
+        pool = [x for x in sents if not re.search(r"\b(?:refer to|see) Notes?\b", x)]
+        if name == "Material weakness in controls":
+            pool = [x for x in pool if not _BOILERPLATE.search(x)]
         hits = _find(pool, pat, limit=1, need_number=need_num)
         if not hits:
             continue
@@ -224,10 +234,12 @@ def hidden_risks(sents: list[str]) -> list[str]:
 # 3. Moat & pricing power
 # ---------------------------------------------------------------------------
 
-POWER = (r"price increases?|increased? (?:our )?prices|raised (?:our )?prices|pricing (?:power|actions)|"
-         r"(?:membership|subscription) fee increase|increase in (?:the )?(?:membership|annual) fee|renewal rate|"
-         r"retention rate|switching costs?|brand (?:loyalty|strength)|recurring revenue|network effects?|"
-         r"market share|installed base|ecosystem")
+POWER = (r"(?:we|our) (?:raised|increased|implemented|took) (?:our )?(?:prices|pricing|price increases)|"
+         r"higher (?:average )?(?:selling )?prices|higher pricing|pricing power|favorable pricing|pricing initiatives|"
+         r"price/mix|price, product and (?:geographic )?mix|(?:membership|subscription) fee increase|"
+         r"increase in (?:the )?(?:membership|annual|subscription) fees?|renewal rates? (?:was|were|of|remained)|"
+         r"retention rates? (?:was|were|of|remained)|net revenue retention|switching costs?|brand loyalty|"
+         r"recurring revenue|average selling prices? (?:increased|rose|grew)")
 PRESSURE = (r"intense competition|highly competitive|significant competition|pricing pressure|price competition|"
             r"competitive pressure|commoditi|lower prices|reduce (?:our )?prices|price reductions?|margin pressure")
 
@@ -245,7 +257,7 @@ def moat(m: pd.DataFrame, all_sents: list[str], risk_sents: list[str]) -> tuple[
                if gm_trend >= -0.01 else "Shrinking margins suggest the company is absorbing cost or price pressure.")
         )
     neg = re.compile(r"adverse|declin|lower|decrease|negativ|exclud|calculation|defined as|trailing|may not|could|"
-                     r"might|if we|unable|fail|loss of|risk", re.I)
+                     r"might|if we|unable|fail|loss of|risk|competitor", re.I)
     cands = [x for x in all_sents if re.search(POWER, x, re.I) and not neg.search(x)]
     cands.sort(key=lambda x: not re.search(r"\d", x))  # sentences with numbers first, order otherwise kept
     power, seen = [], set()
@@ -262,21 +274,26 @@ def moat(m: pd.DataFrame, all_sents: list[str], risk_sents: list[str]) -> tuple[
         lines.append(f"Evidence against: {_quote(s, 280)}")
 
     pos, neg = len(power), len(pressure)
-    trend_ok = np.isnan(gm_trend) or gm_trend >= -0.01
-    if pos >= 2 and trend_ok and (np.isnan(gm_trend) or gm.iloc[-1] >= 0.10):
-        v = "Wide" if pos >= 3 and not np.isnan(gm_trend) and gm_trend >= 0 else "Narrow"
-    elif pos >= 1 and (np.isnan(gm_trend) or gm_trend >= -0.03):
-        v = "Narrow"
-    elif not np.isnan(gm_trend) and gm_trend < -0.03 and pos == 0:
-        v = "None"
-    else:
-        v = "Unclear"
-    reason = {
-        "Wide": "repeated pricing evidence in the filing and margins that held or rose",
-        "Narrow": "some pricing evidence, but not enough to call it durable",
-        "None": "falling margins and no pricing evidence in the filing",
-        "Unclear": "the filing and the margin data point in different directions",
-    }[v]
+    pts, why = 0.0, []
+    if not np.isnan(gm_trend):
+        t = 3 if gm_trend >= 0.05 else 2 if gm_trend >= 0.02 else 1 if gm_trend >= -0.01 else -1 if gm_trend < -0.03 else 0
+        pts += t
+        why.append(f"margin trend {t:+g}")
+        if gm.iloc[-1] >= 0.40:
+            pts += 1
+            why.append("40%+ gross margin +1")
+    renewals = [float(x) for x in re.findall(r"(?:renewal|retention) rates? (?:was|were|of|remained)[^.%]{0,40}?(\d{2}(?:\.\d)?)%",
+                                             " ".join(all_sents), re.I)]
+    if renewals and max(renewals) >= 85:
+        pts += 1.5
+        why.append(f"{max(renewals):g}% renewal/retention rate +1.5")
+    pts += min(pos, 3)
+    why.append(f"pricing evidence +{min(pos, 3)}")
+    if neg:
+        pts -= 0.5 * min(neg, 2)
+        why.append(f"competitive pressure −{0.5 * min(neg, 2):g}")
+    v = "Wide" if pts >= 3.5 else "Narrow" if pts >= 2 else "None" if pts <= 0 and (np.isnan(gm_trend) or gm_trend < -0.03) else "Unclear"
+    reason = f"{pts:g} points ({', '.join(why)}); 3.5+ is wide, 2+ is narrow"
     lines.append(f"**Verdict: {v}.** Based on {reason}.")
     return lines, v
 

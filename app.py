@@ -449,6 +449,10 @@ with tab_a:
         fig.add_scatter(name="Operating cash flow", x=fy, y=m["ocf"] / div, mode="lines+markers",
                         line=dict(color=C["ocf"], width=2, dash="dot"), hovertemplate="%{y:,.2f}" + unit)
         fig.update_layout(barmode="group", bargap=0.2)
+        top = max([v for v in list(m["net_income"] / div) + list(m["owner_earnings_maint"] / div) +
+                   list(m["ocf"] / div) if v == v] + [0])
+        low = min([v for v in list(m["owner_earnings_total"] / div) if v == v] + [0])
+        fig.update_yaxes(range=[low * 1.15, top * 1.12])
         st.plotly_chart(style(fig, "Reported profit vs cash owners could actually take out", ytitle), width="stretch")
     with right:
         steps = [last["net_income"], last["da"], -last["capex_used"], -last["wc_investment"]]
