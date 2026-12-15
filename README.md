@@ -1,0 +1,121 @@
+# 10-K Forensic & Owner Earnings Auditor
+
+Is a company generating real cash for its shareholders, or do its GAAP earnings and 10-K footnotes hide rising capital needs and business risk?
+
+This app answers that in two passes. First it runs hard accounting tests on four years of financial statements. Then it hands those exact numbers, plus the company's own 10-K text, to Claude and asks it to cross-examine management's story.
+
+**Live app:** _add your Streamlit URL here_
+
+## What it does
+
+| Module | What you get |
+|---|---|
+| Verdict + valuation | One-line verdict (cash-backed / mixed / concerns), live share price, market cap, owner-earnings yield vs the 10-year Treasury, and price / owner earnings |
+| A · Owner Earnings | Buffett's owner earnings vs GAAP net income for 4–10 fiscal years, a waterfall bridging the two for the latest year, and operating cash flow overlaid |
+| B · Red-Flag Dashboard | Automated pass / watch / red-flag badges for accruals, cash divergence, receivables and inventory bloat, CapEx intensity and owner-earnings conversion, with charts for each |
+| C · 10-K Cross-Examiner | Pulls the latest 10-K from SEC EDGAR (or takes a PDF upload or pasted text), isolates Item 1A and Item 7, scans the rest for footnote risks, and has Claude write a four-part memo with a 1–10 management candor score backed by verbatim quotes |
+| D · Export | One-click `.md` / `.txt` research memo with the numbers, flags and Claude's analysis |
+
+## Two data sources
+
+- **Yahoo Finance (live)** via `yfinance`: four fiscal years plus live price, market cap and the 10-year Treasury yield.
+- **SEC EDGAR XBRL**: the numbers exactly as tagged in each 10-K, straight from `data.sec.gov`, going back about 15 years. Restated figures win over originals.
+
+In **Auto** mode the app tries Yahoo first and falls back to the SEC if Yahoo is rate-limiting, which happens on shared cloud servers.
+
+## The formulas
+
+### Owner earnings (Buffett, 1986 Berkshire Hathaway letter)
+
+```
+Owner Earnings = Net Income + Depreciation & Amortization − CapEx − ΔWorking Capital
+```
+
+Buffett's point: GAAP profit isn't what an owner can take out of the business. Depreciation is a non-cash charge, so it goes back in. But the business has to keep spending on plant and equipment, and it has to fund any build-up in receivables and inventory, so those come out.
+
+Two implementation choices worth knowing:
+
+1. **Total CapEx stands in for maintenance CapEx.** Buffett subtracts only the CapEx needed to keep the business where it is. Companies don't report that split, so the app subtracts all of it. Owner earnings therefore read low for companies investing heavily in growth (NVIDIA building capacity, Costco opening warehouses). Treat a low number as a question, not a verdict.
+2. **Sign convention for working capital.** The cash flow statement reports the *cash effect* of working capital, so a build-up shows as a negative number. The app flips it to get the *investment* in working capital and subtracts that. If a company has no working-capital line, the app derives it from the balance sheet (current assets − cash) − (current liabilities − short-term debt) and says so on screen.
+
+### Accruals ratio
+
+```
+Accruals Ratio = (Net Income − Operating Cash Flow) / Total Assets
+```
+
+When net income runs well ahead of operating cash flow, the gap is accruals: revenue booked but not collected, costs deferred, estimates doing the work. Academic work going back to Sloan (1996) found high-accrual companies tend to see earnings fall later. The app flags anything above **5%** (adjustable). Negative is good: cash is ahead of reported profit.
+
+### Working capital bloat
+
+```
+Flag if  Receivables Growth % − Revenue Growth %  > 5 pts
+Flag if  Inventory Growth %   − Revenue Growth %  > 5 pts
+```
+
+Receivables outrunning sales can mean looser credit terms, aggressive revenue recognition or channel stuffing. Inventory outrunning sales can mean demand is softer than management admits.
+
+A growth gap alone over-flags companies whose receivables are tiny. Costco's are about 1% of sales, so +20% receivables growth is noise. The app therefore measures the **excess build**, the increase beyond what revenue growth justifies, and only flags it when that excess is at least **0.5% of revenue**. One material year is amber; two, or one above 1.5% of revenue, is red.
+
+### CapEx intensity
+
+```
+CapEx Intensity = CapEx / Operating Cash Flow
+```
+
+How much of the cash the business generates has to go straight back into it. Under 50% passes; above 50% or rising for consecutive years is a watch item; above 80% (adjustable) is a red flag. If operating cash flow is negative, all CapEx was funded from outside and that's flagged red.
+
+### Owner-earnings yield
+
+```
+Owner-Earnings Yield = Owner Earnings / Market Cap
+```
+
+Buffett frames a stock as a bond with a variable coupon. If the owner-earnings yield sits below the 10-year Treasury yield, an owner earns less today than a risk-free lender, and growth has to close the gap.
+
+## How the 10-K cross-examination works
+
+The full 10-K is too long and too noisy to send whole, so the app slices it first:
+
+- **Item 1A (Risk Factors)** and **Item 7 (MD&A)** are located by heading. Tables of contents match the same headings, so the app takes the longest heading-to-next-heading span, which is always the real section.
+- **Footnote risks** come from a keyword scan of everything else (non-GAAP, purchase obligations, leases, off-balance-sheet, guarantees, customer concentration, material weakness and more). Matches are picked round-robin across keyword types so 300 mentions of "operating lease" can't crowd out a single "material weakness".
+- The computed metrics table and every automated flag go in alongside the text, so Claude argues from the same numbers you see.
+
+Claude is told to quote verbatim and to say so when the filing doesn't support a point. Still, check any quote against the filing before you publish it.
+
+## Run it locally
+
+```bash
+git clone https://github.com/<you>/10k-forensic-auditor.git
+cd 10k-forensic-auditor
+pip install -r requirements.txt
+cp .streamlit/secrets.toml.example .streamlit/secrets.toml   # then fill in your key + email
+streamlit run app.py
+```
+
+## Deploy free on Streamlit Community Cloud
+
+1. Push this folder to a public GitHub repo (`.gitignore` already keeps `secrets.toml` out).
+2. Go to [share.streamlit.io](https://share.streamlit.io), click **Create app**, pick the repo and set the main file to `app.py`.
+3. Optional, under **Advanced settings → Secrets**:
+   ```toml
+   ANTHROPIC_API_KEY = "sk-ant-..."
+   SEC_USER_AGENT = "Your Name your.email@example.com"
+   ```
+4. Deploy.
+
+Modules A, B and D need no keys at all. Module C needs an Anthropic API key (pay-as-you-go; one memo is roughly 40–50k input tokens). If you'd rather not put your own key on a public app, leave `ANTHROPIC_API_KEY` out of secrets and visitors can paste theirs in the sidebar.
+
+## Stack
+
+Python · Streamlit · yfinance · SEC EDGAR (XBRL + full-text filings) · pypdf · BeautifulSoup · Plotly · Claude API
+
+## Limits
+
+- Yahoo returns four annual periods. Switch to SEC EDGAR XBRL for up to 10.
+- The SEC source derives the working-capital change from the balance sheet (current assets − cash − current liabilities + short-term debt), which can differ a little from the cash flow statement's line.
+- Foreign issuers file a 20-F, not a 10-K, so EDGAR auto-fetch won't find them. Upload or paste instead.
+- Some companies incorporate MD&A by reference to a separate annual report. The app warns you when Item 7 comes back empty.
+- Banks and insurers don't fit these tests: their working capital and "CapEx" mean different things.
+
+Educational research tool. Not investment advice.

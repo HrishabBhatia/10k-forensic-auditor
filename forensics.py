@@ -1,0 +1,822 @@
+"""
+forensics.py: the accounting math and 10-K text plumbing behind the
+10-K Forensic & Owner Earnings Auditor.
+
+Nothing in here imports Streamlit, so every function can be tested on its own.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import io
+import re
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+import requests
+
+# ---------------------------------------------------------------------------
+# 1. Pulling line items out of yfinance statements
+# ---------------------------------------------------------------------------
+
+# yfinance renames rows between versions, so each metric gets a list of aliases,
+# tried in order.
+LABELS: dict[str, list[str]] = {
+    "revenue": ["Total Revenue", "Operating Revenue", "Revenue"],
+    "net_income": [
+        "Net Income",
+        "Net Income Common Stockholders",
+        "Net Income From Continuing Operation Net Minority Interest",
+        "Net Income From Continuing Operations",
+    ],
+    "da": [
+        "Depreciation And Amortization",
+        "Depreciation Amortization Depletion",
+        "Reconciled Depreciation",
+        "Depreciation",
+    ],
+    "capex": ["Capital Expenditure", "Purchase Of PPE", "Net PPE Purchase And Sale"],
+    "change_wc": ["Change In Working Capital"],
+    "ocf": ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"],
+    "total_assets": ["Total Assets"],
+    "receivables": ["Accounts Receivable", "Receivables", "Gross Accounts Receivable"],
+    "inventory": ["Inventory"],
+    # Only used if the cash flow statement has no working-capital line.
+    "current_assets": ["Current Assets"],
+    "cash": ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"],
+    "current_liabilities": ["Current Liabilities"],
+    "current_debt": ["Current Debt", "Current Debt And Capital Lease Obligation"],
+}
+
+# Which statement(s) to search for each metric, in priority order.
+SOURCES: dict[str, tuple[str, ...]] = {
+    "revenue": ("income",),
+    "net_income": ("income", "cashflow"),
+    "da": ("cashflow", "income"),
+    "capex": ("cashflow",),
+    "change_wc": ("cashflow",),
+    "ocf": ("cashflow",),
+    "total_assets": ("balance",),
+    "receivables": ("balance",),
+    "inventory": ("balance",),
+    "current_assets": ("balance",),
+    "cash": ("balance",),
+    "current_liabilities": ("balance",),
+    "current_debt": ("balance",),
+}
+
+
+def _row(df: pd.DataFrame | None, key: str) -> pd.Series | None:
+    if df is None or getattr(df, "empty", True) or key not in df.index:
+        return None
+    row = df.loc[key]
+    if isinstance(row, pd.DataFrame):  # duplicate labels: take the first
+        row = row.iloc[0]
+    row = pd.to_numeric(row, errors="coerce")
+    if not row.notna().any():
+        return None
+    return pd.Series(row.values, index=pd.to_datetime(row.index))
+
+
+def pick(statements: dict[str, pd.DataFrame], metric: str) -> pd.Series | None:
+    for src in SOURCES[metric]:
+        for key in LABELS[metric]:
+            row = _row(statements.get(src), key)
+            if row is not None:
+                return row
+    return None
+
+
+def build_financials(income: pd.DataFrame, balance: pd.DataFrame, cashflow: pd.DataFrame) -> pd.DataFrame:
+    """One row per fiscal year-end (ascending), one column per raw metric."""
+    statements = {"income": income, "balance": balance, "cashflow": cashflow}
+    dates: set[pd.Timestamp] = set()
+    for df in statements.values():
+        if df is not None and not df.empty:
+            dates.update(pd.to_datetime(df.columns))
+    if not dates:
+        raise ValueError("Yahoo Finance returned no annual statements")
+
+    fin = pd.DataFrame(index=pd.DatetimeIndex(sorted(dates), name="period_end"))
+    for metric in LABELS:
+        row = pick(statements, metric)
+        fin[metric] = row.reindex(fin.index) if row is not None else np.nan
+
+    if fin["change_wc"].isna().all():
+        # Fallback: operating working capital from the balance sheet.
+        op_wc = (fin["current_assets"] - fin["cash"].fillna(0)) - (
+            fin["current_liabilities"] - fin["current_debt"].fillna(0)
+        )
+        fin["change_wc"] = -op_wc.diff()  # cash-flow sign: WC build = negative
+        fin.attrs["wc_source"] = "derived from the balance sheet (no cash-flow line available)"
+    else:
+        fin.attrs["wc_source"] = "taken from the cash flow statement"
+    return fin
+
+
+# ---------------------------------------------------------------------------
+# 2. Owner earnings + earnings-quality math
+# ---------------------------------------------------------------------------
+
+def compute_metrics(fin: pd.DataFrame) -> pd.DataFrame:
+    m = fin.copy()
+    m["capex"] = m["capex"].abs()
+    m["da"] = m["da"].abs()
+    # The cash flow statement reports the *cash effect* of working capital
+    # (a build-up is negative). Buffett subtracts the *investment*, so flip it.
+    m["wc_investment"] = -m["change_wc"]
+    m["owner_earnings"] = (
+        m["net_income"]
+        + m["da"].fillna(0)
+        - m["capex"].fillna(0)
+        - m["wc_investment"]  # missing WC → missing OE, rather than a flattering guess
+    )
+    m["fcf"] = m["ocf"] - m["capex"].fillna(0)
+
+    ni_pos = m["net_income"].where(m["net_income"] > 0)
+    m["oe_to_ni"] = m["owner_earnings"] / ni_pos
+    m["ocf_to_ni"] = m["ocf"] / ni_pos
+    m["accruals_ratio"] = (m["net_income"] - m["ocf"]) / m["total_assets"]
+
+    for col, out in (("revenue", "rev_growth"), ("receivables", "ar_growth"), ("inventory", "inv_growth")):
+        m[out] = m[col].pct_change(fill_method=None)
+
+    m["capex_intensity"] = m["capex"] / m["ocf"].where(m["ocf"] > 0)
+    m.attrs = dict(fin.attrs)
+    return m
+
+
+def audit(income, balance, cashflow, years: int = 4) -> pd.DataFrame:
+    """Full pipeline. Growth rates are computed before trimming, so an older
+    partial year in the yfinance data still feeds the first displayed year."""
+    fin = build_financials(income, balance, cashflow)
+    m = compute_metrics(fin)
+    m = m.dropna(subset=["net_income", "ocf"]).tail(years)
+    if m.empty:
+        raise ValueError("No fiscal year had both net income and operating cash flow")
+    m.attrs = dict(fin.attrs)
+    return m
+
+
+def cumulative_oe_ratio(m: pd.DataFrame) -> float:
+    ok = m["owner_earnings"].notna()
+    ni = m.loc[ok, "net_income"].sum()
+    return m.loc[ok, "owner_earnings"].sum() / ni if ni > 0 else np.nan
+
+
+def fy_label(d: pd.Timestamp) -> str:
+    return f"FY{d.year}"
+
+
+def fy_labels(m: pd.DataFrame) -> list[str]:
+    return [fy_label(d) for d in m.index]
+
+
+# ---------------------------------------------------------------------------
+# 3. Red-flag rules
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Flag:
+    level: str  # "red" | "amber" | "green"
+    check: str
+    title: str
+    detail: str
+
+
+_ORDER = {"red": 0, "amber": 1, "green": 2}
+
+
+def detect_flags(
+    m: pd.DataFrame,
+    accrual_limit: float = 0.05,
+    bloat_margin: float = 0.05,
+    capex_limit: float = 0.80,
+    materiality: float = 0.005,
+) -> list[Flag]:
+    flags: list[Flag] = []
+
+    # --- Accruals ratio ----------------------------------------------------
+    acc = m["accruals_ratio"].dropna()
+    if not acc.empty:
+        breaches = acc[acc > accrual_limit]
+        if not breaches.empty:
+            flags.append(Flag(
+                "red", "Accruals ratio",
+                f"Accruals above {accrual_limit:.0%} in {len(breaches)} of {len(acc)} years",
+                "; ".join(f"{fy_label(d)}: {v:.1%}" for d, v in breaches.items())
+                + ". Reported profit is running ahead of the cash coming in.",
+            ))
+        else:
+            flags.append(Flag(
+                "green", "Accruals ratio",
+                f"Accruals below {accrual_limit:.0%} in every year",
+                f"Latest {fy_label(acc.index[-1])}: {acc.iloc[-1]:.1%}. Earnings are converting to cash.",
+            ))
+
+    # --- Cash divergence -----------------------------------------------------
+    div = m[(m["net_income"] > 0) & (m["ocf"] < 0)]
+    if not div.empty:
+        flags.append(Flag(
+            "red", "Cash divergence",
+            "Profitable on paper, cash-negative from operations",
+            ", ".join(fy_label(d) for d in div.index)
+            + ": positive net income with negative operating cash flow.",
+        ))
+
+    # --- Working capital bloat ---------------------------------------------
+    # Growth gaps alone over-flag businesses whose receivables are tiny (Costco's
+    # are ~1% of sales). So a gap only counts if the build-up beyond what sales
+    # growth justifies is material: >= materiality x revenue.
+    why = {"Receivables": "Customers are taking longer to pay, or revenue is being booked before cash is earned.",
+           "Inventory": "Stock is building faster than it sells: weaker demand than reported, or write-down risk."}
+    for col, base, name in (("ar_growth", "receivables", "Receivables"), ("inv_growth", "inventory", "Inventory")):
+        pair = m[[col, "rev_growth", base, "revenue"]].dropna()
+        if pair.empty:
+            continue
+        prev = pair[base] / (1 + pair[col])
+        excess = (pair[base] - prev * (1 + pair["rev_growth"])) / pair["revenue"]
+        gap = pair[col] - pair["rev_growth"]
+        over = gap > bloat_margin
+        material = over & (excess >= materiality)
+        if material.any():
+            hits = pair[material]
+            worst = excess[material].max()
+            level = "red" if (worst >= 3 * materiality or material.sum() >= 2) else "amber"
+            flags.append(Flag(
+                level, "Working capital bloat",
+                f"{name} piling up faster than sales",
+                "; ".join(
+                    f"{fy_label(d)}: {name.lower()} {r[col]:+.1%} vs revenue {r['rev_growth']:+.1%} "
+                    f"(excess build {excess[d]:.1%} of revenue)"
+                    for d, r in hits.iterrows()
+                ) + ". " + why[name],
+            ))
+        elif over.any():
+            flags.append(Flag(
+                "green", "Working capital bloat",
+                f"{name} outgrew sales, but immaterially",
+                f"{name} beat revenue growth by more than {bloat_margin:.0%} pts in "
+                f"{', '.join(fy_label(d) for d in pair.index[over])}, but the excess build was under "
+                f"{materiality:.1%} of revenue each time ({name.lower()} are "
+                f"{(pair[base] / pair['revenue']).iloc[-1]:.1%} of sales).",
+            ))
+        else:
+            flags.append(Flag(
+                "green", "Working capital bloat",
+                f"{name} in line with sales",
+                f"{name} growth stayed within {bloat_margin:.0%} pts of revenue growth in every year measured.",
+            ))
+
+    # --- CapEx intensity -----------------------------------------------------
+    ci = m["capex_intensity"].dropna()
+    lr = m.iloc[-1]
+    if pd.notna(lr["ocf"]) and lr["ocf"] <= 0 and pd.notna(lr["capex"]) and lr["capex"] > 0:
+        flags.append(Flag(
+            "red", "CapEx intensity",
+            "CapEx funded entirely from outside the business",
+            f"{fy_label(m.index[-1])}: operating cash flow was {fmt_money(lr['ocf'])} while CapEx was "
+            f"{fmt_money(lr['capex'])}. Every dollar of investment came from cash reserves, debt or equity.",
+        ))
+    elif not ci.empty:
+        latest, d = ci.iloc[-1], ci.index[-1]
+        steps = ci.diff().dropna()
+        rising = len(ci) >= 3 and bool((steps.iloc[-2:] > 0).all())
+        trend = " and has risen for consecutive years" if rising else ""
+        if latest > capex_limit:
+            flags.append(Flag(
+                "red", "CapEx intensity",
+                f"CapEx eats {latest:.0%} of operating cash flow",
+                f"{fy_label(d)}{trend}. Little cash is left for owners after reinvestment.",
+            ))
+        elif latest > 0.5 or rising:
+            flags.append(Flag(
+                "amber", "CapEx intensity",
+                f"CapEx at {latest:.0%} of operating cash flow{' and rising' if rising else ''}",
+                f"Path: {', '.join(f'{fy_label(x)} {v:.0%}' for x, v in ci.items())}. "
+                "Check whether this is growth spend or the cost of standing still.",
+            ))
+        else:
+            flags.append(Flag(
+                "green", "CapEx intensity",
+                f"CapEx only {latest:.0%} of operating cash flow",
+                f"{fy_label(d)}. The business doesn't need most of its cash to stay competitive.",
+            ))
+
+    # --- Owner earnings vs GAAP ---------------------------------------------
+    oe, ni = m["owner_earnings"].dropna(), m["net_income"][m["owner_earnings"].notna()]
+    neg = oe[oe < 0]
+    ratio = oe.sum() / ni.sum() if ni.sum() > 0 else np.nan
+    if not neg.empty:
+        flags.append(Flag(
+            "red", "Owner earnings",
+            "Negative owner earnings",
+            ", ".join(f"{fy_label(d)}" for d in neg.index)
+            + ": after reinvestment the business consumed cash rather than producing it. "
+            + (f"Cumulative owner earnings were {fmt_money(oe.sum())} against {fmt_money(ni.sum())} of net income."),
+        ))
+    elif pd.notna(ratio):
+        if ratio < 0.8:
+            flags.append(Flag(
+                "amber", "Owner earnings",
+                f"Owner earnings only {ratio:.0%} of GAAP net income",
+                f"Cumulative over {len(m)} years. GAAP profit overstates the cash owners could take out.",
+            ))
+        else:
+            flags.append(Flag(
+                "green", "Owner earnings",
+                f"Owner earnings {ratio:.0%} of GAAP net income",
+                f"Cumulative over {len(m)} years. Reported profit is backed by cash.",
+            ))
+
+    return sorted(flags, key=lambda f: _ORDER[f.level])
+
+
+# ---------------------------------------------------------------------------
+# 4. Formatting + tables
+# ---------------------------------------------------------------------------
+
+def currency_prefix(code: str | None) -> str:
+    return "$" if not code or code.upper() == "USD" else f"{code.upper()} "
+
+
+def fmt_money(v, cur: str = "$") -> str:
+    if v is None or pd.isna(v):
+        return "n/a"
+    sign, a = ("-" if v < 0 else ""), abs(v)
+    if a >= 1e9:
+        return f"{sign}{cur}{a / 1e9:,.2f}B"
+    if a >= 1e6:
+        return f"{sign}{cur}{a / 1e6:,.1f}M"
+    return f"{sign}{cur}{a:,.0f}"
+
+
+def fmt_pct(v, signed: bool = False) -> str:
+    if v is None or pd.isna(v):
+        return "n/a"
+    return f"{v:+.1%}" if signed else f"{v:.1%}"
+
+
+def fmt_x(v) -> str:
+    return "n/a" if v is None or pd.isna(v) else f"{v:.2f}x"
+
+
+TABLE_ROWS = [
+    ("Revenue", "revenue", "money"),
+    ("Net income (GAAP)", "net_income", "money"),
+    ("+ Depreciation & amortization", "da", "money"),
+    ("− Capital expenditure", "capex", "money"),
+    ("− Increase in working capital", "wc_investment", "money"),
+    ("= Owner earnings", "owner_earnings", "money"),
+    ("Operating cash flow", "ocf", "money"),
+    ("Free cash flow (OCF − CapEx)", "fcf", "money"),
+    ("Owner earnings / net income", "oe_to_ni", "x"),
+    ("Accruals ratio", "accruals_ratio", "pct"),
+    ("Revenue growth", "rev_growth", "spct"),
+    ("Receivables growth", "ar_growth", "spct"),
+    ("Inventory growth", "inv_growth", "spct"),
+    ("CapEx / operating cash flow", "capex_intensity", "pct"),
+]
+
+
+def _fmt(kind: str, v, cur: str) -> str:
+    return {
+        "money": lambda: fmt_money(v, cur),
+        "x": lambda: fmt_x(v),
+        "pct": lambda: fmt_pct(v),
+        "spct": lambda: fmt_pct(v, signed=True),
+    }[kind]()
+
+
+def metrics_table(m: pd.DataFrame, cur: str = "$", rows=TABLE_ROWS) -> pd.DataFrame:
+    labels = fy_labels(m)
+    data = {lab: [_fmt(kind, m.iloc[i][col], cur) for _, col, kind in rows] for i, lab in enumerate(labels)}
+    return pd.DataFrame(data, index=[r[0] for r in rows])
+
+
+def metrics_markdown(m: pd.DataFrame, cur: str = "$") -> str:
+    t = metrics_table(m, cur)
+    lines = ["| Metric | " + " | ".join(t.columns) + " |", "|---|" + "---:|" * len(t.columns)]
+    for idx, row in t.iterrows():
+        lines.append(f"| {idx} | " + " | ".join(row.values) + " |")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 5. 10-K text: fetch, extract, slice
+# ---------------------------------------------------------------------------
+
+def pdf_to_text(data: bytes) -> str:
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(data))
+    return "\n".join((p.extract_text() or "") for p in reader.pages)
+
+
+def html_to_text(html: str) -> str:
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "lxml")
+    for tag in soup(["script", "style"]):
+        tag.decompose()
+    for tag in soup.find_all(re.compile(r"^ix:header$", re.I)):  # hidden XBRL block
+        tag.decompose()
+    return soup.get_text(" ")
+
+
+SEC_DEFAULT_UA = "10K-Forensic-Auditor/2.0 (educational research app; github.com)"
+
+
+def sec_headers(user_agent: str | None) -> dict:
+    return {"User-Agent": user_agent or SEC_DEFAULT_UA, "Accept-Encoding": "gzip, deflate"}
+
+
+def sec_cik(ticker: str, user_agent: str | None = None) -> int:
+    r = requests.get("https://www.sec.gov/files/company_tickers.json", headers=sec_headers(user_agent), timeout=30)
+    r.raise_for_status()
+    want = ticker.upper().replace(".", "-")
+    cik = next((row["cik_str"] for row in r.json().values() if row["ticker"].upper() == want), None)
+    if cik is None:
+        raise ValueError(f"{ticker} isn't in the SEC's list of US filers")
+    return int(cik)
+
+
+def edgar_latest_10k(ticker: str, user_agent: str | None = None) -> dict:
+    """Latest 10-K for a ticker straight from SEC EDGAR (no API key needed)."""
+    headers = sec_headers(user_agent)
+    cik = sec_cik(ticker, user_agent)
+    r = requests.get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", headers=headers, timeout=30)
+    r.raise_for_status()
+    sub = r.json()
+    recent = sub["filings"]["recent"]
+    for i, form in enumerate(recent["form"]):
+        if form == "10-K":
+            acc = recent["accessionNumber"][i].replace("-", "")
+            url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc}/{recent['primaryDocument'][i]}"
+            doc = requests.get(url, headers=headers, timeout=90)
+            doc.raise_for_status()
+            return {
+                "text": html_to_text(doc.text),
+                "url": url,
+                "filed": recent["filingDate"][i],
+                "period": recent["reportDate"][i],
+                "company": sub.get("name", ticker),
+            }
+    raise ValueError(f"No 10-K in {ticker}'s recent filings (foreign issuers file a 20-F instead)")
+
+
+# --- SEC XBRL "company facts": the same statements, exactly as filed ---------
+
+XBRL_TAGS: dict[str, list[str]] = {
+    "revenue": ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "SalesRevenueNet",
+                "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueGoodsNet"],
+    "net_income": ["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic"],
+    "da": ["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
+           "DepreciationAmortizationAndAccretionNet", "Depreciation"],
+    "capex": ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"],
+    "ocf": ["NetCashProvidedByUsedInOperatingActivities",
+            "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"],
+    "total_assets": ["Assets"],
+    "receivables": ["AccountsReceivableNetCurrent", "ReceivablesNetCurrent",
+                    "AccountsNotesAndLoansReceivableNetCurrent"],
+    "inventory": ["InventoryNet"],
+    "current_assets": ["AssetsCurrent"],
+    "cash": ["CashAndCashEquivalentsAtCarryingValue",
+             "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"],
+    "current_liabilities": ["LiabilitiesCurrent"],
+    "current_debt": ["DebtCurrent", "LongTermDebtCurrent", "ShortTermBorrowings"],
+}
+XBRL_DURATION = {"revenue", "net_income", "da", "capex", "ocf"}
+XBRL_STATEMENT = {"revenue": "income", "net_income": "income", "da": "cashflow", "capex": "cashflow",
+                  "ocf": "cashflow"}  # everything else lives on the balance sheet
+
+
+def _xbrl_annual(fact: dict, duration: bool) -> pd.Series | None:
+    units = fact.get("units", {})
+    vals = units.get("USD") or (next(iter(units.values())) if units else [])
+    rows = []
+    for v in vals:
+        if v.get("form") not in ("10-K", "10-K/A", "10-KT"):
+            continue
+        end = pd.Timestamp(v["end"])
+        if duration:
+            if "start" not in v or not 350 <= (end - pd.Timestamp(v["start"])).days <= 380:
+                continue  # 12-month periods only (52/53-week years included)
+        rows.append((end, v.get("filed", ""), v["val"]))
+    if not rows:
+        return None
+    df = pd.DataFrame(rows, columns=["end", "filed", "val"]).sort_values("filed")
+    return df.groupby("end")["val"].last().astype(float)  # latest filing wins = restated figure
+
+
+def statements_from_companyfacts(facts: dict):
+    """Turn SEC company-facts JSON into yfinance-shaped statements so the rest
+    of the pipeline doesn't care where the numbers came from."""
+    gaap = facts.get("facts", {}).get("us-gaap", {})
+    series: dict[str, pd.Series] = {}
+    for metric, tags in XBRL_TAGS.items():
+        s = None
+        for tag in tags:
+            if tag in gaap:
+                t = _xbrl_annual(gaap[tag], metric in XBRL_DURATION)
+                if t is not None:
+                    s = t if s is None else s.combine_first(t)
+        if s is not None:
+            series[metric] = s.sort_index()
+    if "net_income" not in series or "ocf" not in series:
+        raise ValueError("SEC filings don't tag annual net income and operating cash flow in a standard way")
+
+    ends = series["net_income"].index
+    frames: dict[str, dict] = {"income": {}, "balance": {}, "cashflow": {}}
+    for metric, s in series.items():
+        aligned = s.reindex(ends, method="nearest", tolerance=pd.Timedelta("10D"))
+        frames[XBRL_STATEMENT.get(metric, "balance")][LABELS[metric][0]] = aligned.values
+    out = []
+    for key in ("income", "balance", "cashflow"):
+        df = pd.DataFrame(frames[key], index=ends).T
+        out.append(df[df.columns[::-1]] if not df.empty else df)
+    return tuple(out)
+
+
+def sec_statements(ticker: str, user_agent: str | None = None):
+    cik = sec_cik(ticker, user_agent)
+    r = requests.get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json",
+                     headers=sec_headers(user_agent), timeout=60)
+    r.raise_for_status()
+    facts = r.json()
+    inc, bal, cf = statements_from_companyfacts(facts)
+    return inc, bal, cf, facts.get("entityName", ticker)
+
+
+# --- Valuation + overall verdict ---------------------------------------------
+
+def valuation(m: pd.DataFrame, market_cap: float | None, treasury_10y: float | None = None) -> dict:
+    if not market_cap or pd.isna(market_cap) or market_cap <= 0:
+        return {}
+    oe = m["owner_earnings"].dropna()
+    if oe.empty:
+        return {}
+    last, avg = oe.iloc[-1], oe.mean()
+    return {
+        "market_cap": market_cap,
+        "oe_yield": last / market_cap,
+        "oe_yield_avg": avg / market_cap,
+        "p_oe": market_cap / last if last > 0 else np.nan,
+        "fcf_yield": m["fcf"].iloc[-1] / market_cap,
+        "treasury_10y": treasury_10y,
+        "spread": (last / market_cap - treasury_10y) if treasury_10y else np.nan,
+    }
+
+
+def verdict(flags: list[Flag]) -> tuple[str, str, str]:
+    red = sum(f.level == "red" for f in flags)
+    amber = sum(f.level == "amber" for f in flags)
+    if red == 0 and amber <= 1:
+        return "green", "Earnings look cash-backed", "Reported profit is turning into owner cash with no serious accounting warnings."
+    if red <= 1:
+        return "amber", "Mixed signals", "Some of the reported profit isn't reaching owners. Read the flags before trusting GAAP earnings."
+    return "red", "Earnings-quality concerns", "Several independent tests say reported profit is running ahead of real cash."
+
+
+def normalize(text: str) -> str:
+    return re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
+
+
+_SEP = r"\s*[\.\:\-–—]?\s*"
+SECTION_PATTERNS = {
+    "risk_factors": (
+        rf"item\s*1a{_SEP}risk\s*factors",
+        rf"item\s*1b{_SEP}unresolved|item\s*1c{_SEP}cybersecurity|item\s*2{_SEP}properties",
+    ),
+    "mdna": (
+        rf"item\s*7{_SEP}management\W{{0,3}}s\s*discussion",
+        rf"item\s*7a{_SEP}quantitative|item\s*8{_SEP}financial\s*statements",
+    ),
+}
+
+SECTION_BUDGET = {"risk_factors": 60_000, "mdna": 80_000, "footnotes": 25_000}
+
+
+def extract_section(text: str, start_pat: str, end_pat: str) -> tuple[str, tuple[int, int] | None]:
+    """The table of contents also matches the headings, so take the longest
+    start→end span: that's the real section body."""
+    best: tuple[int, int] | None = None
+    end_re = re.compile(end_pat, re.I)
+    for s in re.finditer(start_pat, text, re.I):
+        e = end_re.search(text, s.end())
+        end = e.start() if e else min(len(text), s.start() + 150_000)
+        if best is None or end - s.start() > best[1] - best[0]:
+            best = (s.start(), end)
+    if best is None or best[1] - best[0] < 500:
+        return "", None
+    return text[best[0]:best[1]], best
+
+
+FOOTNOTE_TERMS = re.compile(
+    r"non-gaap|adjusted ebitda|off-balance|purchase obligation|unconditional purchase"
+    r"|operating lease|finance lease|variable interest entit|guarantee|contingenc"
+    r"|concentration of|accounted for (?:approximately )?\d+%|\d+% of (?:our |total |net )?(?:revenue|sales)"
+    r"|related part|goodwill impairment|restructuring|material weakness|change in (?:accounting )?estimate"
+    r"|capitalized software|supplier financ",
+    re.I,
+)
+
+
+def footnote_snippets(text: str, skip: list[tuple[int, int]] | None = None,
+                      window: int = 450, max_chars: int = SECTION_BUDGET["footnotes"]) -> str:
+    """Pull short windows around footnote-risk keywords, round-robin across
+    keyword types so 300 mentions of 'operating lease' can't crowd out the one
+    'material weakness'."""
+    skip = skip or []
+    groups: dict[str, list[int]] = {}
+    for mt in FOOTNOTE_TERMS.finditer(text):
+        if any(a <= mt.start() < b for a, b in skip):
+            continue
+        key = re.sub(r"\d+", "#", mt.group(0).lower())
+        groups.setdefault(key, []).append(mt.start())
+
+    chosen: list[int] = []
+    budget, per = max_chars, 2 * window
+    queues = [list(v) for v in groups.values()]
+    while queues and budget > per:
+        nxt = []
+        for q in queues:
+            while q:
+                pos = q.pop(0)
+                if all(abs(pos - c) > per for c in chosen):
+                    chosen.append(pos)
+                    budget -= per
+                    break
+            if q:
+                nxt.append(q)
+            if budget <= per:
+                break
+        queues = nxt
+
+    snippets = [text[max(0, p - window): p + window].strip() for p in sorted(chosen)]
+    return "\n[...]\n".join(f"…{s}…" for s in snippets)
+
+
+def extract_sections(raw_text: str) -> dict[str, str]:
+    text = normalize(raw_text)
+    out, spans = {}, []
+    for name, (start, end) in SECTION_PATTERNS.items():
+        body, span = extract_section(text, start, end)
+        out[name] = body[: SECTION_BUDGET[name]]
+        if span:
+            spans.append(span)
+    out["footnotes"] = footnote_snippets(text, skip=spans)
+    return out
+
+
+def sections_from_paste(risk: str, mdna: str, notes: str) -> dict[str, str]:
+    risk, mdna, notes = normalize(risk), normalize(mdna), normalize(notes)
+    return {
+        "risk_factors": risk[: SECTION_BUDGET["risk_factors"]],
+        "mdna": mdna[: SECTION_BUDGET["mdna"]],
+        "footnotes": notes[: SECTION_BUDGET["footnotes"]] if notes else footnote_snippets(mdna + " " + risk),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. Claude prompt + exportable report
+# ---------------------------------------------------------------------------
+
+SYSTEM_PROMPT = """You are a forensic buy-side equity analyst writing an internal memo for a \
+long-only fund that invests on Buffett/Fisher principles. You are skeptical of management, \
+precise about accounting, and direct.
+
+Rules:
+- Ground every claim in the computed figures or the filing excerpts you are given.
+- Anything inside quotation marks must be copied verbatim from the excerpts. Never invent, \
+merge or tidy a quote.
+- If the excerpts don't contain evidence for a point, say so plainly instead of guessing.
+- Name numbers, years and line items. No filler, no hedging boilerplate."""
+
+
+def build_memo_prompt(ticker: str, company: str, m: pd.DataFrame, flags: list[Flag],
+                      sections: dict[str, str], filing_note: str, cur: str = "$") -> tuple[str, str]:
+    flag_lines = "\n".join(f"- [{f.level.upper()}] {f.check}: {f.title}. {f.detail}" for f in flags)
+    user = f"""Company: {company} ({ticker})
+Filing: {filing_note}
+
+<computed_metrics>
+{metrics_markdown(m, cur)}
+
+Owner earnings = net income + D&A − CapEx − increase in working capital.
+Accruals ratio = (net income − operating cash flow) / total assets.
+</computed_metrics>
+
+<automated_flags>
+{flag_lines or "- none"}
+</automated_flags>
+
+<item_1a_risk_factors>
+{sections.get("risk_factors") or "[not provided]"}
+</item_1a_risk_factors>
+
+<item_7_mdna>
+{sections.get("mdna") or "[not provided]"}
+</item_7_mdna>
+
+<footnote_snippets>
+{sections.get("footnotes") or "[not provided]"}
+</footnote_snippets>
+
+Write the memo in markdown. Open with a three-sentence paragraph headed "**Bottom line.**", then \
+exactly these four sections as H2 headings:
+
+## 1. Numbers vs. Narrative
+Set the cash-conversion figures (operating cash flow vs net income, accruals ratio, owner earnings vs \
+GAAP, working-capital moves) against how MD&A explains them. Does management honestly explain why cash \
+flow lagged or beat net income? Name specific gaps or omissions.
+
+## 2. Hidden Accounting & Footnote Risks
+Non-GAAP adjustments, off-balance-sheet leases, purchase obligations and commitments, customer or \
+supplier concentration, reserves, capitalization policies. For each: what it is, its size if stated, \
+and why it matters to owner earnings.
+
+## 3. Moat & Pricing Power Verdict
+Concrete evidence (price increases, gross-margin behaviour, renewal or retention rates, switching \
+costs, competitive language in the risk factors) on whether the company can raise prices without \
+losing customers. End with one line: "Verdict: Wide / Narrow / None / Unclear" and the reason.
+
+## 4. Management Candor Score
+First line exactly "**Score: X/10**". Then 2–4 verbatim quotes from the excerpts, each followed by one \
+sentence on whether it is candid or evasive and why.
+
+Keep it under 900 words."""
+    return SYSTEM_PROMPT, user
+
+
+def build_report(ticker: str, company: str, m: pd.DataFrame, flags: list[Flag],
+                 memo: str | None, filing_note: str | None, cur: str = "$",
+                 thresholds: dict | None = None, source: str = "Yahoo Finance",
+                 val: dict | None = None) -> str:
+    th = thresholds or {"accrual_limit": 0.05, "bloat_margin": 0.05, "capex_limit": 0.80}
+    labels = fy_labels(m)
+    last = m.iloc[-1]
+    cum = cumulative_oe_ratio(m)
+    n = {lvl: sum(f.level == lvl for f in flags) for lvl in ("red", "amber", "green")}
+    icon = {"red": "🔴 RED", "amber": "🟠 AMBER", "green": "🟢 PASS"}
+    _, headline, blurb = verdict(flags)
+
+    out = [
+        f"# {company} ({ticker}): 10-K Forensic & Owner Earnings Audit",
+        "",
+        f"Generated {dt.date.today():%d %b %Y}. Financials: {source}, {labels[0]}–{labels[-1]}. "
+        f"Filing reviewed: {filing_note or 'none'}.",
+        "",
+        f"**Verdict: {headline}.** {blurb}",
+        "",
+        "## Snapshot",
+        "",
+        f"- Owner earnings, {labels[-1]}: {fmt_money(last['owner_earnings'], cur)} "
+        f"({fmt_x(last['oe_to_ni'])} GAAP net income of {fmt_money(last['net_income'], cur)})",
+        f"- Cumulative owner earnings / net income, {len(m)} years: {fmt_pct(cum)}",
+        f"- Accruals ratio, {labels[-1]}: {fmt_pct(last['accruals_ratio'])}",
+        f"- CapEx / operating cash flow, {labels[-1]}: {fmt_pct(last['capex_intensity'])}",
+        f"- Automated checks: {n['red']} red, {n['amber']} amber, {n['green']} pass",
+    ]
+    if val:
+        p_oe = "n/a" if pd.isna(val["p_oe"]) else f"{val['p_oe']:.1f}x"
+        out.append(
+            f"- Market cap: {fmt_money(val['market_cap'], cur)}; owner-earnings yield {fmt_pct(val['oe_yield'])} "
+            f"({fmt_pct(val['oe_yield_avg'])} on the {len(m)}-year average); price / owner earnings {p_oe}"
+        )
+        if val.get("treasury_10y"):
+            out.append(f"- 10-year US Treasury yield: {fmt_pct(val['treasury_10y'])} "
+                       f"(owner-earnings yield spread {fmt_pct(val['spread'], signed=True)})")
+    out += [
+        "",
+        "## Owner earnings and earnings quality",
+        "",
+        metrics_markdown(m, cur),
+        "",
+        "## Automated red-flag checks",
+        "",
+        f"Thresholds: accruals > {th['accrual_limit']:.0%}; receivables/inventory growth more than "
+        f"{th['bloat_margin']:.0%} pts above revenue growth with an excess build of at least "
+        f"{th.get('materiality', 0.005):.1%} of revenue; CapEx > {th['capex_limit']:.0%} of operating cash flow.",
+        "",
+    ]
+    out += [f"- {icon[f.level]} | {f.check}. {f.title}. {f.detail}" for f in flags]
+    out += [
+        "",
+        "## 10-K cross-examination (Claude)",
+        "",
+        memo.strip() if memo else "_Not run. Use Module C to generate the filing memo._",
+        "",
+        "---",
+        "",
+        "Method. Owner-earnings yield = latest owner earnings / current market cap, compared with the "
+        "10-year Treasury yield as Buffett compares a business to a bond. "
+        "Owner earnings = net income + D&A − CapEx − increase in working capital "
+        "(Buffett, 1986 Berkshire letter). Total CapEx stands in for maintenance CapEx, which "
+        "companies don't disclose, so owner earnings are conservative for fast-growing businesses. "
+        f"Working-capital change is {m.attrs.get('wc_source', 'taken from the cash flow statement')}. "
+        "Accruals ratio = (net income − operating cash flow) / year-end total assets.",
+        "",
+        "Educational research tool. Not investment advice.",
+    ]
+    return "\n".join(out)
