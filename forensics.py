@@ -23,6 +23,7 @@ import requests
 # tried in order.
 LABELS: dict[str, list[str]] = {
     "revenue": ["Total Revenue", "Operating Revenue", "Revenue"],
+    "gross_profit": ["Gross Profit"],
     "net_income": [
         "Net Income",
         "Net Income Common Stockholders",
@@ -53,6 +54,7 @@ LABELS: dict[str, list[str]] = {
 # Which statement(s) to search for each metric, in priority order.
 SOURCES: dict[str, tuple[str, ...]] = {
     "revenue": ("income",),
+    "gross_profit": ("income",),
     "net_income": ("income", "cashflow"),
     "da": ("cashflow", "income"),
     "capex": ("cashflow",),
@@ -161,6 +163,7 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
     for col, out in (("revenue", "rev_growth"), ("receivables", "ar_growth"), ("inventory", "inv_growth")):
         m[out] = m[col].pct_change(fill_method=None)
     m["dso"] = m["receivables"] / m["revenue"] * 365
+    m["gross_margin"] = m["gross_profit"] / m["revenue"]
 
     m["capex_intensity"] = m["capex"] / m["ocf"].where(m["ocf"] > 0)
     m.attrs = dict(fin.attrs)
@@ -420,6 +423,7 @@ TABLE_ROWS = [
     ("FCF after stock comp", "fcf_after_sbc", "money"),
     ("Owner earnings / net income", "oe_to_ni", "x"),
     ("Accruals ratio", "accruals_ratio", "pct"),
+    ("Gross margin", "gross_margin", "pct"),
     ("Revenue growth", "rev_growth", "spct"),
     ("Receivables growth", "ar_growth", "spct"),
     ("Inventory growth", "inv_growth", "spct"),
@@ -535,6 +539,7 @@ def edgar_latest_10k(ticker: str, user_agent: str | None = None) -> dict:
 XBRL_TAGS: dict[str, list[str]] = {
     "revenue": ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "SalesRevenueNet",
                 "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueGoodsNet"],
+    "gross_profit": ["GrossProfit"],
     "net_income": ["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic"],
     "da": ["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
            "DepreciationAmortizationAndAccretionNet", "Depreciation"],
@@ -554,8 +559,8 @@ XBRL_TAGS: dict[str, list[str]] = {
     "current_liabilities": ["LiabilitiesCurrent"],
     "current_debt": ["DebtCurrent", "LongTermDebtCurrent", "ShortTermBorrowings"],
 }
-XBRL_DURATION = {"revenue", "net_income", "da", "capex", "ocf", "sbc"}
-XBRL_STATEMENT = {"revenue": "income", "net_income": "income", "da": "cashflow", "capex": "cashflow",
+XBRL_DURATION = {"revenue", "gross_profit", "net_income", "da", "capex", "ocf", "sbc"}
+XBRL_STATEMENT = {"revenue": "income", "gross_profit": "income", "net_income": "income", "da": "cashflow", "capex": "cashflow",
                   "ocf": "cashflow", "sbc": "cashflow"}  # everything else lives on the balance sheet
 
 
@@ -942,9 +947,9 @@ def build_report(ticker: str, company: str, m: pd.DataFrame, flags: list[Flag],
     out += [f"- {icon[f.level]} | {f.check}. {f.title}. {f.detail}" for f in flags]
     out += [
         "",
-        "## 10-K cross-examination (Claude)",
+        "## 10-K cross-examination",
         "",
-        memo.strip() if memo else "_Not run. Use Module C to generate the filing memo._",
+        memo.strip() if memo else "_Not run. Load a 10-K in Module C to add the filing analysis._",
         "",
         "---",
         "",

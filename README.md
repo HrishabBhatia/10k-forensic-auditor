@@ -14,7 +14,7 @@ This app answers that in two passes. First it runs hard accounting tests on four
 | Verdict + valuation | One-line verdict (cash-backed / mixed / concerns), live share price, market cap, owner-earnings yield vs the 10-year Treasury, and price / owner earnings |
 | A · Owner Earnings | Buffett's owner earnings vs GAAP net income for 4–10 fiscal years, a waterfall bridging the two for the latest year, and operating cash flow overlaid |
 | B · Red-Flag Dashboard | Automated pass / watch / red-flag badges for accruals, cash divergence, receivables and inventory bloat, CapEx intensity and owner-earnings conversion, with charts for each |
-| C · 10-K Cross-Examiner | Pulls the latest 10-K from SEC EDGAR (or takes a PDF upload or pasted text), isolates Item 1A and Item 7, scans the rest for footnote risks, and has Claude write a four-part memo with a 1–10 management candor score backed by verbatim quotes |
+| C · 10-K Cross-Examiner | Pulls the latest 10-K from SEC EDGAR (or takes a PDF upload or pasted text), isolates Item 1A and Item 7, and writes a four-part memo **for free, with no API key**: numbers vs narrative, footnote risks, a moat verdict and a 1–10 management candor score, all backed by verbatim quotes. Claude can optionally write the memo instead if you have a key |
 | D · Export | One-click `.md` / `.txt` research memo with the numbers, flags and Claude's analysis |
 
 ## Two data sources
@@ -89,7 +89,16 @@ Buffett frames a stock as a bond with a variable coupon. If the owner-earnings y
 - Hover the **?** on any number for a definition; a 30-second guide sits at the top.
 - Colour is never the only signal: every badge says PASS / WATCH / RED FLAG with an icon, charts carry value labels, the pulse animation respects reduced-motion settings, and a full data table mirrors every chart for screen readers.
 
-## How the 10-K cross-examination works
+## The free 10-K analyzer (no AI, no key)
+
+`filing_analyzer.py` reads the filing with transparent rules, so it costs nothing and can't invent a quote:
+
+- **Numbers vs narrative:** for every red or amber flag the numbers raise, it checks whether MD&A actually discusses that topic, and quotes the sentence if it does. Silence is flagged.
+- **Footnote risks:** pulls the sentences that disclose non-GAAP measures, purchase obligations, leases, customer concentration, off-balance-sheet items, control weaknesses, impairments and legal or tax contingencies.
+- **Moat verdict:** combines the gross-margin trend with pricing-power language (price and fee increases, renewal rates, switching costs) and competitive-pressure language from the risk factors.
+- **Candor score (1–10):** four visible components worth 2.5 points each: readability (Gunning Fog index; Li 2008 found weaker-earning firms write harder-to-read reports), uncertainty-word density (a short list modelled on Loughran & McDonald 2011), the share of flags MD&A addresses, and reliance on non-GAAP numbers.
+
+## How the optional Claude memo works
 
 The full 10-K is too long and too noisy to send whole, so the app slices it first:
 
@@ -120,11 +129,11 @@ streamlit run app.py
    ```
 4. Deploy.
 
-Modules A, B and D need no keys at all. Module C needs an Anthropic API key (pay-as-you-go; one memo is roughly 40–50k input tokens). If you'd rather not put your own key on a public app, leave `ANTHROPIC_API_KEY` out of secrets and visitors can paste theirs in the sidebar.
+Everything works free with no keys. `ANTHROPIC_API_KEY` is only for the optional Claude memo; leave it out and visitors can paste their own key if they want that extra.
 
 ## Stack
 
-Python · Streamlit · yfinance · SEC EDGAR (XBRL + full-text filings) · pypdf · BeautifulSoup · Plotly · Claude API
+100% free: Python · Streamlit Community Cloud · yfinance · SEC EDGAR (XBRL + full-text filings) · pypdf · BeautifulSoup · Plotly · Claude API
 
 ## Limits
 

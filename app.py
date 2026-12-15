@@ -15,6 +15,7 @@ import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
 
+import filing_analyzer as fa
 import forensics as fx
 
 st.set_page_config(page_title="10-K Forensic & Owner Earnings Auditor", page_icon="🔎", layout="wide",
@@ -298,8 +299,9 @@ with st.sidebar:
 
     owner_key, owner_ua = secret("ANTHROPIC_API_KEY"), secret("SEC_USER_AGENT")
     with st.expander("Claude & SEC settings"):
-        api_key = st.text_input("Anthropic API key (for Module C)", type="password",
-                                help="Only needed for the Claude memo. Used for this session only, never stored.") \
+        api_key = st.text_input("Anthropic API key (optional)", type="password",
+                                help="Optional. The 10-K analysis is free without it; a key lets Claude write the "
+                                     "memo instead. Used for this session only, never stored.") \
             or owner_key
         if owner_key:
             st.caption("✓ The app owner's Claude key is active.")
@@ -334,8 +336,8 @@ with st.expander("👋 New here? How to read this page in 30 seconds"):
         "cash; amber means mixed signals; red means several tests say profit is running ahead of cash.\n"
         "3. **Check the valuation row.** Owner-earnings yield is what the business earns for you at today's "
         "price. Compare it with the 10-year Treasury.\n"
-        "4. **Dig in with the tabs:** A shows the profit-to-cash bridge, B explains every red flag, C has "
-        "Claude cross-examine the 10-K, D exports a one-page memo.\n\n"
+        "4. **Dig in with the tabs:** A shows the profit-to-cash bridge, B explains every red flag, C "
+        "cross-examines the company's latest 10-K for free, D exports a one-page memo.\n\n"
         "Hover the **?** next to any number for a definition."
     )
 
@@ -523,20 +525,22 @@ with tab_b:
 filing_key, memo_key = f"filing_{ticker}", f"memo_{ticker}"
 
 with tab_c:
-    st.markdown("Feed Claude the filing plus the numbers above. It writes a four-part memo: numbers vs "
-                "narrative, footnote risks, moat verdict and a management candor score.")
+    st.markdown("Pull the company's latest 10-K and cross-examine it against the numbers above: numbers vs "
+                "narrative, hidden footnote risks, a moat verdict and a management candor score. **Free, no "
+                "account or API key needed.** Every quote is copied word for word from the filing.")
     src = st.radio("10-K source", ["Auto-fetch from SEC EDGAR", "Upload 10-K PDF", "Paste sections"],
                    horizontal=True)
 
     if src == "Auto-fetch from SEC EDGAR":
-        if st.button(f"Fetch {ticker}'s latest 10-K"):
-            with st.spinner("Downloading from EDGAR…"):
+        if st.button(f"Fetch and analyze {ticker}'s latest 10-K", type="primary"):
+            with st.spinner("Downloading from SEC EDGAR and reading the filing…"):
                 try:
                     res = load_edgar(ticker, sec_ua)
                     st.session_state[filing_key] = {
                         "sections": split_sections(res["text"], fx.PARSER_VERSION),
                         "note": f"Form 10-K for period ending {res['period']}, filed {res['filed']} ({res['url']})",
                     }
+                    st.session_state.pop(memo_key, None)
                 except Exception as e:
                     st.error(f"EDGAR fetch failed: {e}")
 
@@ -556,55 +560,63 @@ with tab_c:
         rf = st.text_area("Item 1A: Risk Factors", height=180)
         md = st.text_area("Item 7: Management's Discussion & Analysis", height=180)
         fn = st.text_area("Optional: notes to the financial statements (leases, commitments, segments)", height=120)
-        if st.button("Use pasted text") and (rf.strip() or md.strip()):
+        if st.button("Analyze pasted text", type="primary") and (rf.strip() or md.strip()):
             st.session_state[filing_key] = {"sections": fx.sections_from_paste(rf, md, fn),
                                             "note": "Excerpts pasted by user"}
+            st.session_state.pop(memo_key, None)
 
     filing = st.session_state.get(filing_key)
     if filing:
         sec = filing["sections"]
         st.success(f"Loaded: {filing['note']}")
-        s1, s2, s3, s4 = st.columns(4)
-        s1.metric("Risk factors", f"{len(sec['risk_factors']):,} chars")
-        s2.metric("MD&A", f"{len(sec['mdna']):,} chars")
-        s3.metric("Footnote snippets", f"{len(sec['footnotes']):,} chars")
-        s4.metric("≈ input tokens", f"{sum(len(v) for v in sec.values()) // 4 + 2500:,}")
         if not sec["mdna"]:
-            st.warning("Couldn't locate Item 7. Some companies incorporate MD&A by reference to the annual "
-                       "report; paste it under **Paste sections** for a full read.")
+            st.warning("Couldn't locate Item 7 (MD&A). Some companies incorporate it by reference to a separate "
+                       "annual report; paste it under **Paste sections** for a full read.")
         if not sec["risk_factors"]:
             st.warning("Couldn't locate Item 1A. Paste it under **Paste sections** if you need it.")
-        with st.expander("Preview what Claude will read"):
+
+        free_memo = fa.analyze(company, ticker, m, flags, sec, filing["note"], cur)
+        claude_memo = st.session_state.get(memo_key, {}).get("text")
+        with st.container(border=True):
+            st.markdown(claude_memo or free_memo)
+        st.session_state["export_memo"] = {"ticker": ticker, "text": claude_memo or free_memo, "note": filing["note"]}
+
+        with st.expander("What the analysis read"):
+            s1, s2, s3 = st.columns(3)
+            s1.metric("Risk factors", f"{len(sec['risk_factors']):,} chars")
+            s2.metric("MD&A", f"{len(sec['mdna']):,} chars")
+            s3.metric("Footnote snippets", f"{len(sec['footnotes']):,} chars")
             for k, lab in (("risk_factors", "Item 1A"), ("mdna", "Item 7"), ("footnotes", "Footnote snippets")):
                 st.markdown(f"**{lab}**")
                 st.text((sec[k][:1500] + " …") if sec[k] else "(empty)")
 
-    if not api_key:
-        st.info("The Claude memo needs an Anthropic API key: paste yours under **Claude & SEC settings** in the "
-                "sidebar. It's used for this session only. Modules A, B and D work without one.")
-    run = st.button("Run cross-examination with Claude", type="primary", disabled=not (filing and api_key))
-    if run:
-        system, user = fx.build_memo_prompt(ticker, company, m, flags, filing["sections"], filing["note"], cur)
-        try:
-            with st.container(border=True):
-                memo = st.write_stream(stream_memo(api_key, model, system, user))
-            st.session_state[memo_key] = {"text": memo, "note": filing["note"]}
-        except anthropic.AuthenticationError:
-            st.error("Anthropic rejected the API key.")
-        except anthropic.NotFoundError:
-            st.error(f"Model `{model}` wasn't found. Check the model name in the sidebar.")
-        except anthropic.APIError as e:
-            st.error(f"Claude API error: {e}")
-    elif st.session_state.get(memo_key):
-        with st.container(border=True):
-            st.markdown(st.session_state[memo_key]["text"])
+        with st.expander("Optional: have Claude write the memo instead (needs your own Anthropic API key)"):
+            st.caption("The free analysis above uses transparent rules. Claude reads the same sections and writes a "
+                       "narrative memo. Paste a key under **Claude & SEC settings** in the sidebar to enable it.")
+            if st.button("Write the memo with Claude", disabled=not api_key):
+                system, user = fx.build_memo_prompt(ticker, company, m, flags, sec, filing["note"], cur)
+                try:
+                    with st.container(border=True):
+                        memo = st.write_stream(stream_memo(api_key, model, system, user))
+                    st.session_state[memo_key] = {"text": memo, "note": filing["note"]}
+                    st.rerun()
+                except anthropic.AuthenticationError:
+                    st.error("Anthropic rejected the API key.")
+                except anthropic.NotFoundError:
+                    st.error(f"Model `{model}` wasn't found. Check the model name in the sidebar.")
+                except anthropic.APIError as e:
+                    st.error(f"Claude API error: {e}")
+            if claude_memo and st.button("Switch back to the free analysis"):
+                st.session_state.pop(memo_key, None)
+                st.rerun()
 
 # ---------------------------------------------------------------------------
 # Module D: Export
 # ---------------------------------------------------------------------------
 
 with tab_d:
-    memo_state = st.session_state.get(memo_key) or {}
+    exp = st.session_state.get("export_memo") or {}
+    memo_state = exp if exp.get("ticker") == ticker else {}
     report = fx.build_report(ticker, company, m, flags, memo_state.get("text"), memo_state.get("note"),
                              cur, thresholds, data["source"], val)
     d1, d2, _ = st.columns([1, 1, 2])
@@ -612,7 +624,7 @@ with tab_d:
                        mime="text/markdown", type="primary")
     d2.download_button("⬇ Download (.txt)", report, file_name=f"{ticker}_forensic_audit.txt", mime="text/plain")
     if not memo_state:
-        st.caption("Run Module C first if you want Claude's filing memo in the export.")
+        st.caption("Load the 10-K in Module C first if you want the filing analysis in the export.")
     with st.container(border=True):
         st.markdown(report)
 

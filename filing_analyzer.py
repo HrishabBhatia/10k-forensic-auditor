@@ -1,0 +1,331 @@
+"""
+filing_analyzer.py: a free, rule-based cross-examination of a 10-K.
+
+No AI and no API key. Every quote is copied verbatim from the filing, so it
+cannot be invented. The scores are transparent heuristics built on published
+research:
+
+- Readability: Gunning Fog index. Li (2008, Journal of Accounting and
+  Economics) found firms with lower earnings file harder-to-read annual reports.
+- Tone: uncertainty-word density, using a short word list modelled on the
+  Loughran & McDonald (2011) finance dictionaries.
+- Coverage: whether MD&A actually discusses each accounting red flag the
+  numbers raised.
+- Non-GAAP reliance: how often MD&A leans on "adjusted" measures.
+"""
+from __future__ import annotations
+
+import re
+
+import numpy as np
+import pandas as pd
+
+from forensics import Flag, fmt_money, fmt_pct, fy_label
+
+# ---------------------------------------------------------------------------
+# Text utilities
+# ---------------------------------------------------------------------------
+
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z“\"(])")
+_WORD = re.compile(r"[A-Za-z][A-Za-z'-]*")
+
+
+def sentences(text: str) -> list[str]:
+    return [s.strip() for s in _SENT_SPLIT.split(text or "") if 40 <= len(s.strip()) <= 900]
+
+
+def words(text: str) -> list[str]:
+    return _WORD.findall(text or "")
+
+
+def _syllables(word: str) -> int:
+    w = word.lower().strip("'")
+    if len(w) <= 3:
+        return 1
+    w = re.sub(r"(?:[^laeiouy]es|ed|[^laeiouy]e)$", "", w)
+    w = re.sub(r"^y", "", w)
+    return max(1, len(re.findall(r"[aeiouy]{1,2}", w)))
+
+
+def fog_index(text: str, sample_chars: int = 60_000) -> float:
+    """Gunning Fog = 0.4 x (words per sentence + % of words with 3+ syllables)."""
+    sample = (text or "")[:sample_chars]
+    sents = sentences(sample)
+    ws = words(sample)
+    if not sents or len(ws) < 200:
+        return np.nan
+    complex_words = sum(1 for w in ws if _syllables(w) >= 3 and not w[0].isupper())
+    return 0.4 * (len(ws) / len(sents) + 100 * complex_words / len(ws))
+
+
+# Short lists modelled on Loughran & McDonald (2011); not the full dictionaries.
+UNCERTAINTY = {
+    "approximately", "approximate", "assume", "assumed", "assumption", "assumptions", "believe", "believes",
+    "believed", "could", "contingency", "contingent", "depend", "depends", "dependent", "estimate", "estimated",
+    "estimates", "fluctuate", "fluctuates", "fluctuation", "fluctuations", "indefinite", "may", "maybe", "might",
+    "nearly", "possible", "possibly", "predict", "probable", "probably", "risk", "risks", "risky", "roughly",
+    "seldom", "sometimes", "somewhat", "suggest", "uncertain", "uncertainty", "uncertainties", "unclear",
+    "unknown", "unpredictable", "variability", "variable", "volatile", "volatility",
+}
+HEDGES = {"may", "might", "could", "possibly", "potentially", "approximately", "generally", "substantially",
+          "certain", "various", "believe", "anticipate", "expect", "intend", "seek"}
+
+
+def _density(text: str, vocab: set[str]) -> float:
+    ws = [w.lower() for w in words(text)]
+    return 100 * sum(w in vocab for w in ws) / len(ws) if ws else np.nan
+
+
+def _quote(s: str, limit: int = 340) -> str:
+    s = s.strip()
+    return f"“{s[:limit].rstrip()}…”" if len(s) > limit else f"“{s}”"
+
+
+def _find(sents: list[str], pattern: str, limit: int = 2, need_number: bool = False) -> list[str]:
+    rx = re.compile(pattern, re.I)
+    out, seen = [], set()
+    for s in sents:
+        if rx.search(s) and (not need_number or re.search(r"\d", s)):
+            key = s[:80]
+            if key not in seen:
+                out.append(s)
+                seen.add(key)
+        if len(out) >= limit:
+            break
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 1. Numbers vs narrative
+# ---------------------------------------------------------------------------
+
+FLAG_TOPICS = {
+    "Accruals ratio": r"cash (?:provided|generated|flows?) (?:by|from) operat|operating cash flow|net cash provided",
+    "Cash divergence": r"cash (?:provided|generated|flows?) (?:by|from) operat|operating cash flow|net cash provided",
+    "Working capital bloat|Receivables": r"receivable|days sales outstanding|collection",
+    "Working capital bloat|Inventory": r"inventor",
+    "CapEx intensity": r"capital expenditure|capex|purchases? of property|investments? in (?:property|infrastructure)",
+    "Stock-based comp": r"stock-based compensation|share-based compensation|equity compensation",
+    "Owner earnings": r"capital expenditure|working capital|free cash flow",
+}
+
+
+def _topic_for(f: Flag) -> str | None:
+    if f.check == "Working capital bloat":
+        return FLAG_TOPICS["Working capital bloat|Receivables" if "Receivable" in f.title else
+                           "Working capital bloat|Inventory"]
+    return FLAG_TOPICS.get(f.check)
+
+
+def numbers_vs_narrative(m: pd.DataFrame, flags: list[Flag], mdna_sents: list[str], cur: str) -> tuple[list[str], float]:
+    last = m.iloc[-1]
+    d = fy_label(m.index[-1])
+    lines = []
+    gap = last["ocf"] - last["net_income"]
+    lines.append(
+        f"In {d}, operating cash flow was {fmt_money(last['ocf'], cur)} against net income of "
+        f"{fmt_money(last['net_income'], cur)}, so cash {'beat' if gap >= 0 else 'lagged'} profit by "
+        f"{fmt_money(abs(gap), cur)}."
+    )
+    cash_talk = _find(mdna_sents, FLAG_TOPICS["Accruals ratio"], limit=1, need_number=True)
+    if cash_talk:
+        lines.append(f"Management's own explanation of cash flow: {_quote(cash_talk[0])}")
+    else:
+        lines.append("MD&A never gives a numbers-based explanation of operating cash flow, which is unusual.")
+
+    concerns = [f for f in flags if f.level in ("red", "amber")]
+    covered = 0
+    for f in concerns:
+        topic = _topic_for(f)
+        if not topic:
+            continue
+        hit = _find(mdna_sents, topic, limit=1)
+        if hit:
+            covered += 1
+            lines.append(f"Flag “{f.title}”: MD&A does address it. {_quote(hit[0], 260)}")
+        else:
+            lines.append(f"Flag “{f.title}”: **MD&A is silent on it.** The numbers raise the issue and "
+                         "management doesn't discuss it.")
+    coverage = covered / len(concerns) if concerns else 1.0
+    if not concerns:
+        lines.append("No accounting flags fired, so there was nothing for management to explain away.")
+    return lines, coverage
+
+
+# ---------------------------------------------------------------------------
+# 2. Hidden accounting & footnote risks
+# ---------------------------------------------------------------------------
+
+RISK_PATTERNS = [
+    ("Non-GAAP measures", r"non-gaap|adjusted (?:ebitda|earnings|operating income|net income|eps|free cash flow)", False),
+    ("Purchase obligations and commitments", r"purchase obligations?|unconditional purchase|purchase commitments?", True),
+    ("Lease obligations", r"(?:operating|finance) lease (?:liabilities|obligations|commitments)", True),
+    ("Customer or supplier concentration",
+     r"(?:customer|customers|distributor|distributors|supplier)s? (?:accounted|represented) for|"
+     r"\d+(?:\.\d+)?% of (?:our )?(?:total |net )?(?:revenue|sales|net sales)", True),
+    ("Off-balance-sheet arrangements", r"off-balance[ -]sheet", False),
+    ("Material weakness in controls", r"material weakness", False),
+    ("Impairments and restructuring", r"impairment (?:charge|of goodwill|loss)|goodwill impairment|restructuring charge", False),
+    ("Legal and tax contingencies", r"(?:litigation|legal proceedings|contingenc|tax dispute|notice of deficiency).{0,120}\$\s?[\d.,]+", True),
+]
+
+
+def hidden_risks(sents: list[str]) -> list[str]:
+    lines = []
+    for name, pat, need_num in RISK_PATTERNS:
+        hits = _find(sents, pat, limit=1, need_number=need_num)
+        if not hits:
+            continue
+        s = hits[0]
+        if name == "Off-balance-sheet arrangements" and re.search(r"\b(?:no|not have any|do not)\b", s, re.I):
+            lines.append(f"**{name}:** the filing says there are none. {_quote(s, 220)}")
+        elif name == "Material weakness in controls" and re.search(r"\bno material weakness|not identified any", s, re.I):
+            lines.append(f"**{name}:** none reported. {_quote(s, 220)}")
+        else:
+            lines.append(f"**{name}:** {_quote(s)}")
+    if not lines:
+        lines.append("No non-GAAP measures, large commitments, concentration disclosures or control weaknesses "
+                     "were found in the sections read.")
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# 3. Moat & pricing power
+# ---------------------------------------------------------------------------
+
+POWER = (r"price increases?|increased? (?:our )?prices|raised (?:our )?prices|pricing (?:power|actions)|"
+         r"(?:membership|subscription) fee increase|increase in (?:the )?(?:membership|annual) fee|renewal rate|"
+         r"retention rate|switching costs?|brand (?:loyalty|strength)|recurring revenue|network effects?|"
+         r"market share|installed base|ecosystem")
+PRESSURE = (r"intense competition|highly competitive|significant competition|pricing pressure|price competition|"
+            r"competitive pressure|commoditi|lower prices|reduce (?:our )?prices|price reductions?|margin pressure")
+
+
+def moat(m: pd.DataFrame, all_sents: list[str], risk_sents: list[str]) -> tuple[list[str], str]:
+    lines = []
+    gm = m["gross_margin"].dropna() if "gross_margin" in m else pd.Series(dtype=float)
+    gm_trend = np.nan
+    if len(gm) >= 2:
+        gm_trend = gm.iloc[-1] - gm.iloc[0]
+        lines.append(
+            f"Gross margin went from {fmt_pct(gm.iloc[0])} in {fy_label(gm.index[0])} to {fmt_pct(gm.iloc[-1])} in "
+            f"{fy_label(gm.index[-1])} ({gm_trend * 100:+.1f} pts). "
+            + ("Holding or widening margins while growing is the clearest sign of pricing power."
+               if gm_trend >= -0.01 else "Shrinking margins suggest the company is absorbing cost or price pressure.")
+        )
+    power = _find(all_sents, POWER, limit=3)
+    pressure = _find(risk_sents or all_sents, PRESSURE, limit=2)
+    for s in power:
+        lines.append(f"Evidence for: {_quote(s, 280)}")
+    for s in pressure:
+        lines.append(f"Evidence against: {_quote(s, 280)}")
+
+    pos, neg = len(power), len(pressure)
+    trend_ok = np.isnan(gm_trend) or gm_trend >= -0.01
+    if pos >= 2 and trend_ok and (np.isnan(gm_trend) or gm.iloc[-1] >= 0.10):
+        v = "Wide" if pos >= 3 and not np.isnan(gm_trend) and gm_trend >= 0 else "Narrow"
+    elif pos >= 1 and (np.isnan(gm_trend) or gm_trend >= -0.03):
+        v = "Narrow"
+    elif not np.isnan(gm_trend) and gm_trend < -0.03 and pos == 0:
+        v = "None"
+    else:
+        v = "Unclear"
+    reason = {
+        "Wide": "repeated pricing evidence in the filing and margins that held or rose",
+        "Narrow": "some pricing evidence, but not enough to call it durable",
+        "None": "falling margins and no pricing evidence in the filing",
+        "Unclear": "the filing and the margin data point in different directions",
+    }[v]
+    lines.append(f"**Verdict: {v}.** Based on {reason}.")
+    return lines, v
+
+
+# ---------------------------------------------------------------------------
+# 4. Management candor score
+# ---------------------------------------------------------------------------
+
+def candor(mdna: str, mdna_sents: list[str], coverage: float) -> tuple[float, list[str]]:
+    fog = fog_index(mdna)
+    unc = _density(mdna, UNCERTAINTY)
+    n_words = max(len(words(mdna)), 1)
+    nongaap = len(re.findall(r"non-gaap|\badjusted (?:ebitda|earnings|operating|net|eps)", mdna, re.I))
+    nongaap_rate = nongaap / n_words * 10_000
+
+    def band(v, cuts, scores):
+        if np.isnan(v):
+            return 1.5
+        for c, sc in zip(cuts, scores):
+            if v <= c:
+                return sc
+        return scores[-1]
+
+    s_read = band(fog, [18, 20, 22, 24], [2.5, 2.0, 1.5, 1.0, 0.5])
+    s_unc = band(unc, [1.0, 1.4, 1.8, 2.4], [2.5, 2.0, 1.5, 1.0, 0.5])
+    s_cov = 2.5 * coverage
+    s_ng = band(nongaap_rate, [0.5, 3, 8], [2.5, 2.0, 1.5, 1.0])
+    score = round(s_read + s_unc + s_cov + s_ng, 1)
+
+    lines = [
+        f"**Score: {score}/10**",
+        "",
+        "| Component | Measure | Points |",
+        "|---|---|---:|",
+        f"| Readability (Fog index; plain English ≈ 12, typical 10-K ≈ 19–21) | "
+        f"{'n/a' if np.isnan(fog) else f'{fog:.1f}'} | {s_read:.1f} / 2.5 |",
+        f"| Uncertainty words per 100 words | {'n/a' if np.isnan(unc) else f'{unc:.2f}'} | {s_unc:.1f} / 2.5 |",
+        f"| Red/amber flags that MD&A actually discusses | {coverage:.0%} | {s_cov:.1f} / 2.5 |",
+        f"| Non-GAAP mentions per 10,000 words | {nongaap_rate:.1f} | {s_ng:.1f} / 2.5 |",
+        "",
+    ]
+    concrete = [s for s in mdna_sents if re.search(r"\$\s?[\d.,]+|\d+(?:\.\d+)?%", s)
+                and re.search(r"increase|decrease|due to|driven by|primarily|because", s, re.I)]
+    if concrete:
+        best = max(concrete[:200], key=lambda s: len(re.findall(r"\d", s)) - 3 * _hedge_count(s))
+        lines.append(f"Most candid line (specific numbers and a stated cause): {_quote(best)}")
+    hedgy = sorted(mdna_sents[:400], key=_hedge_count, reverse=True)
+    if hedgy and _hedge_count(hedgy[0]) >= 3:
+        lines.append(f"Most hedged line ({_hedge_count(hedgy[0])} hedge words): {_quote(hedgy[0])}")
+    return score, lines
+
+
+def _hedge_count(s: str) -> int:
+    return sum(w.lower() in HEDGES for w in words(s))
+
+
+# ---------------------------------------------------------------------------
+# Assemble the memo
+# ---------------------------------------------------------------------------
+
+def analyze(company: str, ticker: str, m: pd.DataFrame, flags: list[Flag], sections: dict[str, str],
+            filing_note: str, cur: str = "$") -> str:
+    mdna = sections.get("mdna", "") or ""
+    risk = sections.get("risk_factors", "") or ""
+    notes = sections.get("footnotes", "") or ""
+    mdna_sents, risk_sents = sentences(mdna), sentences(risk)
+    all_sents = mdna_sents + sentences(notes.replace("[...]", ". ")) + risk_sents
+
+    nvn, coverage = numbers_vs_narrative(m, flags, mdna_sents, cur)
+    risks = hidden_risks(all_sents)
+    moat_lines, moat_v = moat(m, mdna_sents + risk_sents, risk_sents)
+    score, candor_lines = candor(mdna, mdna_sents, coverage) if mdna else (np.nan, [
+        "**Score: n/a.** Item 7 (MD&A) wasn't found, so there's nothing to grade. Paste it under Paste sections."])
+
+    n_red = sum(f.level == "red" for f in flags)
+    silent = sum(1 for line in nvn if "MD&A is silent" in line)
+    bottom = (
+        f"**Bottom line.** {company}'s numbers show {n_red} red flag{'s' if n_red != 1 else ''}"
+        f"{f', and management skips {silent} of them in MD&A' if silent else ''}. "
+        f"Moat verdict from the filing: **{moat_v}**"
+        f"{'' if np.isnan(score) else f', and disclosure quality scores **{score}/10**'}. "
+        "Every quote below is copied from the 10-K, so check the full context before relying on it."
+    )
+    out = [
+        bottom, "",
+        "## 1. Numbers vs. Narrative", *[f"- {x}" for x in nvn], "",
+        "## 2. Hidden Accounting & Footnote Risks", *[f"- {x}" for x in risks], "",
+        "## 3. Moat & Pricing Power Verdict", *[f"- {x}" for x in moat_lines], "",
+        "## 4. Management Candor Score", *candor_lines, "",
+        f"_Free rule-based analysis of {filing_note}. No AI was used; scores are transparent heuristics "
+        "(Fog index per Li 2008; uncertainty words modelled on Loughran & McDonald 2011)._",
+    ]
+    return "\n".join(out)
