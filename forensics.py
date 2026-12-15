@@ -4,8 +4,6 @@ forensics.py: the accounting math and 10-K text plumbing behind the
 
 Nothing in here imports Streamlit, so every function can be tested on its own.
 """
-from __future__ import annotations
-
 import datetime as dt
 import io
 import re
@@ -185,6 +183,21 @@ def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total")
     return m
 
 
+_FIN_WORDS = re.compile(r"bank|insurance|capital markets|credit services|asset management|financial|mortgage|reit", re.I)
+
+
+def is_financial(m: pd.DataFrame, sector: str | None = None, industry: str | None = None) -> bool:
+    """Banks, insurers, brokers and REITs earn money on their balance sheet, so operating cash flow,
+    CapEx and working capital don't mean what they mean for other companies."""
+    if sector and sector.lower().startswith(("financial", "real estate")):
+        return True
+    if industry and _FIN_WORDS.search(industry):
+        return True
+    r = m.iloc[-1]
+    return bool(pd.isna(r.get("inventory")) and pd.isna(r.get("gross_profit"))
+                and pd.notna(r.get("revenue")) and r["total_assets"] > 6 * r["revenue"])
+
+
 def cumulative_oe_ratio(m: pd.DataFrame) -> float:
     ok = m["owner_earnings"].notna()
     ni = m.loc[ok, "net_income"].sum()
@@ -196,7 +209,10 @@ def fy_label(d: pd.Timestamp) -> str:
 
 
 def fy_labels(m: pd.DataFrame) -> list[str]:
-    return [fy_label(d) for d in m.index]
+    labels = [fy_label(d) for d in m.index]
+    if len(set(labels)) < len(labels):  # fiscal year-end moved: disambiguate by month
+        labels = [f"FY{d.year}-{d.month:02d}" for d in m.index]
+    return labels
 
 
 # ---------------------------------------------------------------------------
@@ -470,7 +486,11 @@ def pdf_to_text(data: bytes) -> str:
 
 
 def html_to_text(html: str) -> str:
-    from bs4 import BeautifulSoup
+    import warnings
+
+    from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
+
+    warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
     soup = BeautifulSoup(html, "lxml")
     for tag in soup(["script", "style"]):
@@ -510,6 +530,19 @@ def sec_cik(ticker: str, user_agent: str | None = None) -> int:
     if cik is None:
         raise ValueError(f"{ticker} isn't in the SEC's list of US filers")
     return int(cik)
+
+
+def sec_annual_form(ticker: str, user_agent: str | None = None) -> str | None:
+    """'10-K' for US filers (USD statements), '20-F'/'40-F' for foreign filers, None if unknown."""
+    try:
+        cik = sec_cik(ticker, user_agent)
+        r = _sec_get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", user_agent)
+        for form in r.json()["filings"]["recent"]["form"]:
+            if form in ("10-K", "20-F", "40-F"):
+                return form
+    except Exception:
+        return None
+    return None
 
 
 def edgar_latest_10k(ticker: str, user_agent: str | None = None) -> dict:
@@ -639,7 +672,12 @@ def valuation(m: pd.DataFrame, market_cap: float | None, treasury_10y: float | N
     }
 
 
-def verdict(flags: list[Flag]) -> tuple[str, str, str]:
+def verdict(flags: list[Flag], m: pd.DataFrame | None = None) -> tuple[str, str, str]:
+    if m is not None and m["net_income"].sum() <= 0:
+        burning = m["owner_earnings"].sum() < 0
+        return ("red" if burning else "amber", "Loss-making business",
+                "It lost money over the period, so the question isn't profit quality but how fast it "
+                + ("burns cash and how long it can fund itself." if burning else "can turn its cash flow into profit."))
     red = sum(f.level == "red" for f in flags)
     amber = sum(f.level == "amber" for f in flags)
     if red == 0 and amber <= 1:
@@ -672,7 +710,10 @@ def plain_english(m: pd.DataFrame, flags: list[Flag], company: str, val: dict | 
         parts.append(f"{company} lost money in total over the last {n} years, so there were no real profits to convert.")
 
     cash_beat = int((m["ocf"] > m["net_income"]).sum())
-    if cash_beat == n:
+    if m["net_income"].sum() <= 0:
+        parts.append(f"Operating cash flow came in above the accounting result in {cash_beat} of {n} years, mostly "
+                     "because losses include non-cash charges like depreciation and stock pay.")
+    elif cash_beat == n:
         parts.append("Cash from operations beat reported profit every single year, which is what you want to see.")
     elif cash_beat == 0:
         parts.append("Cash from operations fell short of reported profit in every year, a classic warning sign.")
@@ -688,7 +729,11 @@ def plain_english(m: pd.DataFrame, flags: list[Flag], company: str, val: dict | 
     else:
         parts.append("None of the accounting red-flag tests fired.")
 
-    if val and pd.notna(val.get("oe_yield")):
+    if val and pd.notna(val.get("oe_yield")) and val["oe_yield"] < 0:
+        parts.append(f"At today's market value of {fmt_money(val['market_cap'], cur)}, the business burns cash equal "
+                     f"to {fmt_pct(-val['oe_yield'])} of that value a year, so investors are paying for growth that "
+                     "hasn't shown up in cash yet.")
+    elif val and pd.notna(val.get("oe_yield")):
         line = (f"At today's market value of {fmt_money(val['market_cap'], cur)}, the business earns "
                 f"{fmt_pct(val['oe_yield'])} a year for its owners")
         if val.get("treasury_10y"):
@@ -894,14 +939,18 @@ Keep it under 900 words."""
 def build_report(ticker: str, company: str, m: pd.DataFrame, flags: list[Flag],
                  memo: str | None, filing_note: str | None, cur: str = "$",
                  thresholds: dict | None = None, source: str = "Yahoo Finance",
-                 val: dict | None = None) -> str:
+                 val: dict | None = None, financial: bool = False) -> str:
     th = thresholds or {"accrual_limit": 0.05, "bloat_margin": 0.05, "capex_limit": 0.80}
     labels = fy_labels(m)
     last = m.iloc[-1]
     cum = cumulative_oe_ratio(m)
     n = {lvl: sum(f.level == lvl for f in flags) for lvl in ("red", "amber", "green")}
     icon = {"red": "🔴 RED", "amber": "🟠 AMBER", "green": "🟢 PASS"}
-    _, headline, blurb = verdict(flags)
+    _, headline, blurb = verdict(flags, m)
+    if financial:
+        headline, blurb = ("Not a fit for this framework", "This is a financial company (bank, insurer, broker or "
+                           "REIT). Its cash flow, CapEx and working capital don't mean what they mean elsewhere, so "
+                           "treat the flags as noise.")
 
     out = [
         f"# {company} ({ticker}): 10-K Forensic & Owner Earnings Audit",

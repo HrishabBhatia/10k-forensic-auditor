@@ -64,6 +64,8 @@ st.markdown(
 .verdict-green {background:linear-gradient(90deg,rgba(61,220,151,.16),rgba(61,220,151,.03));}
 .verdict-amber {background:linear-gradient(90deg,rgba(255,181,71,.16),rgba(255,181,71,.03));}
 .verdict-red   {background:linear-gradient(90deg,rgba(255,107,107,.18),rgba(255,107,107,.03));}
+.verdict-gray  {background:linear-gradient(90deg,rgba(140,155,176,.18),rgba(140,155,176,.03));}
+.verdict-gray .verdict-icon {background:#8C9BB0;}
 .verdict-icon {width:34px;height:34px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;
                font-weight:900;font-size:1.05rem;color:#0E1117;}
 .verdict-green .verdict-icon {background:#3DDC97;} .verdict-amber .verdict-icon {background:#FFB547;}
@@ -108,8 +110,10 @@ def _yahoo_statements(ticker: str):
             inc, bal, cf = t.income_stmt, t.balance_sheet, t.cashflow
             if any(df is not None and not df.empty for df in (inc, bal, cf)):
                 return inc, bal, cf
-            last_err = ValueError("Yahoo returned no statements for this ticker")
-        except Exception as e:  # YFRateLimitError, network errors
+            raise LookupError("Yahoo has no financial statements for this ticker")
+        except LookupError:
+            raise
+        except Exception as e:  # YFRateLimitError, network errors: worth a retry
             last_err = e
     raise last_err
 
@@ -158,7 +162,26 @@ def load_market(ticker: str) -> dict:
         out["treasury_10y"] = yf.Ticker("^TNX").fast_info.last_price / 100
     except Exception:
         pass
+    pc, fc = out.get("price_currency"), out.get("fin_currency")
+    if pc and fc and pc != fc:
+        try:
+            out["fx_to_fin"] = yf.Ticker(f"{pc}{fc}=X").fast_info.last_price
+        except Exception:
+            pass
     return out
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def instrument_type(ticker: str) -> str | None:
+    try:
+        return yf.Ticker(ticker).get_history_metadata().get("instrumentType")
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def annual_form(ticker: str, ua: str) -> str | None:
+    return fx.sec_annual_form(ticker, ua)
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -341,11 +364,23 @@ with st.expander("👋 New here? How to read this page in 30 seconds"):
         "Hover the **?** next to any number for a definition."
     )
 
+load_error = None
 with st.spinner(f"Pulling annual statements for {ticker}…"):
     try:
         data = load_financials(ticker, src_key, sec_ua)
         m = fx.audit(data["inc"], data["bal"], data["cf"], years=years, capex_basis=capex_basis)
+        mkt = load_market(ticker)
     except Exception as e:
+        load_error = e
+
+if load_error is not None:
+    kind = instrument_type(ticker)
+    if kind in ("ETF", "MUTUALFUND", "INDEX", "CRYPTOCURRENCY", "CURRENCY", "FUTURE"):
+        label = {"ETF": "an ETF", "MUTUALFUND": "a mutual fund", "INDEX": "an index",
+                 "CRYPTOCURRENCY": "a cryptocurrency", "CURRENCY": "a currency", "FUTURE": "a futures contract"}[kind]
+        st.warning(f"**{ticker} is {label}, not a company.** This tool audits a single company's financial "
+                   "statements and 10-K. Try one of its biggest holdings instead.")
+    else:
         st.error(f"Couldn't build the financials for **{ticker}**.")
         hits = search_company(ticker)
         if hits and hits[0][0] != ticker:
@@ -353,14 +388,18 @@ with st.spinner(f"Pulling annual statements for {ticker}…"):
             cols = st.columns(len(hits))
             for c, (sym, name) in zip(cols, hits):
                 c.button(f"{sym} · {name}", key=f"dym_{sym}", on_click=set_ticker, args=(sym,))
-        st.caption(f"Details: {e}")
-        st.info("This tool needs a US-listed company that files 10-Ks. If Yahoo is rate-limiting, switch the data "
-                "source to **SEC EDGAR XBRL** in the sidebar.")
-        st.stop()
-    mkt = load_market(ticker)
+        st.info("This tool needs a US-listed company with at least three years of annual reports. If Yahoo is "
+                "rate-limiting, switch the data source to **SEC EDGAR XBRL** in the sidebar.")
+    with st.expander("Technical details"):
+        st.code(str(load_error)[:800])
+    st.stop()
 
 st.query_params["ticker"] = ticker
-currency = mkt.get("fin_currency") or "USD"
+currency, ccy_verified = mkt.get("fin_currency"), True
+if not currency:
+    form = annual_form(ticker, sec_ua)
+    currency = "USD" if form == "10-K" else (mkt.get("price_currency") or "USD")
+    ccy_verified = form == "10-K"
 cur = fx.currency_prefix(currency)
 company = mkt.get("name") or data.get("name") or ticker
 fy = fx.fy_labels(m)
@@ -369,8 +408,13 @@ last = m.iloc[-1]
 cum_ratio = fx.cumulative_oe_ratio(m)
 n_red = sum(f.level == "red" for f in flags)
 n_amber = sum(f.level == "amber" for f in flags)
-same_ccy = (mkt.get("price_currency") or "USD") == currency
-val = fx.valuation(m, mkt.get("market_cap") if same_ccy else None, mkt.get("treasury_10y"))
+price_ccy = mkt.get("price_currency") or "USD"
+mcap_fin = None
+if mkt.get("market_cap") and ccy_verified:
+    mcap_fin = mkt["market_cap"] if price_ccy == currency else (
+        mkt["market_cap"] * mkt["fx_to_fin"] if mkt.get("fx_to_fin") else None)
+financial = fx.is_financial(m, mkt.get("sector"), mkt.get("industry"))
+val = {} if financial else fx.valuation(m, mcap_fin, mkt.get("treasury_10y"))
 
 st.subheader(f"{company} ({ticker})")
 meta = " · ".join(x for x in (mkt.get("sector"), mkt.get("industry")) if x)
@@ -386,15 +430,25 @@ if years > len(m):
 if capex_basis == "maintenance" and not m.attrs.get("has_ppe"):
     st.caption("No PP&E data for this company, so maintenance CapEx falls back to total CapEx.")
 
-v_level, v_head, v_sub = fx.verdict(flags)
-v_icon = {"green": "✓", "amber": "!", "red": "✕"}[v_level]
+if financial:
+    v_level, v_head, v_sub = ("gray", "Not a fit for this framework",
+                              "Banks, insurers, brokers and REITs earn money on their balance sheet, so operating cash "
+                              "flow, CapEx and working capital don't mean what they mean elsewhere. Treat the flags "
+                              "below as noise, not warnings.")
+else:
+    v_level, v_head, v_sub = fx.verdict(flags, m)
+v_icon = {"green": "✓", "amber": "!", "red": "✕", "gray": "i"}[v_level]
 st.markdown(
     f"<div class='verdict verdict-{v_level}' role='status'><div class='verdict-icon' aria-hidden='true'>{v_icon}</div>"
     f"<div><div class='verdict-head'>Verdict: {v_head}</div><div class='verdict-sub'>{v_sub}</div></div></div>",
     unsafe_allow_html=True,
 )
-st.markdown(f"<div class='plain'><b>In plain English.</b> "
-            f"{html.escape(fx.plain_english(m, flags, company, val, cur))}</div>", unsafe_allow_html=True)
+if not financial:
+    st.markdown(f"<div class='plain'><b>In plain English.</b> "
+                f"{html.escape(fx.plain_english(m, flags, company, val, cur))}</div>", unsafe_allow_html=True)
+if not ccy_verified:
+    st.caption(f"⚠ Couldn't confirm the reporting currency, so figures are assumed to be in {currency} and the "
+               "valuation row is hidden.")
 
 k1, k2, k3, k4 = st.columns(4)
 k1.metric(f"Owner earnings {fy[-1]}", fx.fmt_money(last["owner_earnings"], cur),
@@ -408,7 +462,8 @@ k4.metric("Red / amber flags", f"{n_red} / {n_amber}",
 
 if val:
     v1, v2, v3, v4 = st.columns(4)
-    v1.metric("Share price", f"{cur}{mkt['price']:,.2f}" if mkt.get("price") else "n/a", help=HELP["price"])
+    v1.metric("Share price", f"{fx.currency_prefix(price_ccy)}{mkt['price']:,.2f}" if mkt.get("price") else "n/a",
+              help=HELP["price"])
     v2.metric("Market cap", fx.fmt_money(val["market_cap"], cur), help=HELP["mcap"])
     v3.metric(
         "Owner-earnings yield", fx.fmt_pct(val["oe_yield"]),
@@ -418,8 +473,9 @@ if val:
     )
     v4.metric("Price / owner earnings", "n/a" if pd.isna(val["p_oe"]) else f"{val['p_oe']:.1f}x",
               f"FCF yield {fx.fmt_pct(val['fcf_yield'])}", delta_color="off", help=HELP["poe"])
-elif mkt.get("market_cap") and not same_ccy:
-    st.caption("Valuation skipped: the share price and the financial statements are in different currencies.")
+if val and price_ccy != currency:
+    st.caption(f"Market cap converted from {price_ccy} to {currency} at today's exchange rate so it lines up with the "
+               "financial statements.")
 
 st.caption(f"🔗 Share this audit: {APP_URL}/?ticker={ticker}")
 
@@ -622,7 +678,7 @@ with tab_d:
     exp = st.session_state.get("export_memo") or {}
     memo_state = exp if exp.get("ticker") == ticker else {}
     report = fx.build_report(ticker, company, m, flags, memo_state.get("text"), memo_state.get("note"),
-                             cur, thresholds, data["source"], val)
+                             cur, thresholds, data["source"], val, financial)
     d1, d2, _ = st.columns([1, 1, 2])
     d1.download_button("⬇ Download audit report (.md)", report, file_name=f"{ticker}_forensic_audit.md",
                        mime="text/markdown", type="primary")
