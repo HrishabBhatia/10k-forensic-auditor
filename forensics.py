@@ -710,6 +710,8 @@ SECTION_PATTERNS = {
     ),
 }
 
+PARSER_VERSION = "2"  # bump whenever extraction logic changes, so cached parses are refreshed
+
 SECTION_BUDGET = {"risk_factors": 60_000, "mdna": 80_000, "footnotes": 25_000}
 
 

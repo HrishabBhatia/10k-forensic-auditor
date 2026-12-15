@@ -182,7 +182,7 @@ def load_pdf(data: bytes) -> str:
 
 
 @st.cache_data(show_spinner=False)
-def split_sections(text: str) -> dict:
+def split_sections(text: str, parser_version: str = fx.PARSER_VERSION) -> dict:
     return fx.extract_sections(text)
 
 
@@ -534,7 +534,7 @@ with tab_c:
                 try:
                     res = load_edgar(ticker, sec_ua)
                     st.session_state[filing_key] = {
-                        "sections": split_sections(res["text"]),
+                        "sections": split_sections(res["text"], fx.PARSER_VERSION),
                         "note": f"Form 10-K for period ending {res['period']}, filed {res['filed']} ({res['url']})",
                     }
                 except Exception as e:
@@ -549,7 +549,8 @@ with tab_c:
                 st.error("Almost no text came out of that PDF. It's probably a scan; "
                          "use Auto-fetch or paste the sections instead.")
             else:
-                st.session_state[filing_key] = {"sections": split_sections(text), "note": f"Uploaded PDF: {up.name}"}
+                st.session_state[filing_key] = {"sections": split_sections(text, fx.PARSER_VERSION),
+                                                "note": f"Uploaded PDF: {up.name}"}
 
     else:
         rf = st.text_area("Item 1A: Risk Factors", height=180)
