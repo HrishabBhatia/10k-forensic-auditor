@@ -6,6 +6,7 @@ Run locally:  streamlit run app.py
 from __future__ import annotations
 
 import html
+import re
 import time
 
 import anthropic
@@ -16,7 +17,11 @@ import yfinance as yf
 
 import forensics as fx
 
-st.set_page_config(page_title="10-K Forensic & Owner Earnings Auditor", page_icon="🔎", layout="wide")
+st.set_page_config(page_title="10-K Forensic & Owner Earnings Auditor", page_icon="🔎", layout="wide",
+                   menu_items={"About": "Tests whether a company's profits are backed by real cash. "
+                                        "Educational research tool, not investment advice."})
+
+APP_URL = "https://10k-forensic-auditor.streamlit.app"
 
 
 def secret(key: str, default: str = "") -> str:
@@ -28,9 +33,24 @@ def secret(key: str, default: str = "") -> str:
 
 DEFAULT_MODEL = secret("CLAUDE_MODEL", "claude-sonnet-5-5")
 QUICK_PICKS = ["NVDA", "COST", "AAPL", "MSFT", "KO", "AMZN"]
+# Colour is never the only signal: every badge, bar and verdict also carries text or an icon.
 C = {
-    "ni": "#8C9BB0", "oe": "#3DDC97", "ocf": "#5AA9E6", "ar": "#FFB547", "inv": "#C792EA",
-    "red": "#FF5C5C", "amber": "#FFB547", "green": "#3DDC97",
+    "ni": "#8C9BB0", "oe": "#3DDC97", "oe2": "#1F8A5B", "ocf": "#5AA9E6", "ar": "#FFB547", "inv": "#C792EA",
+    "red": "#FF6B6B", "amber": "#FFB547", "green": "#3DDC97",
+}
+HELP = {
+    "oe": "Net income + depreciation & amortization − CapEx − increase in working capital. "
+          "The cash an owner could take out each year without hurting the business (Buffett, 1986).",
+    "oe_ni": "Owner earnings divided by reported net income, added up over the period. "
+             "Near or above 100% means reported profit is real cash.",
+    "acc": "(Net income − operating cash flow) ÷ average total assets. Above 5% means profit is running "
+           "ahead of cash, which research links to weaker future earnings (Sloan, 1996).",
+    "flags": "How many automated accounting tests came back red (serious) or amber (watch).",
+    "price": "Latest share price from Yahoo Finance.",
+    "mcap": "Share price × shares outstanding.",
+    "yield": "Owner earnings ÷ market cap. Buffett compares this to the 10-year Treasury: below it, "
+             "you earn less today than a risk-free bond and need growth to make up the gap.",
+    "poe": "Market cap ÷ owner earnings: how many years of today's owner earnings the price represents.",
 }
 
 st.markdown(
@@ -38,29 +58,34 @@ st.markdown(
 <style>
 .block-container {padding-top: 2.2rem;}
 .hero-kicker {font-size:.78rem;letter-spacing:.14em;text-transform:uppercase;color:#3DDC97;font-weight:700;}
-.verdict {border-radius:12px;padding:16px 20px;margin:8px 0 18px;display:flex;gap:16px;align-items:center;
-          border:1px solid rgba(255,255,255,.08);}
+.verdict {border-radius:12px;padding:16px 20px;margin:8px 0 12px;display:flex;gap:16px;align-items:center;
+          border:1px solid rgba(255,255,255,.1);}
 .verdict-green {background:linear-gradient(90deg,rgba(61,220,151,.16),rgba(61,220,151,.03));}
 .verdict-amber {background:linear-gradient(90deg,rgba(255,181,71,.16),rgba(255,181,71,.03));}
-.verdict-red   {background:linear-gradient(90deg,rgba(255,92,92,.18),rgba(255,92,92,.03));}
-.verdict-dot {width:14px;height:14px;border-radius:50%;flex:none;}
-.verdict-green .verdict-dot {background:#3DDC97;} .verdict-amber .verdict-dot {background:#FFB547;}
-.verdict-red .verdict-dot {background:#FF5C5C;animation:pulse 1.4s ease-in-out infinite;}
-.verdict-head {font-size:1.15rem;font-weight:700;}
-.verdict-sub {font-size:.9rem;opacity:.8;}
-.flag {border-radius:10px;padding:14px 16px;margin-bottom:12px;border:1px solid rgba(255,255,255,.07);border-left:5px solid;}
-.flag-red   {border-left-color:#FF5C5C;background:rgba(255,92,92,.08);}
+.verdict-red   {background:linear-gradient(90deg,rgba(255,107,107,.18),rgba(255,107,107,.03));}
+.verdict-icon {width:34px;height:34px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;
+               font-weight:900;font-size:1.05rem;color:#0E1117;}
+.verdict-green .verdict-icon {background:#3DDC97;} .verdict-amber .verdict-icon {background:#FFB547;}
+.verdict-red .verdict-icon {background:#FF6B6B;animation:pulse 1.4s ease-in-out infinite;}
+.verdict-head {font-size:1.2rem;font-weight:700;}
+.verdict-sub {font-size:.95rem;opacity:.85;}
+.plain {font-size:1.02rem;line-height:1.6;padding:14px 18px;border-radius:10px;background:rgba(255,255,255,.04);
+        border:1px solid rgba(255,255,255,.08);margin-bottom:16px;}
+.plain b {color:#E6EDF3;}
+.flag {border-radius:10px;padding:14px 16px;margin-bottom:12px;border:1px solid rgba(255,255,255,.08);border-left:6px solid;}
+.flag-red   {border-left-color:#FF6B6B;background:rgba(255,107,107,.08);}
 .flag-amber {border-left-color:#FFB547;background:rgba(255,181,71,.07);}
 .flag-green {border-left-color:#3DDC97;background:rgba(61,220,151,.06);}
-.flag-check {font-size:.72rem;text-transform:uppercase;letter-spacing:.07em;opacity:.65;}
-.flag-title {font-weight:600;font-size:1.02rem;margin:6px 0 4px;}
-.flag-detail{font-size:.88rem;opacity:.85;line-height:1.45;}
-.pill {display:inline-block;font-size:.66rem;font-weight:800;letter-spacing:.08em;padding:2px 9px;border-radius:999px;margin-right:8px;color:#0E1117;}
-.flag-red .pill   {background:#FF5C5C;animation:pulse 1.4s ease-in-out infinite;}
+.flag-check {font-size:.74rem;text-transform:uppercase;letter-spacing:.07em;opacity:.75;}
+.flag-title {font-weight:650;font-size:1.04rem;margin:6px 0 4px;}
+.flag-detail{font-size:.92rem;opacity:.9;line-height:1.5;}
+.pill {display:inline-block;font-size:.7rem;font-weight:800;letter-spacing:.08em;padding:2px 9px;border-radius:999px;margin-right:8px;color:#0E1117;}
+.flag-red .pill   {background:#FF6B6B;animation:pulse 1.4s ease-in-out infinite;}
 .flag-amber .pill {background:#FFB547;}
 .flag-green .pill {background:#3DDC97;}
-.src {font-size:.72rem;padding:2px 9px;border-radius:999px;border:1px solid rgba(255,255,255,.18);opacity:.85;}
-@keyframes pulse {0%,100%{box-shadow:0 0 0 0 rgba(255,92,92,.7);}50%{box-shadow:0 0 0 7px rgba(255,92,92,0);}}
+.src {font-size:.74rem;padding:2px 9px;border-radius:999px;border:1px solid rgba(255,255,255,.22);opacity:.9;}
+@keyframes pulse {0%,100%{box-shadow:0 0 0 0 rgba(255,107,107,.7);}50%{box-shadow:0 0 0 7px rgba(255,107,107,0);}}
+@media (prefers-reduced-motion: reduce) {.flag-red .pill, .verdict-red .verdict-icon {animation:none;}}
 </style>
 """,
     unsafe_allow_html=True,
@@ -82,7 +107,7 @@ def _yahoo_statements(ticker: str):
             inc, bal, cf = t.income_stmt, t.balance_sheet, t.cashflow
             if any(df is not None and not df.empty for df in (inc, bal, cf)):
                 return inc, bal, cf
-            last_err = ValueError("Yahoo returned empty statements")
+            last_err = ValueError("Yahoo returned no statements for this ticker")
         except Exception as e:  # YFRateLimitError, network errors
             last_err = e
     raise last_err
@@ -136,6 +161,17 @@ def load_market(ticker: str) -> dict:
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
+def search_company(query: str) -> list[tuple[str, str]]:
+    """Company-name search, so people can type 'costco' instead of knowing COST."""
+    try:
+        quotes = yf.Search(query, max_results=8).quotes
+        return [(q["symbol"], q.get("longname") or q.get("shortname") or q["symbol"])
+                for q in quotes if q.get("quoteType") == "EQUITY" and "." not in q["symbol"]][:4]
+    except Exception:
+        return []
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
 def load_edgar(ticker: str, ua: str) -> dict:
     return fx.edgar_latest_10k(ticker, ua)
 
@@ -159,6 +195,10 @@ def stream_memo(api_key: str, model: str, system: str, user: str):
         yield from s.text_stream
 
 
+def looks_like_ticker(q: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z]{1,5}([.\-][A-Za-z]{1,2})?", q.strip()))
+
+
 # ---------------------------------------------------------------------------
 # Chart helpers
 # ---------------------------------------------------------------------------
@@ -168,25 +208,25 @@ def scale_for(values) -> tuple[float, str]:
     return (1e9, "bn") if mx >= 1e9 else (1e6, "m")
 
 
-def style(fig: go.Figure, title: str, ytitle: str = "", pct: bool = False, h: int = 380) -> go.Figure:
+def style(fig: go.Figure, title: str, ytitle: str = "", pct: bool = False, h: int = 400) -> go.Figure:
     fig.update_layout(
-        title=dict(text=title, x=0, font=dict(size=15)),
-        template="plotly_dark", height=h,
+        title=dict(text=title, x=0, font=dict(size=16)),
+        template="plotly_dark", height=h, font=dict(size=13),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
         margin=dict(l=10, r=10, t=50, b=10),
         legend=dict(orientation="h", yanchor="top", y=-0.12, xanchor="left", x=0),
         hovermode="x unified",
     )
-    fig.update_yaxes(title=ytitle, gridcolor="rgba(255,255,255,.07)", zerolinecolor="rgba(255,255,255,.25)",
+    fig.update_yaxes(title=ytitle, gridcolor="rgba(255,255,255,.07)", zerolinecolor="rgba(255,255,255,.3)",
                      tickformat=".0%" if pct else None)
     fig.update_xaxes(showgrid=False, type="category")
     return fig
 
 
 def badge(f: fx.Flag) -> str:
-    label = {"red": "RED FLAG", "amber": "WATCH", "green": "PASS"}[f.level]
+    label = {"red": "✕ RED FLAG", "amber": "! WATCH", "green": "✓ PASS"}[f.level]
     return (
-        f'<div class="flag flag-{f.level}"><div class="flag-check"><span class="pill">{label}</span>'
+        f'<div class="flag flag-{f.level}" role="note"><div class="flag-check"><span class="pill">{label}</span>'
         f"{html.escape(f.check)}</div><div class='flag-title'>{html.escape(f.title)}</div>"
         f"<div class='flag-detail'>{html.escape(f.detail)}</div></div>"
     )
@@ -197,21 +237,42 @@ def set_ticker(t: str):
 
 
 # ---------------------------------------------------------------------------
-# Sidebar
+# State: ?ticker=NVDA in the URL makes every audit shareable
 # ---------------------------------------------------------------------------
 
-st.session_state.setdefault("ticker", "COST")
+if "ticker" not in st.session_state:
+    qp = st.query_params.get("ticker", "COST")
+    st.session_state["ticker"] = re.sub(r"[^A-Za-z.\-]", "", qp).upper()[:10] or "COST"
+
+# ---------------------------------------------------------------------------
+# Sidebar
+# ---------------------------------------------------------------------------
 
 with st.sidebar:
     st.header("🔎 Audit setup")
     with st.form("ticker_form"):
-        t_in = st.text_input("Ticker (US-listed)", value=st.session_state["ticker"]).strip().upper()
+        t_in = st.text_input("Ticker or company name", value=st.session_state["ticker"],
+                             placeholder="e.g. NVDA or costco").strip()
         if st.form_submit_button("Run audit", type="primary") and t_in:
-            st.session_state["ticker"] = t_in
+            if looks_like_ticker(t_in):
+                st.session_state["ticker"] = t_in.upper()
+                st.session_state.pop("search_q", None)
+            else:
+                st.session_state["search_q"] = t_in
+    q = st.session_state.get("search_q")
+    if q:
+        hits = search_company(q)
+        if hits:
+            st.caption(f"Matches for “{q}”:")
+            for sym, name in hits:
+                st.button(f"{sym} · {name}", key=f"hit_{sym}", on_click=set_ticker, args=(sym,))
+        else:
+            st.warning(f"No US-listed company found for “{q}”. Try the ticker symbol.")
+
     st.caption("Quick picks")
     qcols = st.columns(3)
-    for i, q in enumerate(QUICK_PICKS):
-        qcols[i % 3].button(q, key=f"q_{q}", on_click=set_ticker, args=(q,))
+    for i, qp_ in enumerate(QUICK_PICKS):
+        qcols[i % 3].button(qp_, key=f"q_{qp_}", on_click=set_ticker, args=(qp_,))
 
     source = st.radio(
         "Financial data source", ["Auto", "Yahoo Finance", "SEC EDGAR XBRL"],
@@ -220,6 +281,14 @@ with st.sidebar:
     )
     years = st.slider("Years of history", 3, 10, 4,
                       help="Yahoo provides 4 fiscal years. Pick SEC EDGAR XBRL for up to 10.")
+    basis_label = st.radio(
+        "CapEx in owner earnings",
+        ["Total CapEx (conservative)", "Maintenance CapEx (Greenwald estimate)"],
+        help="Buffett subtracts only the CapEx needed to stay in place. Companies don't disclose it, so the "
+             "default subtracts all CapEx. The Greenwald option strips out growth CapEx "
+             "(PP&E-to-sales × the increase in sales), which is fairer to fast-growing companies.",
+    )
+    capex_basis = "maintenance" if basis_label.startswith("Maintenance") else "total"
 
     with st.expander("Red-flag thresholds"):
         accrual_limit = st.slider("Accruals ratio warning (%)", 1, 20, 5) / 100
@@ -227,16 +296,19 @@ with st.sidebar:
         materiality = st.slider("…only if the excess build is at least (% of revenue)", 0.1, 3.0, 0.5, 0.1) / 100
         capex_limit = st.slider("CapEx / operating cash flow red line (%)", 30, 100, 80) / 100
 
+    owner_key, owner_ua = secret("ANTHROPIC_API_KEY"), secret("SEC_USER_AGENT")
     with st.expander("Claude & SEC settings"):
-        api_key = st.text_input("Anthropic API key", type="password",
-                                help="Only needed for Module C. Leave blank if the app owner set one.") \
-            or secret("ANTHROPIC_API_KEY")
-        if secret("ANTHROPIC_API_KEY"):
-            st.caption("✓ The app owner's key is active.")
-        sec_ua = st.text_input("SEC contact (name + email)", value=secret("SEC_USER_AGENT"),
-                               help="The SEC requires a contact email on every request. The app owner's is used "
-                                    "if set; otherwise enter yours to use EDGAR features.")
+        api_key = st.text_input("Anthropic API key (for Module C)", type="password",
+                                help="Only needed for the Claude memo. Used for this session only, never stored.") \
+            or owner_key
+        if owner_key:
+            st.caption("✓ The app owner's Claude key is active.")
+        ua_in = st.text_input("SEC contact (name + email)", value="",
+                              help="The SEC requires a contact email on every request.")
+        if owner_ua:
+            st.caption("✓ SEC contact provided by the app owner.")
         model = st.text_input("Claude model", value=DEFAULT_MODEL)
+    sec_ua = ua_in.strip() or owner_ua
 
     st.divider()
     st.caption("Data: Yahoo Finance & SEC EDGAR · Analysis: Claude\n\nEducational research tool. Not investment advice.")
@@ -247,7 +319,7 @@ ticker = st.session_state["ticker"]
 src_key = {"Auto": "Auto", "Yahoo Finance": "Yahoo Finance", "SEC EDGAR XBRL": "SEC"}[source]
 
 # ---------------------------------------------------------------------------
-# Data
+# Header + data
 # ---------------------------------------------------------------------------
 
 st.markdown('<div class="hero-kicker">Buy-side forensic toolkit</div>', unsafe_allow_html=True)
@@ -255,17 +327,37 @@ st.title("10-K Forensic & Owner Earnings Auditor")
 st.caption("Is this company generating real cash for shareholders, or do its GAAP earnings and 10-K "
            "footnotes hide rising capital needs and business risk?")
 
+with st.expander("👋 New here? How to read this page in 30 seconds"):
+    st.markdown(
+        "1. **Pick a company** in the sidebar: type a ticker (NVDA) or a name (costco), or tap a quick pick.\n"
+        "2. **Read the verdict and the plain-English summary.** Green means reported profit is backed by real "
+        "cash; amber means mixed signals; red means several tests say profit is running ahead of cash.\n"
+        "3. **Check the valuation row.** Owner-earnings yield is what the business earns for you at today's "
+        "price. Compare it with the 10-year Treasury.\n"
+        "4. **Dig in with the tabs:** A shows the profit-to-cash bridge, B explains every red flag, C has "
+        "Claude cross-examine the 10-K, D exports a one-page memo.\n\n"
+        "Hover the **?** next to any number for a definition."
+    )
+
 with st.spinner(f"Pulling annual statements for {ticker}…"):
     try:
         data = load_financials(ticker, src_key, sec_ua)
-        m = fx.audit(data["inc"], data["bal"], data["cf"], years=years)
+        m = fx.audit(data["inc"], data["bal"], data["cf"], years=years, capex_basis=capex_basis)
     except Exception as e:
-        st.error(f"Couldn't build the financials for **{ticker}**. {e}")
-        st.info("Check the ticker is a US-listed company that files 10-Ks. If Yahoo is rate-limiting, "
-                "switch the data source to **SEC EDGAR XBRL** in the sidebar.")
+        st.error(f"Couldn't build the financials for **{ticker}**.")
+        hits = search_company(ticker)
+        if hits and hits[0][0] != ticker:
+            st.markdown("Did you mean:")
+            cols = st.columns(len(hits))
+            for c, (sym, name) in zip(cols, hits):
+                c.button(f"{sym} · {name}", key=f"dym_{sym}", on_click=set_ticker, args=(sym,))
+        st.caption(f"Details: {e}")
+        st.info("This tool needs a US-listed company that files 10-Ks. If Yahoo is rate-limiting, switch the data "
+                "source to **SEC EDGAR XBRL** in the sidebar.")
         st.stop()
     mkt = load_market(ticker)
 
+st.query_params["ticker"] = ticker
 currency = mkt.get("fin_currency") or "USD"
 cur = fx.currency_prefix(currency)
 company = mkt.get("name") or data.get("name") or ticker
@@ -280,49 +372,54 @@ val = fx.valuation(m, mkt.get("market_cap") if same_ccy else None, mkt.get("trea
 
 st.subheader(f"{company} ({ticker})")
 meta = " · ".join(x for x in (mkt.get("sector"), mkt.get("industry")) if x)
+basis_note = "maintenance CapEx (Greenwald)" if capex_basis == "maintenance" else "total CapEx"
 st.markdown(
-    f"{meta + ' · ' if meta else ''}Fiscal years {fy[0]}–{fy[-1]} · {currency} · "
+    f"{html.escape(meta) + ' · ' if meta else ''}Fiscal years {fy[0]}–{fy[-1]} · {currency} · {basis_note} · "
     f"<span class='src'>Source: {html.escape(data['source'])}</span>",
     unsafe_allow_html=True,
 )
 if years > len(m):
     st.caption(f"Only {len(m)} fiscal years available from this source. "
                "Switch to SEC EDGAR XBRL in the sidebar for a longer record.")
+if capex_basis == "maintenance" and not m.attrs.get("has_ppe"):
+    st.caption("No PP&E data for this company, so maintenance CapEx falls back to total CapEx.")
 
 v_level, v_head, v_sub = fx.verdict(flags)
+v_icon = {"green": "✓", "amber": "!", "red": "✕"}[v_level]
 st.markdown(
-    f"<div class='verdict verdict-{v_level}'><div class='verdict-dot'></div><div>"
-    f"<div class='verdict-head'>{v_head}</div><div class='verdict-sub'>{v_sub}</div></div></div>",
+    f"<div class='verdict verdict-{v_level}' role='status'><div class='verdict-icon' aria-hidden='true'>{v_icon}</div>"
+    f"<div><div class='verdict-head'>Verdict: {v_head}</div><div class='verdict-sub'>{v_sub}</div></div></div>",
     unsafe_allow_html=True,
 )
+st.markdown(f"<div class='plain'><b>In plain English.</b> "
+            f"{html.escape(fx.plain_english(m, flags, company, val, cur))}</div>", unsafe_allow_html=True)
 
 k1, k2, k3, k4 = st.columns(4)
 k1.metric(f"Owner earnings {fy[-1]}", fx.fmt_money(last["owner_earnings"], cur),
-          f"{fx.fmt_x(last['oe_to_ni'])} net income", delta_color="off")
-k2.metric(f"Owner earnings / NI ({len(m)} yrs)", fx.fmt_pct(cum_ratio))
+          f"{fx.fmt_x(last['oe_to_ni'])} net income", delta_color="off", help=HELP["oe"])
+k2.metric(f"Owner earnings / NI ({len(m)} yrs)", fx.fmt_pct(cum_ratio), help=HELP["oe_ni"])
 k3.metric(f"Accruals ratio {fy[-1]}", fx.fmt_pct(last["accruals_ratio"]),
           "above limit" if last["accruals_ratio"] > accrual_limit else "within limit",
-          delta_color="inverse" if last["accruals_ratio"] > accrual_limit else "off")
+          delta_color="inverse" if last["accruals_ratio"] > accrual_limit else "off", help=HELP["acc"])
 k4.metric("Red / amber flags", f"{n_red} / {n_amber}",
-          f"{len(flags) - n_red - n_amber} checks pass", delta_color="off")
+          f"{len(flags) - n_red - n_amber} checks pass", delta_color="off", help=HELP["flags"])
 
 if val:
     v1, v2, v3, v4 = st.columns(4)
-    v1.metric("Share price", f"{cur}{mkt['price']:,.2f}" if mkt.get("price") else "n/a")
-    v2.metric("Market cap", fx.fmt_money(val["market_cap"], cur))
+    v1.metric("Share price", f"{cur}{mkt['price']:,.2f}" if mkt.get("price") else "n/a", help=HELP["price"])
+    v2.metric("Market cap", fx.fmt_money(val["market_cap"], cur), help=HELP["mcap"])
     v3.metric(
         "Owner-earnings yield", fx.fmt_pct(val["oe_yield"]),
         (f"{val['spread'] * 100:+.1f} pts vs 10-yr Treasury ({fx.fmt_pct(val['treasury_10y'])})"
          if val.get("treasury_10y") else None),
-        delta_color="normal",
+        delta_color="normal", help=HELP["yield"],
     )
     v4.metric("Price / owner earnings", "n/a" if pd.isna(val["p_oe"]) else f"{val['p_oe']:.1f}x",
-              f"FCF yield {fx.fmt_pct(val['fcf_yield'])}", delta_color="off")
-    if val.get("treasury_10y") and val["spread"] < 0:
-        st.caption("Buffett's test: at today's price an owner earns less than a risk-free Treasury bond. "
-                   "Future growth has to close that gap for the stock to beat bonds.")
+              f"FCF yield {fx.fmt_pct(val['fcf_yield'])}", delta_color="off", help=HELP["poe"])
 elif mkt.get("market_cap") and not same_ccy:
     st.caption("Valuation skipped: the share price and the financial statements are in different currencies.")
+
+st.caption(f"🔗 Share this audit: {APP_URL}/?ticker={ticker}")
 
 tab_a, tab_b, tab_c, tab_d = st.tabs(
     ["A · Owner Earnings", "B · Red-Flag Dashboard", "C · 10-K Cross-Examiner", "D · Export Memo"]
@@ -334,7 +431,7 @@ tab_a, tab_b, tab_c, tab_d = st.tabs(
 
 with tab_a:
     st.latex(r"\text{Owner Earnings} = \text{Net Income} + \text{D\&A} - \text{CapEx} - \Delta\text{Working Capital}")
-    div, unit = scale_for(list(m["net_income"]) + list(m["owner_earnings"]))
+    div, unit = scale_for(list(m["net_income"]) + list(m["owner_earnings_total"]) + list(m["ocf"]))
     ytitle = f"{currency} {unit}"
 
     left, right = st.columns([3, 2])
@@ -342,14 +439,17 @@ with tab_a:
         fig = go.Figure()
         fig.add_bar(name="GAAP net income", x=fy, y=m["net_income"] / div, marker_color=C["ni"],
                     hovertemplate="%{y:,.2f}" + unit)
-        fig.add_bar(name="Owner earnings", x=fy, y=m["owner_earnings"] / div, marker_color=C["oe"],
-                    hovertemplate="%{y:,.2f}" + unit)
+        fig.add_bar(name="Owner earnings (total CapEx)", x=fy, y=m["owner_earnings_total"] / div,
+                    marker_color=C["oe"], hovertemplate="%{y:,.2f}" + unit)
+        if m.attrs.get("has_ppe"):
+            fig.add_bar(name="Owner earnings (maintenance CapEx est.)", x=fy, y=m["owner_earnings_maint"] / div,
+                        marker_color=C["oe2"], marker_pattern_shape="/", hovertemplate="%{y:,.2f}" + unit)
         fig.add_scatter(name="Operating cash flow", x=fy, y=m["ocf"] / div, mode="lines+markers",
                         line=dict(color=C["ocf"], width=2, dash="dot"), hovertemplate="%{y:,.2f}" + unit)
-        fig.update_layout(barmode="group", bargap=0.25)
+        fig.update_layout(barmode="group", bargap=0.2)
         st.plotly_chart(style(fig, "Reported profit vs cash owners could actually take out", ytitle), width="stretch")
     with right:
-        steps = [last["net_income"], last["da"], -last["capex"], -last["wc_investment"]]
+        steps = [last["net_income"], last["da"], -last["capex_used"], -last["wc_investment"]]
         steps = [0 if v != v else v for v in steps]
         wf = go.Figure(go.Waterfall(
             x=["Net income", "+ D&A", "− CapEx", "− ΔWC", "Owner earnings"],
@@ -360,11 +460,15 @@ with tab_a:
             increasing=dict(marker_color=C["oe"]), decreasing=dict(marker_color=C["red"]),
             totals=dict(marker_color=C["ocf"]), connector=dict(line=dict(color="rgba(255,255,255,.3)")),
         ))
-        st.plotly_chart(style(wf, f"{fy[-1]} bridge: GAAP → owner earnings", ytitle), width="stretch")
+        st.plotly_chart(style(wf, f"{fy[-1]} bridge: GAAP profit → owner earnings", ytitle), width="stretch")
 
-    st.dataframe(fx.metrics_table(m, cur, fx.TABLE_ROWS[:9]), width="stretch")
-    st.caption("Total CapEx stands in for Buffett's maintenance CapEx (companies don't split it out), so owner "
-               "earnings read conservatively for businesses spending heavily on growth.")
+    a_rows = [r for r in fx.TABLE_ROWS if r[1] in
+              ("net_income", "da", "capex_used", "wc_investment", "owner_earnings", "ocf", "fcf", "sbc",
+               "fcf_after_sbc", "oe_to_ni")]
+    st.dataframe(fx.metrics_table(m, cur, a_rows), width="stretch")
+    st.caption("Stock-based compensation is already deducted in net income, so owner earnings account for it. "
+               "Operating cash flow adds it back, which is why 'FCF after stock comp' is the fairer cash figure "
+               "for tech companies.")
 
 # ---------------------------------------------------------------------------
 # Module B: Red flags
@@ -380,11 +484,12 @@ with tab_b:
         acc = m["accruals_ratio"]
         fig = go.Figure(go.Bar(
             x=fy, y=acc, marker_color=[C["red"] if v > accrual_limit else C["oe"] for v in acc],
+            text=[f"{fx.fmt_pct(v)}{' ⚠' if v > accrual_limit else ''}" for v in acc], textposition="outside",
             hovertemplate="%{y:.2%}", name="Accruals ratio",
         ))
         fig.add_hline(y=accrual_limit, line_dash="dash", line_color=C["red"],
                       annotation_text=f"{accrual_limit:.0%} warning", annotation_position="top left")
-        st.plotly_chart(style(fig, "Accruals ratio: (NI − OCF) / total assets", pct=True, h=340), width="stretch")
+        st.plotly_chart(style(fig, "Accruals ratio: (NI − OCF) / avg. total assets", pct=True, h=360), width="stretch")
     with c2:
         ci = m["capex_intensity"]
         fig = go.Figure(go.Scatter(x=fy, y=ci, mode="lines+markers+text", text=[fx.fmt_pct(v) for v in ci],
@@ -393,19 +498,20 @@ with tab_b:
         fig.add_hline(y=0.5, line_dash="dot", line_color=C["amber"], annotation_text="50%")
         fig.add_hline(y=capex_limit, line_dash="dash", line_color=C["red"], annotation_text=f"{capex_limit:.0%}")
         fig.update_yaxes(rangemode="tozero")
-        st.plotly_chart(style(fig, "CapEx intensity: share of operating cash flow reinvested", pct=True, h=340),
+        st.plotly_chart(style(fig, "CapEx intensity: share of operating cash flow reinvested", pct=True, h=360),
                         width="stretch")
 
     fig = go.Figure()
     for col, name, color in (("rev_growth", "Revenue", C["ni"]), ("ar_growth", "Receivables", C["ar"]),
                              ("inv_growth", "Inventory", C["inv"])):
         if m[col].notna().any():
-            fig.add_bar(name=name, x=fy, y=m[col], marker_color=color, hovertemplate="%{y:+.1%}")
+            fig.add_bar(name=name, x=fy, y=m[col], marker_color=color, hovertemplate="%{y:+.1%}",
+                        text=[fx.fmt_pct(v, signed=True) for v in m[col]], textposition="outside")
     fig.update_layout(barmode="group")
     st.plotly_chart(style(fig, "Working-capital bloat: are receivables or inventory outrunning sales?",
-                          pct=True, h=360), width="stretch")
+                          pct=True, h=380), width="stretch")
 
-    with st.expander("Full metrics table"):
+    with st.expander("Full metrics table (screen-reader friendly view of every chart)"):
         st.dataframe(fx.metrics_table(m, cur), width="stretch")
 
 # ---------------------------------------------------------------------------
@@ -471,7 +577,8 @@ with tab_c:
                 st.text((sec[k][:1500] + " …") if sec[k] else "(empty)")
 
     if not api_key:
-        st.info("Module C needs an Anthropic API key: paste yours under **Claude & SEC settings** in the sidebar.")
+        st.info("The Claude memo needs an Anthropic API key: paste yours under **Claude & SEC settings** in the "
+                "sidebar. It's used for this session only. Modules A, B and D work without one.")
     run = st.button("Run cross-examination with Claude", type="primary", disabled=not (filing and api_key))
     if run:
         system, user = fx.build_memo_prompt(ticker, company, m, flags, filing["sections"], filing["note"], cur)
@@ -508,10 +615,16 @@ with tab_d:
 
 with st.expander("How the tests work"):
     st.markdown(
-        "**Owner earnings** = net income + D&A − CapEx − increase in working capital (Buffett, 1986). "
-        "**Accruals ratio** = (net income − operating cash flow) / total assets; above 5% means profit is "
-        "outrunning cash. **Working-capital bloat** flags receivables or inventory growing more than 5 points "
-        "faster than revenue. **CapEx intensity** = CapEx / operating cash flow. **Owner-earnings yield** = "
-        "owner earnings / market cap, compared with the 10-year Treasury the way Buffett compares a business "
-        "to a bond. Full write-up in the GitHub README."
+        "**Owner earnings** = net income + D&A − CapEx − increase in working capital (Buffett, 1986). The "
+        "Greenwald option subtracts only maintenance CapEx, estimating growth CapEx as average PP&E/sales × the "
+        "increase in sales.\n\n"
+        "**Accruals ratio** = (net income − operating cash flow) / average total assets; above 5% means profit is "
+        "outrunning cash (Sloan, 1996).\n\n"
+        "**Working-capital bloat** flags receivables or inventory growing more than 5 points faster than revenue, "
+        "but only when the excess build is material (at least 0.5% of revenue).\n\n"
+        "**CapEx intensity** = CapEx / operating cash flow. **Stock-based comp** is flagged when it exceeds 15% "
+        "of operating cash flow, because cash flow adds it back while owners pay for it through dilution.\n\n"
+        "**Owner-earnings yield** = owner earnings / market cap, compared with the 10-year Treasury the way "
+        "Buffett compares a business to a bond. Full write-up in the "
+        "[GitHub README](https://github.com/HrishabBhatia/10k-forensic-auditor)."
     )

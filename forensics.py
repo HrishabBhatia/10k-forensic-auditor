@@ -41,6 +41,8 @@ LABELS: dict[str, list[str]] = {
     "total_assets": ["Total Assets"],
     "receivables": ["Accounts Receivable", "Receivables", "Gross Accounts Receivable"],
     "inventory": ["Inventory"],
+    "sbc": ["Stock Based Compensation"],
+    "ppe": ["Net PPE", "Net Property Plant And Equipment"],
     # Only used if the cash flow statement has no working-capital line.
     "current_assets": ["Current Assets"],
     "cash": ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"],
@@ -59,6 +61,8 @@ SOURCES: dict[str, tuple[str, ...]] = {
     "total_assets": ("balance",),
     "receivables": ("balance",),
     "inventory": ("balance",),
+    "sbc": ("cashflow",),
+    "ppe": ("balance",),
     "current_assets": ("balance",),
     "cash": ("balance",),
     "current_liabilities": ("balance",),
@@ -118,43 +122,63 @@ def build_financials(income: pd.DataFrame, balance: pd.DataFrame, cashflow: pd.D
 # 2. Owner earnings + earnings-quality math
 # ---------------------------------------------------------------------------
 
-def compute_metrics(fin: pd.DataFrame) -> pd.DataFrame:
+def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFrame:
+    """capex_basis: "total" subtracts all CapEx (conservative); "maintenance" subtracts
+    only the Greenwald estimate of maintenance CapEx, which is closer to what Buffett meant."""
     m = fin.copy()
     m["capex"] = m["capex"].abs()
     m["da"] = m["da"].abs()
+    m["sbc"] = m["sbc"].abs()
+
+    # Greenwald: growth CapEx = (avg net PP&E / sales) x increase in sales.
+    # Maintenance CapEx = total CapEx - growth CapEx, kept between 0 and total.
+    ppe_to_sales = (m["ppe"] / m["revenue"]).mean() if m["ppe"].notna().any() else np.nan
+    growth_capex = (ppe_to_sales * m["revenue"].diff().clip(lower=0))
+    m["maint_capex"] = (m["capex"] - growth_capex).clip(lower=0)
+    m["maint_capex"] = np.minimum(m["maint_capex"], m["capex"])
+    m.loc[m["maint_capex"].isna(), "maint_capex"] = m["capex"]  # no PP&E data: fall back to total
+
     # The cash flow statement reports the *cash effect* of working capital
     # (a build-up is negative). Buffett subtracts the *investment*, so flip it.
     m["wc_investment"] = -m["change_wc"]
-    m["owner_earnings"] = (
-        m["net_income"]
-        + m["da"].fillna(0)
-        - m["capex"].fillna(0)
-        - m["wc_investment"]  # missing WC → missing OE, rather than a flattering guess
-    )
+    base = m["net_income"] + m["da"].fillna(0) - m["wc_investment"]  # missing WC -> missing OE
+    m["owner_earnings_total"] = base - m["capex"].fillna(0)
+    m["owner_earnings_maint"] = base - m["maint_capex"].fillna(0)
+    m["owner_earnings"] = m["owner_earnings_maint"] if capex_basis == "maintenance" else m["owner_earnings_total"]
+    m["capex_used"] = m["maint_capex"] if capex_basis == "maintenance" else m["capex"]
+
     m["fcf"] = m["ocf"] - m["capex"].fillna(0)
+    m["fcf_after_sbc"] = m["fcf"] - m["sbc"].fillna(0)
+    m["sbc_to_ocf"] = m["sbc"] / m["ocf"].where(m["ocf"] > 0)
 
     ni_pos = m["net_income"].where(m["net_income"] > 0)
     m["oe_to_ni"] = m["owner_earnings"] / ni_pos
     m["ocf_to_ni"] = m["ocf"] / ni_pos
-    m["accruals_ratio"] = (m["net_income"] - m["ocf"]) / m["total_assets"]
+    # Sloan (1996) scales accruals by *average* total assets; fall back to year-end for the first year.
+    avg_assets = m["total_assets"].rolling(2).mean().fillna(m["total_assets"])
+    m["accruals_ratio"] = (m["net_income"] - m["ocf"]) / avg_assets
 
     for col, out in (("revenue", "rev_growth"), ("receivables", "ar_growth"), ("inventory", "inv_growth")):
         m[out] = m[col].pct_change(fill_method=None)
+    m["dso"] = m["receivables"] / m["revenue"] * 365
 
     m["capex_intensity"] = m["capex"] / m["ocf"].where(m["ocf"] > 0)
     m.attrs = dict(fin.attrs)
+    m.attrs["capex_basis"] = capex_basis
+    m.attrs["has_ppe"] = bool(m["ppe"].notna().any())
     return m
 
 
-def audit(income, balance, cashflow, years: int = 4) -> pd.DataFrame:
+def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total") -> pd.DataFrame:
     """Full pipeline. Growth rates are computed before trimming, so an older
     partial year in the yfinance data still feeds the first displayed year."""
     fin = build_financials(income, balance, cashflow)
-    m = compute_metrics(fin)
+    m = compute_metrics(fin, capex_basis)
+    attrs = dict(m.attrs)
     m = m.dropna(subset=["net_income", "ocf"]).tail(years)
     if m.empty:
         raise ValueError("No fiscal year had both net income and operating cash flow")
-    m.attrs = dict(fin.attrs)
+    m.attrs = attrs
     return m
 
 
@@ -307,6 +331,22 @@ def detect_flags(
                 f"{fy_label(d)}. The business doesn't need most of its cash to stay competitive.",
             ))
 
+    # --- Stock-based compensation -------------------------------------------
+    sbc = m["sbc_to_ocf"].dropna()
+    if not sbc.empty:
+        latest, d = sbc.iloc[-1], sbc.index[-1]
+        fcf_sbc = m.loc[d, "fcf_after_sbc"]
+        detail = (f"{fy_label(d)}: stock comp was {latest:.0%} of operating cash flow; free cash flow after "
+                  f"paying it would be {fmt_money(fcf_sbc)}. Operating cash flow adds stock comp back, but owners "
+                  "pay for it through dilution.")
+        if latest > 0.30:
+            flags.append(Flag("red", "Stock-based comp", "Much of the 'cash flow' is paid in stock", detail))
+        elif latest > 0.15:
+            flags.append(Flag("amber", "Stock-based comp", "Stock comp inflates reported cash flow", detail))
+        else:
+            flags.append(Flag("green", "Stock-based comp", f"Stock comp only {latest:.0%} of operating cash flow",
+                              detail))
+
     # --- Owner earnings vs GAAP ---------------------------------------------
     oe, ni = m["owner_earnings"].dropna(), m["net_income"][m["owner_earnings"].notna()]
     neg = oe[oe < 0]
@@ -371,16 +411,21 @@ TABLE_ROWS = [
     ("Revenue", "revenue", "money"),
     ("Net income (GAAP)", "net_income", "money"),
     ("+ Depreciation & amortization", "da", "money"),
-    ("− Capital expenditure", "capex", "money"),
+    ("− Capital expenditure (used)", "capex_used", "money"),
     ("− Increase in working capital", "wc_investment", "money"),
     ("= Owner earnings", "owner_earnings", "money"),
     ("Operating cash flow", "ocf", "money"),
     ("Free cash flow (OCF − CapEx)", "fcf", "money"),
+    ("Stock-based compensation", "sbc", "money"),
+    ("FCF after stock comp", "fcf_after_sbc", "money"),
     ("Owner earnings / net income", "oe_to_ni", "x"),
     ("Accruals ratio", "accruals_ratio", "pct"),
     ("Revenue growth", "rev_growth", "spct"),
     ("Receivables growth", "ar_growth", "spct"),
     ("Inventory growth", "inv_growth", "spct"),
+    ("Days sales outstanding", "dso", "days"),
+    ("Total CapEx", "capex", "money"),
+    ("Maintenance CapEx (Greenwald est.)", "maint_capex", "money"),
     ("CapEx / operating cash flow", "capex_intensity", "pct"),
 ]
 
@@ -391,6 +436,7 @@ def _fmt(kind: str, v, cur: str) -> str:
         "x": lambda: fmt_x(v),
         "pct": lambda: fmt_pct(v),
         "spct": lambda: fmt_pct(v, signed=True),
+        "days": lambda: "n/a" if v is None or pd.isna(v) else f"{v:.0f} days",
     }[kind]()
 
 
@@ -499,15 +545,18 @@ XBRL_TAGS: dict[str, list[str]] = {
     "receivables": ["AccountsReceivableNetCurrent", "ReceivablesNetCurrent",
                     "AccountsNotesAndLoansReceivableNetCurrent"],
     "inventory": ["InventoryNet"],
+    "sbc": ["ShareBasedCompensation", "AllocatedShareBasedCompensationExpense"],
+    "ppe": ["PropertyPlantAndEquipmentNet",
+            "PropertyPlantAndEquipmentAndFinanceLeaseRightOfUseAssetAfterAccumulatedDepreciationAndAmortization"],
     "current_assets": ["AssetsCurrent"],
     "cash": ["CashAndCashEquivalentsAtCarryingValue",
              "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"],
     "current_liabilities": ["LiabilitiesCurrent"],
     "current_debt": ["DebtCurrent", "LongTermDebtCurrent", "ShortTermBorrowings"],
 }
-XBRL_DURATION = {"revenue", "net_income", "da", "capex", "ocf"}
+XBRL_DURATION = {"revenue", "net_income", "da", "capex", "ocf", "sbc"}
 XBRL_STATEMENT = {"revenue": "income", "net_income": "income", "da": "cashflow", "capex": "cashflow",
-                  "ocf": "cashflow"}  # everything else lives on the balance sheet
+                  "ocf": "cashflow", "sbc": "cashflow"}  # everything else lives on the balance sheet
 
 
 def _xbrl_annual(fact: dict, duration: bool) -> pd.Series | None:
@@ -593,6 +642,56 @@ def verdict(flags: list[Flag]) -> tuple[str, str, str]:
     if red <= 1:
         return "amber", "Mixed signals", "Some of the reported profit isn't reaching owners. Read the flags before trusting GAAP earnings."
     return "red", "Earnings-quality concerns", "Several independent tests say reported profit is running ahead of real cash."
+
+
+def plain_english(m: pd.DataFrame, flags: list[Flag], company: str, val: dict | None = None,
+                  cur: str = "$") -> str:
+    """A short, jargon-light reading of the numbers for people who don't live in 10-Ks."""
+    n = len(m)
+    ok = m["owner_earnings"].notna()
+    ni_sum, oe_sum = m.loc[ok, "net_income"].sum(), m.loc[ok, "owner_earnings"].sum()
+    parts = []
+    if ni_sum > 0 and oe_sum <= 0:
+        parts.append(
+            f"Over the last {n} years {company} reported {fmt_money(m['net_income'].sum(), cur)} of profit, but after "
+            f"paying for equipment and working capital the business consumed {fmt_money(-oe_sum, cur)} of cash "
+            "instead of producing any for its owners."
+        )
+    elif ni_sum > 0:
+        parts.append(
+            f"Over the last {n} years {company} reported {fmt_money(m['net_income'].sum(), cur)} of profit. "
+            f"After paying for equipment and working capital, about {fmt_pct(oe_sum / ni_sum)} of that "
+            f"({fmt_money(oe_sum, cur)}) was cash an owner could actually take out."
+        )
+    else:
+        parts.append(f"{company} lost money in total over the last {n} years, so there were no real profits to convert.")
+
+    cash_beat = int((m["ocf"] > m["net_income"]).sum())
+    if cash_beat == n:
+        parts.append("Cash from operations beat reported profit every single year, which is what you want to see.")
+    elif cash_beat == 0:
+        parts.append("Cash from operations fell short of reported profit in every year, a classic warning sign.")
+    else:
+        parts.append(f"Cash from operations beat reported profit in {cash_beat} of {n} years.")
+
+    reds = [f for f in flags if f.level == "red"]
+    ambers = [f for f in flags if f.level == "amber"]
+    if reds:
+        parts.append("The biggest concern: " + reds[0].title[0].lower() + reds[0].title[1:] + ".")
+    elif ambers:
+        parts.append("Worth watching: " + ambers[0].title[0].lower() + ambers[0].title[1:] + ".")
+    else:
+        parts.append("None of the accounting red-flag tests fired.")
+
+    if val and pd.notna(val.get("oe_yield")):
+        line = (f"At today's market value of {fmt_money(val['market_cap'], cur)}, the business earns "
+                f"{fmt_pct(val['oe_yield'])} a year for its owners")
+        if val.get("treasury_10y"):
+            better = val["oe_yield"] >= val["treasury_10y"]
+            line += (f", {'more' if better else 'less'} than the {fmt_pct(val['treasury_10y'])} a risk-free "
+                     "10-year Treasury pays")
+        parts.append(line + ".")
+    return " ".join(parts)
 
 
 def normalize(text: str) -> str:
@@ -786,6 +885,8 @@ def build_report(ticker: str, company: str, m: pd.DataFrame, flags: list[Flag],
         "",
         f"**Verdict: {headline}.** {blurb}",
         "",
+        plain_english(m, flags, company, val, cur),
+        "",
         "## Snapshot",
         "",
         f"- Owner earnings, {labels[-1]}: {fmt_money(last['owner_earnings'], cur)} "
@@ -826,6 +927,8 @@ def build_report(ticker: str, company: str, m: pd.DataFrame, flags: list[Flag],
         "",
         "---",
         "",
+        f"CapEx basis: {'Greenwald maintenance-CapEx estimate (growth CapEx = average PP&E/sales x sales increase)' if m.attrs.get('capex_basis') == 'maintenance' else 'total CapEx (conservative)'}. "
+        "Accruals are scaled by average total assets (Sloan, 1996). "
         "Method. Owner-earnings yield = latest owner earnings / current market cap, compared with the "
         "10-year Treasury yield as Buffett compares a business to a bond. "
         "Owner earnings = net income + D&A − CapEx − increase in working capital "

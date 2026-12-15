@@ -10,6 +10,7 @@ This app answers that in two passes. First it runs hard accounting tests on four
 
 | Module | What you get |
 |---|---|
+| Plain-English summary | A jargon-free paragraph that says what the numbers mean, generated from the data (no AI call needed) |
 | Verdict + valuation | One-line verdict (cash-backed / mixed / concerns), live share price, market cap, owner-earnings yield vs the 10-year Treasury, and price / owner earnings |
 | A · Owner Earnings | Buffett's owner earnings vs GAAP net income for 4–10 fiscal years, a waterfall bridging the two for the latest year, and operating cash flow overlaid |
 | B · Red-Flag Dashboard | Automated pass / watch / red-flag badges for accruals, cash divergence, receivables and inventory bloat, CapEx intensity and owner-earnings conversion, with charts for each |
@@ -33,15 +34,15 @@ Owner Earnings = Net Income + Depreciation & Amortization − CapEx − ΔWorkin
 
 Buffett's point: GAAP profit isn't what an owner can take out of the business. Depreciation is a non-cash charge, so it goes back in. But the business has to keep spending on plant and equipment, and it has to fund any build-up in receivables and inventory, so those come out.
 
-Two implementation choices worth knowing:
+Implementation choices worth knowing:
 
-1. **Total CapEx stands in for maintenance CapEx.** Buffett subtracts only the CapEx needed to keep the business where it is. Companies don't report that split, so the app subtracts all of it. Owner earnings therefore read low for companies investing heavily in growth (NVIDIA building capacity, Costco opening warehouses). Treat a low number as a question, not a verdict.
+1. **Total vs maintenance CapEx (your choice in the sidebar).** Buffett subtracts only the CapEx needed to keep the business where it is. Companies don't report that split, so the default subtracts all of it, which reads low for companies investing in growth (NVIDIA building capacity, Costco opening warehouses). The **Greenwald** option estimates growth CapEx as *average net PP&E ÷ sales × the increase in sales* and subtracts only the rest.
 2. **Sign convention for working capital.** The cash flow statement reports the *cash effect* of working capital, so a build-up shows as a negative number. The app flips it to get the *investment* in working capital and subtracts that. If a company has no working-capital line, the app derives it from the balance sheet (current assets − cash) − (current liabilities − short-term debt) and says so on screen.
 
 ### Accruals ratio
 
 ```
-Accruals Ratio = (Net Income − Operating Cash Flow) / Total Assets
+Accruals Ratio = (Net Income − Operating Cash Flow) / Average Total Assets
 ```
 
 When net income runs well ahead of operating cash flow, the gap is accruals: revenue booked but not collected, costs deferred, estimates doing the work. Academic work going back to Sloan (1996) found high-accrual companies tend to see earnings fall later. The app flags anything above **5%** (adjustable). Negative is good: cash is ahead of reported profit.
@@ -65,6 +66,14 @@ CapEx Intensity = CapEx / Operating Cash Flow
 
 How much of the cash the business generates has to go straight back into it. Under 50% passes; above 50% or rising for consecutive years is a watch item; above 80% (adjustable) is a red flag. If operating cash flow is negative, all CapEx was funded from outside and that's flagged red.
 
+### Stock-based compensation
+
+```
+SBC share = Stock-Based Compensation / Operating Cash Flow      FCF after SBC = OCF − CapEx − SBC
+```
+
+Operating cash flow adds stock comp back as "non-cash", but owners pay for it through dilution. Above 15% is a watch item; above 30% is red. Owner earnings start from net income, where stock comp is already an expense, so they already account for it.
+
 ### Owner-earnings yield
 
 ```
@@ -72,6 +81,13 @@ Owner-Earnings Yield = Owner Earnings / Market Cap
 ```
 
 Buffett frames a stock as a bond with a variable coupon. If the owner-earnings yield sits below the 10-year Treasury yield, an owner earns less today than a risk-free lender, and growth has to close the gap.
+
+## Made to be easy to use
+
+- Type a ticker **or a company name** ("costco"); quick-pick buttons for common names.
+- Every audit has its own link (`?ticker=NVDA`), so you can drop it straight into a Substack post.
+- Hover the **?** on any number for a definition; a 30-second guide sits at the top.
+- Colour is never the only signal: every badge says PASS / WATCH / RED FLAG with an icon, charts carry value labels, the pulse animation respects reduced-motion settings, and a full data table mirrors every chart for screen readers.
 
 ## How the 10-K cross-examination works
 
