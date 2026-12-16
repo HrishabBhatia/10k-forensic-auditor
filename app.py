@@ -60,7 +60,7 @@ HELP = {
              "you earn less today than a risk-free bond and need growth to make up the gap.",
     "poe": "Market cap ÷ owner earnings: how many years of today's owner earnings the price represents.",
 }
-PLOTLY_CONFIG = {"displaylogo": False, "modeBarButtonsToRemove": ["lasso2d", "select2d", "autoScale2d"]}
+PLOTLY_CONFIG = {"displaylogo": False, "displayModeBar": False}
 
 
 def show(markup: str):
@@ -673,7 +673,7 @@ with tab_c:
 
         free_memo = fa.analyze(company, ticker, m, flags, sec, filing["note"], cur)
         claude_memo = ss.get(memo_key, {}).get("text")
-        with st.container(border=True):
+        with st.container(border=True, key="memo"):
             st.markdown(claude_memo or free_memo)
         ss["export_memo"] = {"ticker": ticker, "text": claude_memo or free_memo, "note": filing["note"]}
 
@@ -722,7 +722,7 @@ with tab_d:
                            icon=":material/description:")
     if not memo_state:
         show("<div class='note'>Run the 10-K analysis first if you want the filing review in the export.</div>")
-    with st.container(border=True):
+    with st.container(border=True, key="report"):
         st.markdown(report)
 
 show(ui.how_it_works() + ui.methodology() + ui.footer())

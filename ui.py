@@ -227,6 +227,16 @@ button[data-testid^="stBaseButton-secondary"]:hover {transform:translateY(-1px);
 .note {font-size:.86rem; color:var(--muted); line-height:1.5; margin:4px 0;}
 .lead-in {color:var(--soft); line-height:1.6; margin-bottom:10px;}
 
+/* ---------- memo and report documents ---------- */
+.st-key-memo, .st-key-report {padding:8px 10px; background:var(--panel); border-radius:18px !important; animation: fadeUp .5s var(--ease) both;}
+.st-key-memo h1, .st-key-report h1 {font-size:1.5rem !important; font-weight:800 !important; letter-spacing:-.02em;}
+.st-key-memo h2, .st-key-report h2 {font-size:1.22rem !important; font-weight:750 !important; letter-spacing:-.01em;
+    padding-top:1.1rem !important; margin-top:.4rem; border-top:1px solid var(--line);}
+.st-key-memo h3, .st-key-report h3 {font-size:1.05rem !important; font-weight:700 !important;}
+.st-key-memo li, .st-key-report li, .st-key-memo p, .st-key-report p {line-height:1.65; color:var(--soft);}
+.st-key-memo strong, .st-key-report strong {color:var(--text);}
+.st-key-memo table, .st-key-report table {font-size:.9rem;}
+
 /* ---------- loading skeleton ---------- */
 .skel {border-radius:16px; background:linear-gradient(90deg,rgba(255,255,255,.035) 25%,rgba(255,255,255,.085) 37%,rgba(255,255,255,.035) 63%);
        background-size:400% 100%; animation: shimmer 1.3s ease infinite;}
@@ -244,7 +254,7 @@ button[data-testid^="stBaseButton-secondary"]:hover {transform:translateY(-1px);
 @media (prefers-reduced-motion: reduce) {
   .topnav, .hero::before, .eyebrow, .eyebrow .dot, .hero .h1, .grad, .lede, .st-key-searchbar, .st-key-searchbar_compact,
   .st-key-chips_quick, .stats, .card, .cohead, .verdict, .verdict::after, .ring, .plain, [data-testid="stMetric"],
-  .stTabs [role="tabpanel"], [data-testid="stPlotlyChart"], .flag, .flag-red .pill, .skel {animation: none !important;}
+  .stTabs [role="tabpanel"], [data-testid="stPlotlyChart"], .flag, .flag-red .pill, .skel, .st-key-memo, .st-key-report {animation: none !important;}
   .verdict::after {display:none;}
   .card, [data-testid="stMetric"], .flag, button {transition: none !important;}
   .card:hover, [data-testid="stMetric"]:hover, .flag:hover, button:hover {transform: none !important;}

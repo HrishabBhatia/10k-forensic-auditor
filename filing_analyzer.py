@@ -129,7 +129,17 @@ FLAG_TOPICS = {
 }
 
 
+# An accruals flag asks why cash trailed profit, so a sentence only counts as an explanation when it ties
+# operating cash flow to its drivers (working capital, timing, taxes) or compares it with net income.
+_CASH = r"(?:operating (?:activities|cash)|cash (?:provided|generated|flows?|from operations))"
+_DRIVERS = (r"(?:receivable|inventor|working capital|prepaid|payable|deferred revenue|timing|collection|"
+            r"tax(?:es)? paid|payments? (?:for|of) tax|net income|partially offset|offset by|supply agreement)")
+ACCRUAL_EXPLAIN = rf"{_CASH}.{{0,220}}{_DRIVERS}|{_DRIVERS}.{{0,220}}{_CASH}"
+
+
 def _topic_for(f: Flag) -> str | None:
+    if f.check in ("Accruals ratio", "Cash divergence"):
+        return ACCRUAL_EXPLAIN
     if f.check == "Working capital bloat":
         return FLAG_TOPICS["Working capital bloat|Receivables" if "Receivable" in f.title else
                            "Working capital bloat|Inventory"]
@@ -147,8 +157,10 @@ def numbers_vs_narrative(m: pd.DataFrame, flags: list[Flag], mdna_sents: list[st
         f"{fmt_money(abs(gap), cur)}."
     )
     cause = r"due to|driven by|primarily|result(?:ed|ing)? (?:from|of)|reflect|because|increase|decrease"
-    cash_talk = [x for x in _find(mdna_sents, FLAG_TOPICS["Accruals ratio"], limit=6, need_number=True)
-                 if re.search(cause, x, re.I)] or _find(mdna_sents, FLAG_TOPICS["Accruals ratio"], limit=1)
+    cash_talk = (_find(mdna_sents, ACCRUAL_EXPLAIN, limit=1)
+                 or [x for x in _find(mdna_sents, FLAG_TOPICS["Accruals ratio"], limit=6, need_number=True)
+                     if re.search(cause, x, re.I)]
+                 or _find(mdna_sents, FLAG_TOPICS["Accruals ratio"], limit=1))
     if cash_talk:
         lines.append(f"Management's own explanation of cash flow: {_quote(cash_talk[0])}")
     else:
