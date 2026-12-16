@@ -1,8 +1,10 @@
 """
 Look and feel for the 10-K Forensic Auditor: one stylesheet plus small HTML builders.
 
-Every animation is decorative and switched off for people who ask their OS for reduced motion.
-Colour is never the only signal: verdicts, flags and rings always carry text too.
+Design: a dark photographic hero and company band over a light, card-based page, with one blue accent.
+Green and red only ever mean good and bad. Real imagery only: company logos, live price sparklines,
+screenshots of the app itself, and two credited Unsplash photographs.
+Every animation is subtle and switched off for people who ask their OS for reduced motion.
 """
 from __future__ import annotations
 
@@ -10,258 +12,303 @@ import html
 import re
 
 GITHUB_URL = "https://github.com/HrishabBhatia/10k-forensic-auditor"
+ASSETS = "https://raw.githubusercontent.com/HrishabBhatia/10k-forensic-auditor/main/assets"
+# Free under the Unsplash License; credited in the footer.
+HERO_PHOTO = "https://images.unsplash.com/photo-1631216166880-9e9b51577962?w=2200&q=75&auto=format&fit=crop"
+BAND_PHOTO = "https://images.unsplash.com/photo-1560221328-12fe60f83ab8?w=2200&q=70&auto=format&fit=crop"
+CREDITS = [("Tomas Eidsvold", "https://unsplash.com/photos/brown-concrete-building-during-daytime-Vhr4lk8gNBk"),
+           ("Nicholas Cappello", "https://unsplash.com/photos/close-up-photo-of-monitor-displaying-graph-Wb63zqJ5gnE")]
+
+e = html.escape
 
 CSS = """
 <style>
 @property --p {syntax: '<number>'; inherits: false; initial-value: 0;}
 :root {
-  --bg:#0B0F14; --card:#10161E; --panel:rgba(255,255,255,.028); --line:rgba(255,255,255,.08);
-  --line2:rgba(255,255,255,.15); --text:#E6EDF3; --muted:#93A1B3; --soft:#C9D4E0;
-  --g:#3DDC97; --b:#5AA9E6; --a:#FFB547; --r:#FF6B6B; --ease:cubic-bezier(.2,.8,.2,1);
+  --navy:#0A1120; --bg:#F4F6FA; --card:#FFFFFF; --line:#E3E8EF; --line2:#CBD5E1;
+  --text:#0F172A; --soft:#334155; --muted:#5B6B7F; --blue:#0E66F0; --blue-d:#0A55CC; --sky:#5AA2FF;
+  --g:#0F9F6E; --a:#D97706; --r:#DC3545; --ease:cubic-bezier(.2,.8,.2,1);
+  --shadow:0 1px 2px rgba(15,23,42,.05), 0 4px 16px rgba(15,23,42,.04);
+  --gutter:max(20px, calc(50vw - 610px));
 }
-.stApp {
-  background:
-    radial-gradient(900px 480px at 8% -6%, rgba(61,220,151,.10), transparent 62%),
-    radial-gradient(820px 460px at 96% -4%, rgba(90,169,230,.09), transparent 60%),
-    var(--bg) !important;
-}
-[data-testid="stHeader"] {background: transparent;}
-[data-testid="stDecoration"] {display: none;}
-.block-container {max-width: 1220px; padding-top: 3.6rem; padding-bottom: 2rem;}
+.stApp {background: var(--bg) !important;}
+[data-testid="stHeader"], [data-testid="stDecoration"] {display: none !important;}
+[data-testid="stMain"] {overflow-x: hidden;}
+/* stylesheet-only blocks take no space (removes the gap above the hero) */
+[data-testid="stElementContainer"]:has([data-testid="stMarkdownContainer"] > style:first-child) {display: none;}
+.block-container {max-width: 1220px; padding-top: 0 !important; padding-bottom: 0 !important;}
 
-/* ---------- motion ---------- */
-@keyframes fadeUp {from {opacity:0; transform:translateY(14px);} to {opacity:1; transform:none;}}
-@keyframes fadeDown {from {opacity:0; transform:translateY(-10px);} to {opacity:1; transform:none;}}
-@keyframes shine {to {background-position: 200% center;}}
-@keyframes ping {0% {box-shadow:0 0 0 0 rgba(61,220,151,.7);} 80%,100% {box-shadow:0 0 0 9px rgba(61,220,151,0);}}
-@keyframes sweep {from {transform:translateX(-110%);} to {transform:translateX(110%);}}
+/* ---------- motion (subtle) ---------- */
+@keyframes fadeUp {from {opacity:0; transform:translateY(12px);} to {opacity:1; transform:none;}}
+@keyframes ringfill {from {--p: 0;}}
 @keyframes shimmer {0% {background-position:100% 50%;} 100% {background-position:0 50%;}}
 @keyframes spin {to {transform: rotate(360deg);}}
-@keyframes ringfill {from {--p: 0;}}
-@keyframes pulse {0%,100% {box-shadow:0 0 0 0 rgba(255,107,107,.7);} 50% {box-shadow:0 0 0 7px rgba(255,107,107,0);}}
-@keyframes drift {from {transform: translate3d(-3%, -2%, 0) scale(1);} to {transform: translate3d(3%, 2%, 0) scale(1.08);}}
+
+/* ---------- full-bleed dark bands (hero, company header) ---------- */
+.st-key-hero, .st-key-band {
+  width: 100vw !important; max-width: 100vw; margin-left: calc(50% - 50vw) !important;
+  padding: 18px var(--gutter) 0 var(--gutter); color: #fff; position: relative;
+}
+.st-key-hero {
+  background: linear-gradient(90deg, rgba(7,12,24,.95) 0%, rgba(7,12,24,.86) 42%, rgba(7,12,24,.55) 100%),
+              url(%HERO%) center 30% / cover no-repeat, var(--navy);
+  padding-bottom: 76px;
+}
+.st-key-band {
+  background: linear-gradient(90deg, rgba(7,12,24,.97) 0%, rgba(7,12,24,.9) 55%, rgba(7,12,24,.78) 100%),
+              url(%BAND%) center / cover no-repeat, var(--navy);
+  padding-bottom: 24px;
+}
+@media (max-width: 640px) {.st-key-hero {padding-bottom: 44px;}}
 
 /* ---------- top nav ---------- */
-.topnav {display:flex; align-items:center; justify-content:space-between; gap:16px; padding:0 2px 10px;
-         animation: fadeDown .6s var(--ease) both;}
-.brand {display:flex; align-items:center; gap:10px; font-weight:750; font-size:1.02rem; letter-spacing:-.01em; color:var(--text);}
-.brand .mark {height:32px; padding:0 9px; border-radius:10px; display:grid; place-items:center; flex:none;
-              background:linear-gradient(135deg,#3DDC97,#5AA9E6); color:#06120C; font-weight:900; font-size:.8rem;
-              box-shadow:0 8px 22px -8px rgba(61,220,151,.7);}
-.brand .dim {color:var(--muted); font-weight:500;}
-.navlinks {display:flex; align-items:center; gap:22px; font-size:.9rem;}
-.navlinks a {color:var(--muted) !important; text-decoration:none !important; transition:color .2s;}
-.navlinks a:hover {color:var(--text) !important;}
-.navlinks a.pill-link {border:1px solid var(--line2); padding:7px 14px; border-radius:999px; transition:border-color .2s, color .2s;}
-.navlinks a.pill-link:hover {border-color:rgba(61,220,151,.6); color:var(--g) !important;}
+.topnav {display:flex; align-items:center; justify-content:space-between; gap:16px; padding:4px 0 6px;}
+.brand {display:flex; align-items:center; gap:10px; font-weight:750; font-size:1.02rem; letter-spacing:-.01em; color:#fff;}
+.brand .mark {height:30px; padding:0 8px; border-radius:8px; display:grid; place-items:center; flex:none;
+              background:var(--blue); color:#fff; font-weight:850; font-size:.78rem; letter-spacing:.02em;}
+.brand .dim {color:rgba(255,255,255,.6); font-weight:500;}
+.navlinks {display:flex; align-items:center; gap:24px; font-size:.9rem;}
+.navlinks a {color:rgba(255,255,255,.72) !important; text-decoration:none !important; transition:color .2s;}
+.navlinks a:hover {color:#fff !important;}
+.navlinks a.pill-link {border:1px solid rgba(255,255,255,.3); padding:6px 14px; border-radius:8px;}
+.navlinks a.pill-link:hover {border-color:#fff;}
 @media (max-width: 640px) {.navlinks a:not(.pill-link) {display:none;} .brand .dim {display:none;}}
 
-/* ---------- hero ---------- */
-.hero {position:relative; text-align:center; padding:40px 0 22px;}
-.hero::before {content:""; position:absolute; inset:-40px -10% auto; height:420px; z-index:-1; pointer-events:none;
-               background: radial-gradient(420px 240px at 30% 40%, rgba(61,220,151,.16), transparent 70%),
-                           radial-gradient(420px 240px at 70% 30%, rgba(90,169,230,.14), transparent 70%);
-               filter: blur(10px); animation: drift 14s ease-in-out infinite alternate;}
-.eyebrow {display:inline-flex; gap:9px; align-items:center; font-size:.8rem; font-weight:600; color:#BFEFD9;
-          background:rgba(61,220,151,.08); border:1px solid rgba(61,220,151,.28); padding:6px 14px; border-radius:999px;
-          animation: fadeUp .6s .05s var(--ease) both;}
-.eyebrow .dot {width:7px; height:7px; border-radius:50%; background:var(--g); animation: ping 2s infinite;}
-.hero .h1 {font-size:clamp(2.2rem, 5.4vw, 4rem); line-height:1.04; letter-spacing:-.04em; font-weight:800;
-           margin:22px auto 16px; max-width:900px; color:var(--text); animation: fadeUp .7s .12s var(--ease) both;}
-.grad {background:linear-gradient(90deg,#3DDC97 0%,#5AA9E6 50%,#3DDC97 100%); background-size:200% auto;
-       -webkit-background-clip:text; background-clip:text; color:transparent; animation: shine 6s linear infinite;}
-.lede {color:var(--muted); font-size:1.13rem; max-width:690px; margin:0 auto !important; line-height:1.6; text-align:center;
-       animation: fadeUp .7s .2s var(--ease) both;}
+/* ---------- hero copy ---------- */
+.eyebrow {display:inline-block; font-size:.74rem; font-weight:700; letter-spacing:.14em; text-transform:uppercase;
+          color:var(--sky); margin-top:58px;}
+.hero-h1 {font-size:clamp(2.4rem, 5.2vw, 4.25rem); line-height:1.03; letter-spacing:-.04em; font-weight:800;
+          color:#fff; max-width:780px; margin:14px 0 18px; animation: fadeUp .7s var(--ease) both;}
+.hero-h1 .accent {color:var(--sky);}
+.hero-lede {color:rgba(255,255,255,.8); font-size:1.14rem; line-height:1.6; max-width:610px; margin:0;
+            animation: fadeUp .7s .08s var(--ease) both;}
 
-/* ---------- search bar ---------- */
-.st-key-searchbar {max-width:820px; margin:18px auto 0; animation: fadeUp .7s .28s var(--ease) both;}
-.st-key-searchbar_compact {margin:0 0 6px; animation: fadeDown .5s var(--ease) both;}
-[class*="st-key-searchbar"] [data-baseweb="input"] {border-radius:14px; background:rgba(255,255,255,.035);
-    transition: box-shadow .25s, border-color .25s, background .25s;}
-[class*="st-key-searchbar"] [data-baseweb="input"]:focus-within {box-shadow:0 0 0 4px rgba(61,220,151,.16);
-    border-color:var(--g); background:rgba(255,255,255,.05);}
-.st-key-searchbar [data-baseweb="input"] {height:56px;}
-.st-key-searchbar input {height:100%; font-size:1.06rem; padding-left:18px;}
-.st-key-searchbar button {min-height:56px; border-radius:14px;}
-.st-key-searchbar_compact [data-baseweb="input"] {height:46px;}
-.st-key-searchbar_compact input {height:100%;}
-.st-key-searchbar_compact button {min-height:46px; border-radius:12px;}
+/* ---------- search ---------- */
+.st-key-searchbar {max-width:800px; margin-top:22px; animation: fadeUp .7s .14s var(--ease) both;}
+.st-key-searchbar_compact {margin:6px 0 2px;}
 [class*="st-key-searchbar"] [data-testid="stForm"] {border:0; padding:0;}
 [class*="st-key-searchbar"] [data-testid="InputInstructions"] {display:none;}
+.st-key-hero [data-testid="stTextInputRootElement"], .st-key-band [data-testid="stTextInputRootElement"] {
+  background: rgba(255,255,255,.08) !important; border: 1px solid rgba(255,255,255,.24) !important; border-radius:10px;
+  transition: border-color .2s, box-shadow .2s, background .2s;}
+.st-key-hero input, .st-key-band input {color:#fff !important; -webkit-text-fill-color:#fff !important; caret-color:#fff;}
+.st-key-hero input::placeholder, .st-key-band input::placeholder {color:rgba(255,255,255,.55) !important;
+  -webkit-text-fill-color:rgba(255,255,255,.55) !important;}
+.st-key-hero [data-testid="stTextInputRootElement"]:focus-within, .st-key-band [data-testid="stTextInputRootElement"]:focus-within {
+  border-color: var(--sky) !important; box-shadow: 0 0 0 3px rgba(90,162,255,.25);}
+.st-key-searchbar [data-testid="stTextInputRootElement"] {height:56px;}
+.st-key-searchbar input {height:100%; font-size:1.04rem; padding-left:16px;}
+.st-key-searchbar button {min-height:56px; border-radius:10px;}
+.st-key-searchbar_compact [data-testid="stTextInputRootElement"] {height:46px;}
+.st-key-searchbar_compact input {height:100%;}
+.st-key-searchbar_compact button {min-height:46px; border-radius:10px;}
+.st-key-hero [data-testid="stPopover"] button, .st-key-band [data-testid="stPopover"] button {
+  background: rgba(255,255,255,.08) !important; border-color: rgba(255,255,255,.22) !important; color:#fff !important;}
+.st-key-hero [data-testid="stPopover"] button *, .st-key-band [data-testid="stPopover"] button * {color:#fff !important;}
 
 /* ---------- buttons ---------- */
-button[data-testid^="stBaseButton-primary"] {background:linear-gradient(135deg,#3DDC97,#2FC6A6) !important;
-    color:#06120C !important; border:0 !important; font-weight:700 !important;
-    box-shadow:0 10px 26px -12px rgba(61,220,151,.8); transition: transform .15s var(--ease), box-shadow .2s, filter .2s;}
-button[data-testid^="stBaseButton-primary"] p, button[data-testid^="stBaseButton-primary"] span {color:#06120C !important; font-weight:700;}
-button[data-testid^="stBaseButton-primary"]:hover {transform:translateY(-1px); filter:brightness(1.06);
-    box-shadow:0 14px 32px -12px rgba(61,220,151,.95);}
-button[data-testid^="stBaseButton-primary"]:active {transform:none;}
-button[data-testid^="stBaseButton-secondary"], [data-testid="stPopover"] button {transition: border-color .2s, color .2s, transform .15s, background .2s;}
-button[data-testid^="stBaseButton-secondary"]:hover {transform:translateY(-1px);}
+button[data-testid^="stBaseButton-primary"] {background: var(--blue) !important; border: 1px solid var(--blue) !important;
+  color:#fff !important; font-weight:650 !important; transition: background .2s, transform .15s var(--ease), box-shadow .2s;}
+button[data-testid^="stBaseButton-primary"] * {color:#fff !important;}
+button[data-testid^="stBaseButton-primary"]:hover {background: var(--blue-d) !important; transform: translateY(-1px);
+  box-shadow: 0 8px 20px -10px rgba(14,102,240,.8);}
+button[data-testid^="stBaseButton-secondary"] {background:#fff; border-color: var(--line2); color: var(--text);
+  transition: border-color .2s, color .2s, transform .15s var(--ease), box-shadow .2s;}
+button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); color: var(--blue); transform: translateY(-1px);}
 
-/* ---------- chips ---------- */
-[class*="st-key-chips"] button {border-radius:999px !important; min-height:34px !important; padding:4px 12px !important;
-    background:rgba(255,255,255,.03) !important; border:1px solid var(--line2) !important;}
-[class*="st-key-chips"] button p {font-size:.86rem !important;}
-[class*="st-key-chips"] button:hover {border-color:rgba(61,220,151,.65) !important; color:var(--g) !important;
-    background:rgba(61,220,151,.07) !important; box-shadow:0 8px 22px -14px rgba(61,220,151,.9);}
-.st-key-chips_quick {animation: fadeUp .7s .36s var(--ease) both; margin-top:4px;}
-.chip-label {font-size:.78rem; color:var(--muted); text-transform:uppercase; letter-spacing:.1em; font-weight:700; padding-right:4px;}
+/* ---------- chips (dark inside bands, light elsewhere) ---------- */
+[class*="st-key-chips"] button {border-radius:8px !important; min-height:32px !important; padding:3px 12px !important;}
+[class*="st-key-chips"] button p {font-size:.84rem !important; font-weight:600 !important;}
+.st-key-hero [class*="st-key-chips"] button, .st-key-band [class*="st-key-chips"] button {
+  background-color: rgba(255,255,255,.07) !important; border: 1px solid rgba(255,255,255,.2) !important; color:#fff !important;}
+.st-key-hero [class*="st-key-chips"] button *, .st-key-band [class*="st-key-chips"] button * {color:#fff !important;}
+.st-key-hero [class*="st-key-chips"] button:hover, .st-key-band [class*="st-key-chips"] button:hover {
+  background-color: rgba(255,255,255,.16) !important; border-color: rgba(255,255,255,.45) !important; transform:none;}
+.chip-label {font-size:.76rem; color:rgba(255,255,255,.62); font-weight:650; padding-right:2px;}
+.light .chip-label, .chip-label.light {color: var(--muted);}
+.st-key-chips_quick {margin-top:12px; animation: fadeUp .7s .2s var(--ease) both;}
 
-/* ---------- landing sections ---------- */
-.stats {display:flex; justify-content:center; flex-wrap:wrap; gap:14px 48px; margin:34px 0 8px;
-        animation: fadeUp .7s .44s var(--ease) both;}
-.stat {text-align:center;} .stat b {display:block; font-size:1.55rem; font-weight:800; letter-spacing:-.02em; color:var(--text);}
-.stat span {color:var(--muted); font-size:.86rem;}
-.section {margin:64px 0 0;}
-.kicker {font-size:.76rem; font-weight:800; letter-spacing:.16em; text-transform:uppercase; color:var(--g);}
-.section-h {font-size:clamp(1.5rem, 3vw, 2.1rem); font-weight:800; letter-spacing:-.03em; margin:8px 0 22px; color:var(--text);}
-.grid3 {display:grid; grid-template-columns:repeat(3,1fr); gap:16px;}
+/* ---------- section headers ---------- */
+.section {margin:72px 0 0;}
+.kicker {font-size:.74rem; font-weight:800; letter-spacing:.16em; text-transform:uppercase; color:var(--blue);}
+.section-h {font-size:clamp(1.6rem, 3.2vw, 2.4rem); font-weight:800; letter-spacing:-.03em; margin:8px 0 8px; color:var(--text);}
+.section-sub {color:var(--muted); font-size:1.02rem; line-height:1.6; max-width:680px; margin:0 0 26px;}
+.center {text-align:center;} .center .section-sub {margin-left:auto; margin-right:auto;}
+.sec {display:flex; align-items:baseline; gap:12px; margin:30px 0 12px; color:var(--text); font-size:.82rem;
+      font-weight:800; letter-spacing:.14em; text-transform:uppercase;}
+.sec .num {color:var(--line2); font-size:1.5rem; font-weight:800; letter-spacing:0;}
+
+/* ---------- cards ---------- */
+.grid3 {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:18px;}
 .grid5 {display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:14px;}
-.grid5 .card {padding:20px 18px;}
-.card {background:var(--panel); border:1px solid var(--line); border-radius:18px; padding:22px;
-       transition: transform .3s var(--ease), border-color .3s, background .3s, box-shadow .3s; animation: fadeUp .7s var(--ease) both;}
-.card:hover {transform:translateY(-4px); border-color:rgba(61,220,151,.35); background:rgba(61,220,151,.035);
-             box-shadow:0 18px 40px -24px rgba(61,220,151,.5);}
-.grid3 .card:nth-child(2), .grid5 .card:nth-child(2) {animation-delay:.07s;}
-.grid3 .card:nth-child(3), .grid5 .card:nth-child(3) {animation-delay:.14s;}
-.grid5 .card:nth-child(4) {animation-delay:.21s;} .grid5 .card:nth-child(5) {animation-delay:.28s;}
-.ico {width:42px; height:42px; border-radius:12px; display:grid; place-items:center; margin-bottom:14px;
-      background:rgba(61,220,151,.1); color:var(--g);}
-.ico.blue {background:rgba(90,169,230,.12); color:var(--b);} .ico.amber {background:rgba(255,181,71,.12); color:var(--a);}
+.card {background:var(--card); border:1px solid var(--line); border-radius:14px; padding:22px; box-shadow:var(--shadow);
+       transition: transform .3s var(--ease), box-shadow .3s, border-color .3s; animation: fadeUp .6s var(--ease) both;}
+.card:hover {transform:translateY(-3px); box-shadow:0 14px 34px -18px rgba(15,23,42,.28); border-color:#D3DCE8;}
 .card-t {font-weight:750; font-size:1.06rem; margin-bottom:6px; color:var(--text);}
-.card p {color:var(--muted); font-size:.93rem; line-height:1.58; margin:0;}
-.card code {display:inline-block; white-space:normal; font-size:.76rem; color:var(--soft); background:rgba(255,255,255,.06);
-            padding:2px 7px; border-radius:6px; margin:0 0 8px;}
-.step-n {font-size:.8rem; font-weight:800; color:var(--g); letter-spacing:.1em; margin-bottom:10px;}
+.card p {color:var(--muted); font-size:.93rem; line-height:1.6; margin:0;}
+.card code {display:inline-block; font-size:.76rem; color:var(--soft); background:#F1F5F9; border:1px solid var(--line);
+            padding:2px 7px; border-radius:6px; margin:0 0 8px; white-space:normal;}
+.ico {width:40px; height:40px; border-radius:10px; display:grid; place-items:center; margin-bottom:14px;
+      background:#EAF2FF; color:var(--blue);}
+.ico.amber {background:#FEF3E2; color:var(--a);} .ico.green {background:#E7F7F1; color:var(--g);}
+.step-n {font-size:.78rem; font-weight:800; color:var(--blue); letter-spacing:.12em; margin-bottom:10px;}
 @media (max-width: 1100px) {.grid5 {grid-template-columns:repeat(3,minmax(0,1fr));}}
-@media (max-width: 860px) {.grid3, .grid5 {grid-template-columns:1fr;}}
+@media (max-width: 820px) {.grid3, .grid5 {grid-template-columns:1fr;}}
 
-/* ---------- report header ---------- */
-.cohead {display:flex; gap:16px; align-items:center; margin:14px 0 2px; animation: fadeUp .5s var(--ease) both;}
-.mono {width:56px; height:56px; border-radius:16px; display:grid; place-items:center; flex:none; font-weight:800; font-size:1.35rem;
-       background:linear-gradient(135deg,rgba(61,220,151,.28),rgba(90,169,230,.28)); border:1px solid var(--line2); color:var(--text);}
-.coname {font-size:clamp(1.4rem,3vw,1.9rem); font-weight:800; letter-spacing:-.025em; line-height:1.15; color:var(--text);}
-.cometa {display:flex; flex-wrap:wrap; gap:7px; margin-top:7px; align-items:center;}
-.tag {font-size:.76rem; padding:3px 10px; border-radius:999px; background:rgba(255,255,255,.05); border:1px solid var(--line); color:var(--soft); white-space:nowrap;}
-.tag.tick {background:rgba(61,220,151,.12); border-color:rgba(61,220,151,.38); color:var(--g); font-weight:800; letter-spacing:.05em;}
-.tag.src {border-style:dashed;}
+/* product preview cards: real screenshots of the app */
+.shot {padding:0; overflow:hidden;}
+.shot .frame {background:#E9EFF8; padding:18px 18px 0; height:230px; overflow:hidden; border-bottom:1px solid var(--line);}
+.shot .frame img {width:100%; border-radius:10px 10px 0 0; box-shadow:0 10px 30px -12px rgba(15,23,42,.35);
+                  display:block; transition: transform .5s var(--ease);}
+.shot:hover .frame img {transform: translateY(-6px);}
+.shot .body {padding:18px 22px 22px;}
+
+/* ---------- market snapshot cards ---------- */
+[class*="st-key-stock_"] {background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px 16px 12px;
+  box-shadow:var(--shadow); transition: transform .3s var(--ease), box-shadow .3s, border-color .3s; animation: fadeUp .6s var(--ease) both;}
+[class*="st-key-stock_"]:hover {transform:translateY(-3px); box-shadow:0 14px 34px -18px rgba(15,23,42,.28); border-color:#C9D6EA;}
+[class*="st-key-stock_"] button {width:100%; min-height:36px; border-radius:8px;}
+.sc-top {display:flex; align-items:center; gap:11px;}
+.logo {width:38px; height:38px; border-radius:10px; border:1px solid var(--line); background:#fff; object-fit:contain;
+       padding:5px; flex:none; display:grid; place-items:center; font-weight:800; color:var(--soft); font-size:1rem;}
+.sc-tick {font-weight:800; color:var(--text); font-size:.98rem; letter-spacing:.01em;}
+.sc-name {color:var(--muted); font-size:.82rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+.sc-row {display:flex; align-items:flex-end; justify-content:space-between; gap:10px; margin-top:12px;}
+.sc-price {font-weight:750; font-size:1.25rem; color:var(--text); letter-spacing:-.01em;}
+.up {color:var(--g); font-weight:700; font-size:.86rem;} .down {color:var(--r); font-weight:700; font-size:.86rem;}
+.spark {display:block; width:100%; height:42px; margin:8px 0 4px;}
+.note {font-size:.85rem; color:var(--muted); line-height:1.5; margin:4px 0;}
+
+/* ---------- research band (dark, full bleed) ---------- */
+.research {margin:80px calc(50% - 50vw) 0; padding:64px var(--gutter); color:#fff;
+  background: linear-gradient(90deg, rgba(7,12,24,.96), rgba(7,12,24,.88) 60%, rgba(7,12,24,.8)), url(%BAND%) center/cover, var(--navy);}
+.research .kicker {color:var(--sky);} .research .section-h {color:#fff;} .research .section-sub {color:rgba(255,255,255,.72);}
+.rcard {border:1px solid rgba(255,255,255,.14); background:rgba(255,255,255,.04); border-radius:14px; padding:22px;}
+.rcard .yr {font-size:.78rem; font-weight:800; letter-spacing:.12em; color:var(--sky);}
+.rcard .t {font-weight:750; font-size:1.08rem; margin:8px 0 6px;}
+.rcard p {color:rgba(255,255,255,.72); font-size:.92rem; line-height:1.6; margin:0;}
+.stats {display:flex; flex-wrap:wrap; gap:18px 56px; margin-top:38px; padding-top:28px; border-top:1px solid rgba(255,255,255,.12);}
+.stat b {display:block; font-size:1.7rem; font-weight:800; letter-spacing:-.02em; color:#fff;}
+.stat span {color:rgba(255,255,255,.62); font-size:.86rem;}
+
+/* ---------- company header (inside the dark band) ---------- */
+.cohead {display:flex; align-items:center; justify-content:space-between; gap:18px; flex-wrap:wrap; margin:18px 0 6px;
+         padding-top:18px; border-top:1px solid rgba(255,255,255,.1);}
+.co-left {display:flex; align-items:center; gap:16px; min-width:0;}
+.co-logo {width:62px; height:62px; border-radius:14px; background:#fff; padding:8px; object-fit:contain; flex:none;
+          display:grid; place-items:center; font-weight:850; font-size:1.5rem; color:var(--navy);}
+.coname {font-size:clamp(1.45rem,3vw,2.05rem); font-weight:800; letter-spacing:-.025em; line-height:1.12; color:#fff;}
+.cometa {display:flex; flex-wrap:wrap; gap:7px; margin-top:8px; align-items:center;}
+.tag {font-size:.75rem; padding:3px 9px; border-radius:6px; background:rgba(255,255,255,.08);
+      border:1px solid rgba(255,255,255,.14); color:rgba(255,255,255,.85); white-space:nowrap;}
+.tag.tick {background:var(--blue); border-color:var(--blue); color:#fff; font-weight:800; letter-spacing:.04em;}
+.co-right {text-align:right;}
+.co-price {font-size:2rem; font-weight:800; letter-spacing:-.02em; color:#fff; line-height:1.1;}
+.co-price small {font-size:.9rem; color:rgba(255,255,255,.6); font-weight:600; margin-left:4px;}
+.co-chg {font-size:.95rem; font-weight:700; margin-top:4px;}
+.co-chg.up {color:#34D399;} .co-chg.down {color:#F87171;}
+.co-sub {font-size:.82rem; color:rgba(255,255,255,.6); margin-top:4px;}
+@media (max-width: 640px) {.co-right {text-align:left;}}
 
 /* ---------- verdict ---------- */
-.verdict {display:flex; gap:22px; align-items:center; padding:20px 24px; border-radius:20px; border:1px solid var(--line);
-          margin:18px 0 14px; position:relative; overflow:hidden; animation: fadeUp .55s .06s var(--ease) both;}
-.verdict::after {content:""; position:absolute; inset:0; pointer-events:none;
-                 background:linear-gradient(105deg, transparent 35%, rgba(255,255,255,.07) 50%, transparent 65%);
-                 animation: sweep 1.5s .5s var(--ease) both;}
-.v-green {--c:#3DDC97; background:linear-gradient(100deg,rgba(61,220,151,.15),rgba(61,220,151,.02) 70%); border-color:rgba(61,220,151,.3);}
-.v-amber {--c:#FFB547; background:linear-gradient(100deg,rgba(255,181,71,.15),rgba(255,181,71,.02) 70%); border-color:rgba(255,181,71,.3);}
-.v-red   {--c:#FF6B6B; background:linear-gradient(100deg,rgba(255,107,107,.17),rgba(255,107,107,.02) 70%); border-color:rgba(255,107,107,.32);}
-.v-gray  {--c:#8C9BB0; background:linear-gradient(100deg,rgba(140,155,176,.17),rgba(140,155,176,.02) 70%); border-color:rgba(140,155,176,.3);}
-.ring {width:88px; height:88px; flex:none; border-radius:50%; position:relative; display:grid; place-items:center;
-       background:conic-gradient(var(--c) calc(var(--p) * 1%), rgba(255,255,255,.08) 0);
-       animation: ringfill 1.3s .25s var(--ease) both;}
-.ring::before {content:""; position:absolute; inset:7px; border-radius:50%; background:var(--card);}
+.verdict {display:flex; gap:22px; align-items:center; padding:22px 24px; border-radius:16px; border:1px solid var(--line);
+          background:var(--card); box-shadow:var(--shadow); margin:4px 0 14px; animation: fadeUp .5s var(--ease) both;}
+.v-green {--c:#0F9F6E; border-left:6px solid #0F9F6E;} .v-amber {--c:#D97706; border-left:6px solid #D97706;}
+.v-red {--c:#DC3545; border-left:6px solid #DC3545;} .v-gray {--c:#64748B; border-left:6px solid #64748B;}
+.ring {width:90px; height:90px; flex:none; border-radius:50%; position:relative; display:grid; place-items:center;
+       background:conic-gradient(var(--c) calc(var(--p) * 1%), #E8EDF4 0); animation: ringfill 1.2s .2s var(--ease) both;}
+.ring::before {content:""; position:absolute; inset:8px; border-radius:50%; background:#fff;}
 .ring .rv {position:relative; text-align:center; line-height:1.05;}
 .ring .rv b {display:block; font-size:1.4rem; font-weight:800; color:var(--text);}
-.ring .rv small {font-size:.62rem; color:var(--muted); text-transform:uppercase; letter-spacing:.1em; font-weight:700;}
-.v-icon {width:64px; height:64px; flex:none; border-radius:50%; display:grid; place-items:center; font-weight:900; font-size:1.4rem;
-         background:var(--c); color:#0B0F14;}
-.v-label {font-size:.72rem; text-transform:uppercase; letter-spacing:.16em; color:var(--muted); font-weight:800;}
-.v-head {font-size:clamp(1.2rem,2.4vw,1.5rem); font-weight:800; letter-spacing:-.02em; margin:3px 0 4px; color:var(--text);}
-.v-sub {color:var(--soft); font-size:.97rem; line-height:1.5;}
+.ring .rv small {font-size:.6rem; color:var(--muted); text-transform:uppercase; letter-spacing:.1em; font-weight:700;}
+.v-icon {width:62px; height:62px; flex:none; border-radius:50%; display:grid; place-items:center; font-weight:900;
+         font-size:1.4rem; background:#EEF2F7; color:var(--c);}
+.v-label {font-size:.72rem; text-transform:uppercase; letter-spacing:.16em; color:var(--c); font-weight:800;}
+.v-head {font-size:clamp(1.25rem,2.4vw,1.55rem); font-weight:800; letter-spacing:-.02em; margin:3px 0 4px; color:var(--text);}
+.v-sub {color:var(--soft); font-size:.98rem; line-height:1.5;}
 
 /* ---------- plain-English callout ---------- */
-.plain {display:flex; gap:14px; align-items:flex-start; padding:16px 18px; border-radius:16px; background:var(--panel);
-        border:1px solid var(--line); line-height:1.68; font-size:1.0rem; margin-bottom:18px; color:var(--soft);
-        animation: fadeUp .55s .12s var(--ease) both;}
-.plain .pi {flex:none; width:32px; height:32px; border-radius:10px; display:grid; place-items:center;
-            background:rgba(90,169,230,.13); color:var(--b); margin-top:2px;}
+.plain {display:flex; gap:14px; align-items:flex-start; padding:18px 20px; border-radius:14px; background:#F8FAFD;
+        border:1px solid var(--line); line-height:1.7; font-size:1.0rem; margin-bottom:8px; color:var(--soft);
+        animation: fadeUp .5s .08s var(--ease) both;}
+.plain .pi {flex:none; width:32px; height:32px; border-radius:9px; display:grid; place-items:center;
+            background:#EAF2FF; color:var(--blue); margin-top:2px;}
 .plain b {color:var(--text);}
 
 /* ---------- metrics ---------- */
-[data-testid="stMetric"] {background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:16px 18px 14px;
-    height:100%; transition: transform .25s var(--ease), border-color .25s, box-shadow .25s; animation: fadeUp .55s var(--ease) both;}
-[data-testid="stMetric"]:hover {transform:translateY(-3px); border-color:rgba(61,220,151,.38);
-    box-shadow:0 16px 36px -22px rgba(61,220,151,.6);}
-[data-testid="stColumn"]:nth-child(2) [data-testid="stMetric"] {animation-delay:.06s;}
-[data-testid="stColumn"]:nth-child(3) [data-testid="stMetric"] {animation-delay:.12s;}
-[data-testid="stColumn"]:nth-child(4) [data-testid="stMetric"] {animation-delay:.18s;}
+[data-testid="stMetric"] {background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px 18px 14px;
+  box-shadow:var(--shadow); height:100%; transition: transform .25s var(--ease), border-color .25s, box-shadow .25s;
+  animation: fadeUp .5s var(--ease) both;}
+[data-testid="stMetric"]:hover {transform:translateY(-2px); border-color:#C9D6EA; box-shadow:0 12px 28px -18px rgba(15,23,42,.3);}
+[data-testid="stColumn"]:nth-child(2) [data-testid="stMetric"] {animation-delay:.05s;}
+[data-testid="stColumn"]:nth-child(3) [data-testid="stMetric"] {animation-delay:.1s;}
+[data-testid="stColumn"]:nth-child(4) [data-testid="stMetric"] {animation-delay:.15s;}
 [data-testid="stMetricLabel"] p {color:var(--muted) !important; font-size:.82rem !important; font-weight:600 !important;}
-[data-testid="stMetricValue"] {font-weight:800 !important; letter-spacing:-.02em;}
-.row-label {font-size:.74rem; font-weight:800; letter-spacing:.14em; text-transform:uppercase; color:var(--muted); margin:14px 0 8px;}
+[data-testid="stMetricValue"] {font-weight:800 !important; letter-spacing:-.02em; color:var(--text);}
 
 /* ---------- tabs ---------- */
-.stTabs [role="tablist"] {gap:6px; background:rgba(255,255,255,.03); border:1px solid var(--line); padding:6px;
-    border-radius:16px; margin-top:22px; overflow-x:auto;}
-.stTabs [role="tab"] {height:44px; padding:0 18px; border-radius:11px; transition: background .25s, color .25s; white-space:nowrap;}
-.stTabs [role="tab"]:hover {background:rgba(255,255,255,.05);}
-.stTabs [role="tab"][aria-selected="true"] {background:rgba(61,220,151,.13); color:var(--g);}
-.stTabs [role="tab"] p {font-weight:650; font-size:.95rem;}
+.stTabs [role="tablist"] {gap:4px; background:var(--card); border:1px solid var(--line); padding:5px; border-radius:12px;
+  box-shadow:var(--shadow); overflow-x:auto;}
+.stTabs [role="tab"] {height:42px; padding:0 18px; border-radius:8px; transition: background .2s, color .2s; white-space:nowrap;}
+.stTabs [role="tab"]:hover {background:#F1F5F9;}
+.stTabs [role="tab"][aria-selected="true"] {background:#EAF2FF; color:var(--blue);}
+.stTabs [role="tab"] p {font-weight:650; font-size:.94rem;}
 .stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] {display:none;}
-.stTabs [role="tabpanel"] {padding-top:18px; animation: fadeUp .45s var(--ease) both;}
+.stTabs [role="tabpanel"] {padding-top:16px; animation: fadeUp .4s var(--ease) both;}
 
 /* ---------- content blocks ---------- */
-.formula {font-size:1.02rem; padding:14px 18px; border-radius:14px; border:1px solid var(--line); background:var(--panel);
-          margin-bottom:14px; color:var(--soft);}
-.formula b {color:var(--g);} .formula .op {color:var(--muted); padding:0 6px;}
-[data-testid="stPlotlyChart"] {background:var(--panel); border:1px solid var(--line); border-radius:18px; padding:6px 0 2px; overflow:hidden;
-    transition: border-color .3s; animation: fadeUp .6s var(--ease) both;}
-[data-testid="stPlotlyChart"]:hover {border-color:var(--line2);}
-[data-testid="stDataFrame"] {border-radius:14px; overflow:hidden;}
-[data-testid="stExpander"] details {border-radius:14px !important; border-color:var(--line) !important; background:var(--panel);}
-[data-testid="stExpander"] summary:hover {color:var(--g);}
-[data-testid="stCode"] pre {border-radius:12px !important;}
-.flag {border-radius:14px; padding:14px 16px; margin-bottom:12px; border:1px solid var(--line); border-left:5px solid;
-       transition: transform .2s var(--ease), border-color .2s; animation: fadeUp .5s var(--ease) both;}
-.flag:hover {transform:translateX(3px);}
-.flag-red   {border-left-color:var(--r); background:rgba(255,107,107,.07);}
-.flag-amber {border-left-color:var(--a); background:rgba(255,181,71,.06);}
-.flag-green {border-left-color:var(--g); background:rgba(61,220,151,.05);}
+.formula {font-size:1.0rem; padding:14px 18px; border-radius:12px; border:1px solid var(--line); background:var(--card);
+          margin-bottom:14px; color:var(--soft); box-shadow:var(--shadow);}
+.formula b {color:var(--blue);} .formula .op {color:var(--muted); padding:0 6px;}
+[data-testid="stPlotlyChart"] {background:var(--card); border:1px solid var(--line); border-radius:14px; padding:6px 0 2px;
+  overflow:hidden; box-shadow:var(--shadow); animation: fadeUp .5s var(--ease) both;}
+[data-testid="stDataFrame"] {border-radius:12px; overflow:hidden; border:1px solid var(--line);}
+[data-testid="stExpander"] details {border-radius:12px !important; border-color:var(--line) !important; background:var(--card);}
+[data-testid="stExpander"] summary:hover {color:var(--blue);}
+.flag {border-radius:12px; padding:14px 16px; margin-bottom:12px; border:1px solid var(--line); border-left:5px solid;
+       background:var(--card); box-shadow:var(--shadow); transition: transform .2s var(--ease); animation: fadeUp .45s var(--ease) both;}
+.flag:hover {transform:translateX(2px);}
+.flag-red {border-left-color:var(--r);} .flag-amber {border-left-color:var(--a);} .flag-green {border-left-color:var(--g);}
 .flag-check {font-size:.72rem; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); font-weight:700;}
-.flag-title {font-weight:700; font-size:1.03rem; margin:7px 0 4px; color:var(--text);}
+.flag-title {font-weight:700; font-size:1.02rem; margin:7px 0 4px; color:var(--text);}
 .flag-detail {font-size:.92rem; color:var(--soft); line-height:1.55;}
-.pill {display:inline-block; font-size:.68rem; font-weight:800; letter-spacing:.08em; padding:2px 9px; border-radius:999px;
-       margin-right:8px; color:#0B0F14;}
-.flag-red .pill {background:var(--r); animation: pulse 1.6s ease-in-out infinite;}
-.flag-amber .pill {background:var(--a);} .flag-green .pill {background:var(--g);}
-.note {font-size:.86rem; color:var(--muted); line-height:1.5; margin:4px 0;}
-.lead-in {color:var(--soft); line-height:1.6; margin-bottom:10px;}
-
-/* ---------- memo and report documents ---------- */
-.st-key-memo, .st-key-report {padding:8px 10px; background:var(--panel); border-radius:18px !important; animation: fadeUp .5s var(--ease) both;}
+.pill {display:inline-block; font-size:.66rem; font-weight:800; letter-spacing:.08em; padding:2px 8px; border-radius:5px;
+       margin-right:8px; color:#fff;}
+.flag-red .pill {background:var(--r);} .flag-amber .pill {background:var(--a);} .flag-green .pill {background:var(--g);}
+.lead-in {color:var(--soft); line-height:1.65; margin-bottom:10px;}
+.st-key-memo, .st-key-report {padding:10px 14px; background:var(--card); border-radius:14px !important; box-shadow:var(--shadow);}
 .st-key-memo h1, .st-key-report h1 {font-size:1.5rem !important; font-weight:800 !important; letter-spacing:-.02em;}
-.st-key-memo h2, .st-key-report h2 {font-size:1.22rem !important; font-weight:750 !important; letter-spacing:-.01em;
-    padding-top:1.1rem !important; margin-top:.4rem; border-top:1px solid var(--line);}
-.st-key-memo h3, .st-key-report h3 {font-size:1.05rem !important; font-weight:700 !important;}
+.st-key-memo h2, .st-key-report h2 {font-size:1.18rem !important; font-weight:750 !important; padding-top:1.1rem !important;
+  margin-top:.4rem; border-top:1px solid var(--line);}
+.st-key-memo h3, .st-key-report h3 {font-size:1.04rem !important; font-weight:700 !important;}
 .st-key-memo li, .st-key-report li, .st-key-memo p, .st-key-report p {line-height:1.65; color:var(--soft);}
 .st-key-memo strong, .st-key-report strong {color:var(--text);}
-.st-key-memo table, .st-key-report table {font-size:.9rem;}
 
 /* ---------- loading skeleton ---------- */
-.skel {border-radius:16px; background:linear-gradient(90deg,rgba(255,255,255,.035) 25%,rgba(255,255,255,.085) 37%,rgba(255,255,255,.035) 63%);
+.skel {border-radius:14px; background:linear-gradient(90deg,#E9EEF5 25%,#F5F7FB 37%,#E9EEF5 63%);
        background-size:400% 100%; animation: shimmer 1.3s ease infinite;}
 .skel-grid {display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-top:16px;}
-.skel-note {display:flex; align-items:center; gap:10px; color:var(--muted); font-size:.92rem; margin:16px 0 14px;}
-.spin {width:15px; height:15px; border-radius:50%; border:2px solid rgba(61,220,151,.25); border-top-color:var(--g);
+.skel-note {display:flex; align-items:center; gap:10px; color:var(--muted); font-size:.92rem; margin:22px 0 14px;}
+.spin {width:15px; height:15px; border-radius:50%; border:2px solid #D6E4FF; border-top-color:var(--blue);
        animation: spin .8s linear infinite;}
 
-/* ---------- footer ---------- */
-.foot {margin-top:64px; padding:24px 0 6px; border-top:1px solid var(--line); display:flex; flex-wrap:wrap;
-       justify-content:space-between; gap:10px 24px; color:var(--muted); font-size:.85rem;}
-.foot a {color:var(--muted) !important; text-decoration:none !important; transition:color .2s;}
-.foot a:hover {color:var(--g) !important;}
+/* ---------- footer (dark, full bleed) ---------- */
+.foot {margin:80px calc(50% - 50vw) 0; padding:40px var(--gutter) 34px; background:var(--navy); color:rgba(255,255,255,.62);
+       font-size:.86rem; line-height:1.7;}
+.foot .cols {display:flex; flex-wrap:wrap; justify-content:space-between; gap:18px 40px;}
+.foot b {color:#fff;} .foot a {color:rgba(255,255,255,.75) !important; text-decoration:none !important;}
+.foot a:hover {color:#fff !important;}
+.foot .fine {margin-top:22px; padding-top:18px; border-top:1px solid rgba(255,255,255,.1); font-size:.78rem; color:rgba(255,255,255,.45);}
 
 @media (prefers-reduced-motion: reduce) {
-  .topnav, .hero::before, .eyebrow, .eyebrow .dot, .hero .h1, .grad, .lede, .st-key-searchbar, .st-key-searchbar_compact,
-  .st-key-chips_quick, .stats, .card, .cohead, .verdict, .verdict::after, .ring, .plain, [data-testid="stMetric"],
-  .stTabs [role="tabpanel"], [data-testid="stPlotlyChart"], .flag, .flag-red .pill, .skel, .st-key-memo, .st-key-report {animation: none !important;}
-  .verdict::after {display:none;}
-  .card, [data-testid="stMetric"], .flag, button {transition: none !important;}
-  .card:hover, [data-testid="stMetric"]:hover, .flag:hover, button:hover {transform: none !important;}
+  .hero-h1, .hero-lede, .st-key-searchbar, .st-key-chips_quick, .card, [class*="st-key-stock_"], .verdict, .ring, .plain,
+  [data-testid="stMetric"], .stTabs [role="tabpanel"], [data-testid="stPlotlyChart"], .flag, .skel {animation: none !important;}
+  .card, [class*="st-key-stock_"], [data-testid="stMetric"], .flag, button, .shot .frame img {transition: none !important;}
+  .card:hover, [class*="st-key-stock_"]:hover, [data-testid="stMetric"]:hover, .flag:hover, button:hover,
+  .shot:hover .frame img {transform: none !important;}
 }
 </style>
-"""
+""".replace("%HERO%", HERO_PHOTO).replace("%BAND%", BAND_PHOTO)
 
 
 def _svg(paths: str, size: int = 20) -> str:
@@ -270,21 +317,14 @@ def _svg(paths: str, size: int = 20) -> str:
 
 
 ICON = {
-    "wallet": _svg('<path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/>'
-                   '<path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/>'),
-    "flag": _svg('<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><path d="M4 22v-7"/>'),
-    "doc": _svg('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h5"/><path d="M14 2v6h6"/>'
-                '<circle cx="16.5" cy="16.5" r="3.5"/><path d="m21 21-1.9-1.9"/>'),
     "info": _svg('<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>', 18),
-    "search": _svg('<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>'),
     "gauge": _svg('<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>'),
     "trend": _svg('<path d="M22 7 13.5 15.5 8.5 10.5 2 17"/><path d="M16 7h6v6"/>'),
     "coins": _svg('<circle cx="8" cy="8" r="6"/><path d="M18.09 10.37A6 6 0 1 1 10.34 18"/><path d="M7 6h1v4"/>'),
+    "flag": _svg('<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><path d="M4 22v-7"/>'),
     "scale": _svg('<path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/>'
                   '<path d="M7 21h10"/><path d="M12 3v18"/><path d="M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2"/>'),
 }
-
-e = html.escape
 
 
 def nav() -> str:
@@ -297,48 +337,121 @@ def nav() -> str:
     )
 
 
-def hero() -> str:
+def hero_copy() -> str:
     return (
-        '<section class="hero">'
-        '<div class="eyebrow"><span class="dot" aria-hidden="true"></span>Free · No sign-up · Live SEC &amp; Yahoo data</div>'
-        '<div class="h1" role="heading" aria-level="1">Find out if a company\'s profit is <span class="grad">real cash</span>.</div>'
-        '<p class="lede">Buffett\'s owner earnings, Sloan\'s accruals test and a quote-by-quote read of the latest '
-        '10-K, for any US-listed company in seconds.</p></section>'
+        '<div class="eyebrow">Free · Open source · Live SEC data</div>'
+        '<div class="hero-h1" role="heading" aria-level="1">Find out if a company\'s profit is '
+        '<span class="accent">real cash</span>.</div>'
+        '<p class="hero-lede">Buffett\'s owner earnings, Sloan\'s accruals test and a quote-by-quote read of the '
+        'latest 10-K, for any US-listed company. No account, no API key.</p>'
     )
 
 
-def stats() -> str:
-    items = [("Live", "Yahoo Finance + SEC EDGAR"), ("10 yrs", "of as-filed SEC history"),
-             ("$0", "no account, no API key"), ("Every", "quote straight from the 10-K")]
-    return '<div class="stats">' + "".join(f'<div class="stat"><b>{a}</b><span>{b}</span></div>' for a, b in items) + "</div>"
+def chip_logo_css(logos: dict[str, str], key_prefix: str) -> str:
+    """Company logos on chip buttons: a white tile behind each logo so dark marks stay visible."""
+    rules = []
+    for sym, url in logos.items():
+        if not url:
+            continue
+        sel = f".st-key-{key_prefix}_{re.sub(r'[^A-Za-z0-9_-]', '', sym)} button"
+        rules.append(f"{sel} {{padding-left:36px !important; background-image:url({url}), linear-gradient(#fff,#fff) !important;"
+                     f"background-size:16px 16px, 22px 22px !important; background-position:12px center, 9px center !important;"
+                     f"background-repeat:no-repeat !important;}}")
+    return "<style>" + "".join(rules) + "</style>" if rules else ""
 
 
-def features() -> str:
+def logo_tag(url: str | None, name: str, cls: str) -> str:
+    if url:
+        return f'<img class="{cls}" src="{e(url)}" alt="{e(name)} logo" loading="lazy">'
+    initial = re.sub(r"^the\s+", "", (name or "?").strip(), flags=re.I)[:1].upper()
+    return f'<div class="{cls}" aria-hidden="true">{e(initial)}</div>'
+
+
+def sparkline(values: list[float], uid: str) -> str:
+    vals = [v for v in values if v == v]
+    if len(vals) < 2:
+        return '<svg class="spark" aria-hidden="true"></svg>'
+    lo, hi = min(vals), max(vals)
+    span = (hi - lo) or 1.0
+    w, h = 200, 42
+    pts = [(i * w / (len(vals) - 1), h - 3 - (v - lo) / span * (h - 6)) for i, v in enumerate(vals)]
+    line = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
+    color = "#0F9F6E" if vals[-1] >= vals[0] else "#DC3545"
+    area = f"0,{h} {line} {w},{h}"
+    return (f'<svg class="spark" viewBox="0 0 {w} {h}" preserveAspectRatio="none" role="img" '
+            f'aria-label="One-month price trend {"up" if vals[-1] >= vals[0] else "down"}">'
+            f'<defs><linearGradient id="g{uid}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="{color}" stop-opacity=".18"/>'
+            f'<stop offset="1" stop-color="{color}" stop-opacity="0"/></linearGradient></defs>'
+            f'<polygon points="{area}" fill="url(#g{uid})"/>'
+            f'<polyline points="{line}" fill="none" stroke="{color}" stroke-width="1.8" vector-effect="non-scaling-stroke"/></svg>')
+
+
+def stock_card(sym: str, name: str, logo: str | None, quote: dict | None) -> str:
+    top = (f'<div class="sc-top">{logo_tag(logo, name, "logo")}<div style="min-width:0">'
+           f'<div class="sc-tick">{e(sym)}</div><div class="sc-name">{e(name)}</div></div></div>')
+    if not quote:
+        return top + '<div class="sc-row"><div class="note">Price unavailable right now</div></div>'
+    chg = quote["change"]
+    cls, arrow = ("up", "▲") if chg >= 0 else ("down", "▼")
+    return (top + f'<div class="sc-row"><div class="sc-price">${quote["price"]:,.2f}</div>'
+            f'<div class="{cls}">{arrow} {abs(chg):.2%}</div></div>' + sparkline(quote["series"], sym))
+
+
+def section_head(kicker: str, title: str, sub: str = "", center: bool = False, anchor: str = "") -> str:
+    a = f' id="{anchor}"' if anchor else ""
+    return (f'<div class="section{" center" if center else ""}"{a}><div class="kicker">{kicker}</div>'
+            f'<div class="section-h">{title}</div>' + (f'<p class="section-sub">{sub}</p>' if sub else "") + "</div>")
+
+
+def product_cards() -> str:
     cards = [
-        ("wallet", "", "Owner earnings",
-         "What the business really earns for its owners after paying to keep it running, set against reported net income."),
-        ("flag", "amber", "Accounting red flags",
-         "Accruals, receivables and inventory outrunning sales, CapEx and stock-comp load. Each test explains itself in plain English."),
-        ("doc", "blue", "10-K cross-examination",
-         "Pulls the latest annual report from EDGAR and checks whether management's story matches the numbers, with quotes."),
+        ("screenshot-verdict.png", "The verdict, in plain English",
+         "Every audit opens with one verdict, a ring showing how many tests passed, and a summary of what matters."),
+        ("screenshot-owner-earnings.png", "Profit against real cash",
+         "Owner earnings next to GAAP profit for every year, plus a bridge from net income to the cash owners keep."),
+        ("screenshot-red-flags.png", "Red flags, explained",
+         "Accruals, receivables, inventory, CapEx and stock comp, each with the numbers behind the call."),
     ]
-    body = "".join(f'<div class="card"><div class="ico {c}">{ICON[i]}</div><div class="card-t">{t}</div><p>{d}</p></div>'
-                   for i, c, t, d in cards)
-    return f'<div class="section"><div class="kicker">What you get</div><div class="section-h">Three audits in one search</div><div class="grid3">{body}</div></div>'
+    body = "".join(
+        f'<div class="card shot"><div class="frame"><img src="{ASSETS}/{img}" alt="Screenshot: {e(t)}" loading="lazy"></div>'
+        f'<div class="body"><div class="card-t">{t}</div><p>{d}</p></div></div>' for img, t, d in cards)
+    return section_head("See it in action", "Every company, audited and explained",
+                        "Screenshots from a real audit. Search any ticker above to run your own.") + f'<div class="grid3">{body}</div>'
+
+
+def research_band() -> str:
+    items = [
+        ("1986", "Owner earnings", "Warren Buffett's Berkshire Hathaway letter defines the cash an owner can take out: "
+                                   "net income plus depreciation, minus the spending needed to stay in place."),
+        ("1996", "The accruals anomaly", "Richard Sloan showed in The Accounting Review that profits running ahead of "
+                                         "cash tend to be followed by weaker earnings and returns."),
+        ("2001", "Maintenance CapEx", "Bruce Greenwald's Value Investing separates spending to grow from spending to "
+                                      "stand still, which is fairer to fast-growing companies."),
+    ]
+    cards = "".join(f'<div class="rcard"><div class="yr">{y}</div><div class="t">{t}</div><p>{d}</p></div>'
+                    for y, t, d in items)
+    stats = [("Live", "Yahoo Finance + SEC EDGAR"), ("10 yrs", "of as-filed SEC history"),
+             ("$0", "no account, no API key"), ("Every", "quote straight from the 10-K")]
+    s = "".join(f'<div class="stat"><b>{a}</b><span>{b}</span></div>' for a, b in stats)
+    return (f'<div class="research"><div class="kicker">Built on research</div>'
+            f'<div class="section-h">Tests with a track record</div>'
+            f'<p class="section-sub">Each check comes from published work investors have used for decades, not a black box.</p>'
+            f'<div class="grid3">{cards}</div><div class="stats">{s}</div></div>')
 
 
 def how_it_works() -> str:
     steps = [
         ("Search a company", "Type a ticker like NVDA or a name like Costco. Statements load live from Yahoo Finance, "
                              "with the SEC's own XBRL filings as backup."),
-        ("Read the verdict", "Owner earnings, accruals and working-capital tests roll up into one verdict, a score ring "
-                             "and a plain-English summary of what matters."),
+        ("Read the verdict", "Owner earnings, accruals and working-capital tests roll up into one verdict, a score "
+                             "ring and a plain-English summary of what matters."),
         ("Cross-examine the 10-K", "One click pulls the latest annual report. See whether management explains the red "
                                    "flags, what the footnotes hide, and how candid the writing is."),
     ]
     body = "".join(f'<div class="card"><div class="step-n">STEP {i}</div><div class="card-t">{t}</div><p>{d}</p></div>'
                    for i, (t, d) in enumerate(steps, 1))
-    return f'<div class="section" id="how-it-works"><div class="kicker">How it works</div><div class="section-h">From ticker to verdict in three steps</div><div class="grid3">{body}</div></div>'
+    return section_head("How it works", "From ticker to verdict in three steps", anchor="how-it-works") + \
+        f'<div class="grid3">{body}</div>'
 
 
 def methodology() -> str:
@@ -347,32 +460,35 @@ def methodology() -> str:
          "<code>NI + D&amp;A − CapEx − ΔWC</code><br>Buffett (1986). Optional Greenwald split strips out growth CapEx: "
          "average PP&amp;E-to-sales × the rise in sales."),
         ("gauge", "amber", "Accruals ratio",
-         "<code>(NI − OCF) ÷ avg. assets</code><br>Above 5% means profit is outrunning cash, which predicts weaker future "
-         "earnings (Sloan, 1996)."),
+         "<code>(NI − OCF) ÷ avg. assets</code><br>Above 5% means profit is outrunning cash, which predicts weaker "
+         "future earnings (Sloan, 1996)."),
         ("trend", "amber", "Working-capital bloat",
          "Receivables or inventory growing 5+ points faster than revenue, flagged only when the excess build is at "
          "least 0.5% of revenue."),
         ("flag", "", "CapEx &amp; stock comp",
-         "CapEx above 80% of operating cash flow is a red line. Stock comp above 15% of OCF is flagged, since cash flow "
-         "adds it back while owners pay through dilution."),
-        ("scale", "blue", "Owner-earnings yield",
+         "CapEx above 80% of operating cash flow is a red line. Stock comp above 15% of OCF is flagged, since cash "
+         "flow adds it back while owners pay through dilution."),
+        ("scale", "green", "Owner-earnings yield",
          "<code>Owner earnings ÷ market cap</code><br>Compared with the 10-year Treasury the way Buffett compares a "
          "business to a bond."),
     ]
     body = "".join(f'<div class="card"><div class="ico {c}">{ICON[i]}</div><div class="card-t">{t}</div><p>{d}</p></div>'
                    for i, c, t, d in cards)
-    return (f'<div class="section" id="methodology"><div class="kicker">Methodology</div>'
-            f'<div class="section-h">Every test, in one line</div><div class="grid5">{body}</div>'
-            f'<p class="note" style="margin-top:14px">Thresholds are adjustable under Settings. Full write-up in the '
-            f'<a href="{GITHUB_URL}#readme" target="_blank" rel="noopener">README</a>.</p></div>')
+    return (section_head("Methodology", "Every test, in one line", anchor="methodology") +
+            f'<div class="grid5">{body}</div><p class="note" style="margin-top:14px">Thresholds are adjustable under '
+            f'Settings. Full write-up in the <a href="{GITHUB_URL}#readme" target="_blank" rel="noopener">README</a>.</p>')
 
 
 def footer() -> str:
+    credits = " and ".join(f'<a href="{u}" target="_blank" rel="noopener">{n}</a>' for n, u in CREDITS)
     return (
-        '<footer class="foot"><div><b style="color:#E6EDF3">10-K Forensic Auditor</b> · built by Hrishab Bhatia</div>'
-        '<div>Data: Yahoo Finance &amp; SEC EDGAR · Educational research tool, not investment advice</div>'
-        f'<div><a href="{GITHUB_URL}" target="_blank" rel="noopener">Source code</a> · '
-        '<a href="#methodology">Methodology</a></div></footer>'
+        '<footer class="foot"><div class="cols">'
+        '<div><b>10-K Forensic Auditor</b><br>Built by Hrishab Bhatia</div>'
+        '<div>Data: Yahoo Finance &amp; SEC EDGAR<br>Logos: Financial Modeling Prep</div>'
+        f'<div><a href="{GITHUB_URL}" target="_blank" rel="noopener">Source code</a><br>'
+        '<a href="#methodology">Methodology</a></div></div>'
+        f'<div class="fine">Educational research tool, not investment advice. Photos by {credits} on Unsplash.</div>'
+        '</footer>'
     )
 
 
@@ -381,23 +497,33 @@ def skeleton(ticker: str) -> str:
     return (
         f'<div class="skel-note" role="status"><span class="spin" aria-hidden="true"></span>'
         f'Pulling {e(ticker)}\'s annual statements…</div>'
-        '<div class="skel" style="height:58px;width:46%"></div>'
-        '<div class="skel" style="height:118px;margin-top:16px"></div>'
+        '<div class="skel" style="height:118px"></div>'
         f'<div class="skel-grid">{blocks}</div>'
         '<div class="skel" style="height:300px;margin-top:16px"></div>'
     )
 
 
-def company_header(company: str, ticker: str, tags: list[str], source: str) -> str:
-    name = re.sub(r"^the\s+", "", (company or ticker).strip(), flags=re.I)
-    initial = e(name[:1].upper())
+def company_header(company: str, ticker: str, tags: list[str], source: str, logo: str | None,
+                   price: str | None, change: float | None, sub: str | None) -> str:
     chips = "".join(f'<span class="tag">{e(t)}</span>' for t in tags if t)
+    right = ""
+    if price:
+        chg = ""
+        if change is not None and change == change:
+            cls, arrow = ("up", "▲") if change >= 0 else ("down", "▼")
+            chg = f'<div class="co-chg {cls}">{arrow} {abs(change):.2%} today</div>'
+        right = (f'<div class="co-right"><div class="co-price">{e(price)}</div>{chg}'
+                 + (f'<div class="co-sub">{e(sub)}</div>' if sub else "") + "</div>")
     return (
-        f'<div class="cohead"><div class="mono" aria-hidden="true">{initial}</div><div>'
+        f'<div class="cohead"><div class="co-left">{logo_tag(logo, company, "co-logo")}<div style="min-width:0">'
         f'<div class="coname" role="heading" aria-level="2">{e(company)}</div>'
         f'<div class="cometa"><span class="tag tick">{e(ticker)}</span>{chips}'
-        f'<span class="tag src">Source: {e(source)}</span></div></div></div>'
+        f'<span class="tag">Source: {e(source)}</span></div></div></div>{right}</div>'
     )
+
+
+def sec(num: str, title: str) -> str:
+    return f'<div class="sec"><span class="num">{num}</span>{e(title)}</div>'
 
 
 def verdict_card(level: str, head: str, sub: str, passed: int, total: int) -> str:

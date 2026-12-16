@@ -12,6 +12,7 @@ import time
 import anthropic
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 import yfinance as yf
 
@@ -38,13 +39,14 @@ def secret(key: str, default: str = "") -> str:
 
 
 DEFAULT_MODEL = secret("CLAUDE_MODEL", "claude-sonnet-5-5")
-QUICK_PICKS = [("NVDA", "Nvidia"), ("COST", "Costco"), ("AAPL", "Apple"), ("MSFT", "Microsoft"),
-               ("KO", "Coca-Cola"), ("AMZN", "Amazon"), ("TSLA", "Tesla")]
+HERO_PICKS = ["MSFT", "NVDA", "AMZN", "COST", "KO"]
+MARKET_CARDS = [("NVDA", "NVIDIA"), ("AAPL", "Apple"), ("MSFT", "Microsoft"), ("AMZN", "Amazon"),
+                ("COST", "Costco"), ("KO", "Coca-Cola"), ("TSLA", "Tesla"), ("META", "Meta Platforms")]
 FONT = "Inter, system-ui, -apple-system, Segoe UI, sans-serif"
 # Colour is never the only signal: every badge, bar and verdict also carries text or an icon.
 C = {
-    "ni": "#8C9BB0", "oe": "#3DDC97", "oe2": "#1F8A5B", "ocf": "#5AA9E6", "ar": "#FFB547", "inv": "#C792EA",
-    "red": "#FF6B6B", "amber": "#FFB547", "green": "#3DDC97",
+    "ni": "#94A3B8", "oe": "#0F9F6E", "oe2": "#0B6B4C", "ocf": "#0E66F0", "ar": "#D97706", "inv": "#7C3AED",
+    "red": "#DC3545", "amber": "#D97706", "green": "#0F9F6E",
 }
 HELP = {
     "oe": "Net income + depreciation & amortization − CapEx − increase in working capital. "
@@ -118,7 +120,8 @@ def load_market(ticker: str) -> dict:
     out: dict = {}
     try:
         fi = yf.Ticker(ticker).fast_info
-        out.update(price=fi.last_price, market_cap=fi.market_cap, price_currency=fi.currency)
+        out.update(price=fi.last_price, market_cap=fi.market_cap, price_currency=fi.currency,
+                   prev_close=getattr(fi, "previous_close", None))
     except Exception:
         pass
     try:
@@ -143,6 +146,38 @@ def load_market(ticker: str) -> dict:
             out["fx_to_fin"] = yf.Ticker(f"{pc}{fc}=X").fast_info.last_price
         except Exception:
             pass
+    return out
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def logo_url(ticker: str) -> str | None:
+    """Company logo from Financial Modeling Prep's public image endpoint; None (monogram) if it isn't there."""
+    url = f"https://financialmodelingprep.com/image-stock/{ticker.upper()}.png"
+    try:
+        r = requests.get(url, timeout=4)
+        if r.ok and r.headers.get("content-type", "").startswith("image") and len(r.content) > 300:
+            return url
+    except Exception:
+        pass
+    return None
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def market_snapshot(tickers: tuple[str, ...]) -> dict:
+    """Last price, day change and one month of closes for the landing-page cards, in one request."""
+    try:
+        close = yf.download(list(tickers), period="1mo", interval="1d", progress=False, threads=True)["Close"]
+    except Exception:
+        return {}
+    out = {}
+    for t in tickers:
+        try:
+            s = close[t].dropna()
+            if len(s) >= 2:
+                out[t] = {"price": float(s.iloc[-1]), "change": float(s.iloc[-1] / s.iloc[-2] - 1),
+                          "series": [float(v) for v in s]}
+        except Exception:
+            continue
     return out
 
 
@@ -214,17 +249,17 @@ def scale_for(values) -> tuple[float, str]:
 
 def style(fig: go.Figure, title: str, ytitle: str = "", pct: bool = False, h: int = 400) -> go.Figure:
     fig.update_layout(
-        title=dict(text=title, x=0.02, font=dict(size=15, color="#E6EDF3", family=FONT)),
-        template="plotly_dark", height=h, font=dict(size=13, family=FONT, color="#C9D4E0"),
+        title=dict(text=title, x=0.02, font=dict(size=15, color="#0F172A", family=FONT)),
+        template="plotly_white", height=h, font=dict(size=13, family=FONT, color="#334155"),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-        margin=dict(l=16, r=18, t=52, b=10), barcornerradius=5,
+        margin=dict(l=16, r=18, t=52, b=10), barcornerradius=4,
         legend=dict(orientation="h", yanchor="top", y=-0.12, xanchor="left", x=0, font=dict(size=12)),
         hovermode="x unified",
-        hoverlabel=dict(bgcolor="#141A22", bordercolor="#2A3441", font=dict(family=FONT, color="#E6EDF3")),
+        hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="#CBD5E1", font=dict(family=FONT, color="#0F172A")),
     )
-    fig.update_yaxes(title=ytitle, gridcolor="rgba(255,255,255,.06)", zerolinecolor="rgba(255,255,255,.28)",
+    fig.update_yaxes(title=ytitle, gridcolor="#EEF2F7", zerolinecolor="#CBD5E1", linecolor="#E3E8EF",
                      tickformat=".0%" if pct else None)
-    fig.update_xaxes(showgrid=False, type="category")
+    fig.update_xaxes(showgrid=False, type="category", linecolor="#E3E8EF")
     return fig
 
 
@@ -321,7 +356,7 @@ def settings_panel() -> dict:
 
 def search_bar(compact: bool) -> dict:
     with st.container(key="searchbar_compact" if compact else "searchbar"):
-        c_form, c_set = st.columns([6, 1.15], vertical_alignment="center", gap="small")
+        c_form, c_set = st.columns([5, 1.25], vertical_alignment="center", gap="small")
         with c_form:
             with st.form("search", border=False):
                 c_in, c_go = st.columns([5, 1.25], vertical_alignment="center", gap="small")
@@ -335,13 +370,14 @@ def search_bar(compact: bool) -> dict:
 
 
 def chip_row(items: list[tuple[str, str]], key: str, label: str | None = None, center: bool = False,
-             home: bool = False):
+             home: bool = False, light: bool = False):
     with st.container(horizontal=True, horizontal_alignment="center" if center else "left", key=key,
                       gap="small", vertical_alignment="center"):
         if home:
             st.button("Home", key=f"{key}__home", icon=":material/home:", on_click=go_home)
         if label:
-            st.markdown(f"<span class='chip-label'>{html.escape(label)}</span>", unsafe_allow_html=True,
+            st.markdown(f"<span class='chip-label{' light' if light else ''}'>{html.escape(label)}</span>",
+                        unsafe_allow_html=True,
                         width="content")
         for sym, text in items:
             st.button(text, key=f"{key}_{sym}", on_click=set_ticker, args=(sym,))
@@ -353,7 +389,7 @@ def search_hits(center: bool = False):
         return
     hits = search_company(q)
     if hits:
-        chip_row([(s, f"{s} · {n}") for s, n in hits], "chips_hits", label=f"Matches for “{q}”", center=center)
+        chip_row([(s, f"{s} · {n}") for s, n in hits], "chips_hits", label=f"Matches for “{q}”:", center=center)
     else:
         st.warning(f"No US-listed company found for “{q}”. Try the ticker symbol.")
 
@@ -362,24 +398,38 @@ def search_hits(center: bool = False):
 # Landing page
 # ---------------------------------------------------------------------------
 
-show(ui.nav())
 if not ss["ticker"]:
-    show(ui.hero())
-    cfg = search_bar(compact=False)
-    search_hits(center=True)
-    chip_row([(s, f"{s} · {n}") for s, n in QUICK_PICKS], "chips_quick", label="Try", center=True)
-    show(ui.stats() + ui.features() + ui.how_it_works() + ui.methodology() + ui.footer())
+    with st.container(key="hero"):
+        show(ui.nav() + ui.hero_copy())
+        cfg = search_bar(compact=False)
+        search_hits()
+        show(ui.chip_logo_css({s: logo_url(s) for s in HERO_PICKS}, "chips_quick"))
+        chip_row([(s, s) for s in HERO_PICKS], "chips_quick", label="Popular:")
+
+    show(ui.section_head("Market snapshot", "Start with a company you know",
+                         "Prices from Yahoo Finance, which may be delayed. Pick any card to run the full audit."))
+    quotes = market_snapshot(tuple(s for s, _ in MARKET_CARDS))
+    for row in (MARKET_CARDS[:4], MARKET_CARDS[4:]):
+        for col, (sym, name) in zip(st.columns(4, gap="medium"), row):
+            with col, st.container(key=f"stock_{sym}"):
+                show(ui.stock_card(sym, name, logo_url(sym), quotes.get(sym)))
+                st.button(f"Audit {sym}", key=f"cardbtn_{sym}", on_click=set_ticker, args=(sym,),
+                          icon=":material/arrow_forward:", icon_position="right", width="stretch")
+    show(ui.product_cards() + ui.research_band() + ui.how_it_works() + ui.methodology() + ui.footer())
     st.stop()
 
 # ---------------------------------------------------------------------------
 # Report: data
 # ---------------------------------------------------------------------------
 
-cfg = search_bar(compact=True)
-search_hits()
 ticker = ss["ticker"]
-chip_row([(t, t) for t in ss["recent"] if t != ticker][:6], "chips_recent",
-         label="Recent" if any(t != ticker for t in ss["recent"]) else None, home=True)
+band = st.container(key="band")
+with band:
+    show(ui.nav())
+    cfg = search_bar(compact=True)
+    search_hits()
+    chip_row([(t, t) for t in ss["recent"] if t != ticker][:6], "chips_recent",
+             label="Recent:" if any(t != ticker for t in ss["recent"]) else None, home=True)
 thresholds, years, capex_basis, sec_ua = cfg["thresholds"], cfg["years"], cfg["capex_basis"], cfg["sec_ua"]
 accrual_limit, capex_limit = thresholds["accrual_limit"], thresholds["capex_limit"]
 
@@ -405,7 +455,7 @@ if load_error is not None:
         st.error(f"Couldn't build the financials for **{ticker}**.", icon=":material/error:")
         hits = search_company(ticker)
         if hits and hits[0][0] != ticker:
-            chip_row([(s, f"{s} · {n}") for s, n in hits], "chips_dym", label="Did you mean")
+            chip_row([(s, f"{s} · {n}") for s, n in hits], "chips_dym", label="Did you mean:", light=True)
         st.info("This tool needs a US-listed company with at least three years of annual reports. If Yahoo is "
                 "rate-limiting, switch the data source to **SEC EDGAR XBRL** under Settings.")
     with st.expander("Technical details"):
@@ -448,8 +498,13 @@ val = {} if financial else fx.valuation(m, mcap_fin, mkt.get("treasury_10y"))
 # ---------------------------------------------------------------------------
 
 basis_note = "Maintenance CapEx" if capex_basis == "maintenance" else "Total CapEx"
-show(ui.company_header(company, ticker, [sector, industry, f"{fy[0]}–{fy[-1]}", currency, basis_note],
-                       data["source"]))
+price, prev = mkt.get("price"), mkt.get("prev_close")
+day_change = price / prev - 1 if price and prev else None
+price_str = f"{fx.currency_prefix(price_ccy)}{price:,.2f}" if price else None
+cap_str = f"Market cap {fx.fmt_money(mkt['market_cap'], fx.currency_prefix(price_ccy))}" if mkt.get("market_cap") else None
+with band:
+    show(ui.company_header(company, ticker, [sector, industry, f"{fy[0]}–{fy[-1]}", currency, basis_note],
+                           data["source"], logo_url(ticker), price_str, day_change, cap_str))
 
 if financial:
     v_level, v_head, v_sub = ("gray", "Not a fit for this framework",
@@ -458,6 +513,7 @@ if financial:
                               "below as noise, not warnings.")
 else:
     v_level, v_head, v_sub = fx.verdict(flags, m)
+show(ui.sec("01", "Verdict"))
 show(ui.verdict_card(v_level, v_head, v_sub, n_pass, len(flags)))
 if not financial:
     show(ui.plain_box(fx.plain_english(m, flags, company, val, cur)))
@@ -475,7 +531,7 @@ if val and price_ccy != currency:
     notes.append(f"Market cap converted from {price_ccy} to {currency} at today's exchange rate so it lines up with "
                  "the financial statements.")
 
-show("<div class='row-label'>Earnings quality</div>")
+show(ui.sec("02", "Earnings quality"))
 k1, k2, k3, k4 = st.columns(4)
 k1.metric(f"Owner earnings {fy[-1]}", fx.fmt_money(last["owner_earnings"], cur),
           f"{fx.fmt_x(last['oe_to_ni'])} net income", delta_color="off", delta_arrow="off", help=HELP["oe"])
@@ -488,7 +544,7 @@ k4.metric("Red / amber flags", f"{n_red} / {n_amber}", f"{n_pass} of {len(flags)
           delta_arrow="off", help=HELP["flags"])
 
 if val:
-    show("<div class='row-label'>Valuation at today's price</div>")
+    show(ui.sec("03", "Valuation at today's price"))
     v1, v2, v3, v4 = st.columns(4)
     v1.metric("Share price", f"{fx.currency_prefix(price_ccy)}{mkt['price']:,.2f}" if mkt.get("price") else "n/a",
               help=HELP["price"])
@@ -506,8 +562,10 @@ for n in notes:
     show(f"<div class='note'>⚠ {html.escape(n)}</div>")
 
 sh1, sh2 = st.columns([1, 3.2], vertical_alignment="center")
-sh1.markdown("<div class='row-label' style='margin:6px 0'>🔗 Share this audit</div>", unsafe_allow_html=True)
+sh1.markdown("<div class='note' style='font-weight:650'>🔗 Share this audit</div>", unsafe_allow_html=True)
 sh2.code(f"{APP_URL}/?ticker={ticker}", language=None)
+
+show(ui.sec("04" if val else "03", "Deep dive"))
 
 tab_a, tab_b, tab_c, tab_d = st.tabs([
     ":material/account_balance_wallet: Owner earnings", ":material/flag: Red flags",
@@ -552,7 +610,7 @@ with tab_a:
             text=[fx.fmt_money(v, cur) for v in steps] + [fx.fmt_money(sum(steps), cur)],
             textposition="outside", cliponaxis=False,
             increasing=dict(marker_color=C["oe"]), decreasing=dict(marker_color=C["red"]),
-            totals=dict(marker_color=C["ocf"]), connector=dict(line=dict(color="rgba(255,255,255,.25)")),
+            totals=dict(marker_color=C["ocf"]), connector=dict(line=dict(color="rgba(15,23,42,.25)")),
         ))
         wf_fig = style(wf, f"{fy[-1]} bridge: GAAP profit → owner earnings", ytitle)
         wf_fig.update_xaxes(tickangle=0)
