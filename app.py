@@ -40,6 +40,7 @@ def secret(key: str, default: str = "") -> str:
 
 DEFAULT_MODEL = secret("CLAUDE_MODEL", "claude-sonnet-5-5")
 HERO_PICKS = ["MSFT", "NVDA", "AMZN", "COST", "KO"]
+KNOWN_LOGOS = {"MSFT", "NVDA", "AMZN", "COST", "KO", "AAPL", "TSLA", "META"}
 MARKET_CARDS = [("NVDA", "NVIDIA"), ("AAPL", "Apple"), ("MSFT", "Microsoft"), ("AMZN", "Amazon"),
                 ("COST", "Costco"), ("KO", "Coca-Cola"), ("TSLA", "Tesla"), ("META", "Meta Platforms")]
 FONT = "Inter, system-ui, -apple-system, Segoe UI, sans-serif"
@@ -153,6 +154,8 @@ def load_market(ticker: str) -> dict:
 def logo_url(ticker: str) -> str | None:
     """Company logo from Financial Modeling Prep's public image endpoint; None (monogram) if it isn't there."""
     url = f"https://financialmodelingprep.com/image-stock/{ticker.upper()}.png"
+    if ticker.upper() in KNOWN_LOGOS:  # verified once by hand; skip the request so the landing page loads fast
+        return url
     try:
         r = requests.get(url, timeout=4)
         if r.ok and r.headers.get("content-type", "").startswith("image") and len(r.content) > 300:

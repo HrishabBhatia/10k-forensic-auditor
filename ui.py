@@ -376,10 +376,10 @@ def sparkline(values: list[float], uid: str) -> str:
     w, h = 200, 42
     pts = [(i * w / (len(vals) - 1), h - 3 - (v - lo) / span * (h - 6)) for i, v in enumerate(vals)]
     line = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
-    color = "#0F9F6E" if vals[-1] >= vals[0] else "#DC3545"
+    color = "#0E66F0"  # neutral: the day's move is shown in green/red beside the price
     area = f"0,{h} {line} {w},{h}"
     return (f'<svg class="spark" viewBox="0 0 {w} {h}" preserveAspectRatio="none" role="img" '
-            f'aria-label="One-month price trend {"up" if vals[-1] >= vals[0] else "down"}">'
+            f'aria-label="One-month price trend, {"up" if vals[-1] >= vals[0] else "down"} over the month">'
             f'<defs><linearGradient id="g{uid}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="{color}" stop-opacity=".18"/>'
             f'<stop offset="1" stop-color="{color}" stop-opacity="0"/></linearGradient></defs>'
             f'<polygon points="{area}" fill="url(#g{uid})"/>'
