@@ -183,7 +183,8 @@ def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total")
     return m
 
 
-_FIN_WORDS = re.compile(r"bank|insurance|capital markets|credit services|asset management|financial|mortgage|reit", re.I)
+_FIN_WORDS = re.compile(r"bank|insurance|capital markets|credit services|asset management|financial|mortgage|reit\b|"
+                        r"real estate investment trust|savings institution|finance services|security brokers", re.I)
 
 
 def is_financial(m: pd.DataFrame, sector: str | None = None, industry: str | None = None) -> bool:
@@ -532,22 +533,35 @@ def sec_cik(ticker: str, user_agent: str | None = None) -> int:
     return int(cik)
 
 
-def sec_annual_form(ticker: str, user_agent: str | None = None) -> str | None:
-    """'10-K' for US filers (USD statements), '20-F'/'40-F' for foreign filers, None if unknown."""
+def sic_is_financial(sic: int | None) -> bool:
+    """SIC 6000-6411 covers banks, savings institutions, credit, brokers and insurers; 6798 is REITs."""
+    return bool(sic) and (6000 <= sic <= 6411 or sic == 6798)
+
+
+def sec_profile(ticker: str, user_agent: str | None = None) -> dict:
+    """Company facts from SEC's submissions API: annual form type, legal name and SIC industry.
+    Used when Yahoo's profile endpoint is blocked (common on shared cloud IPs)."""
     try:
         cik = sec_cik(ticker, user_agent)
-        r = _sec_get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", user_agent)
-        for form in r.json()["filings"]["recent"]["form"]:
-            if form in ("10-K", "20-F", "40-F"):
-                return form
+        sub = _sec_get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", user_agent).json()
     except Exception:
-        return None
-    return None
+        return {}
+    form = next((f for f in sub.get("filings", {}).get("recent", {}).get("form", [])
+                 if f in ("10-K", "20-F", "40-F")), None)
+    sic_raw = str(sub.get("sic") or "")
+    sic = int(sic_raw) if sic_raw.isdigit() else None
+    industry = (sub.get("sicDescription") or "").strip() or None
+    return {"form": form, "name": sub.get("name"), "industry": industry, "sic": sic,
+            "financial": sic_is_financial(sic)}
+
+
+def sec_annual_form(ticker: str, user_agent: str | None = None) -> str | None:
+    """'10-K' for US filers (USD statements), '20-F'/'40-F' for foreign filers, None if unknown."""
+    return sec_profile(ticker, user_agent).get("form")
 
 
 def edgar_latest_10k(ticker: str, user_agent: str | None = None) -> dict:
     """Latest 10-K for a ticker straight from SEC EDGAR (no API key needed)."""
-    headers = sec_headers(user_agent)
     cik = sec_cik(ticker, user_agent)
     r = _sec_get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", user_agent)
     sub = r.json()

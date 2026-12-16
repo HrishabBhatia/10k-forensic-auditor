@@ -42,7 +42,7 @@ Buffett's point: GAAP profit isn't what an owner can take out of the business. D
 
 Implementation choices worth knowing:
 
-1. **Total vs maintenance CapEx (your choice in the sidebar).** Buffett subtracts only the CapEx needed to keep the business where it is. Companies don't report that split, so the default subtracts all of it, which reads low for companies investing in growth (NVIDIA building capacity, Costco opening warehouses). The **Greenwald** option estimates growth CapEx as *average net PP&E ÷ sales × the increase in sales* and subtracts only the rest.
+1. **Total vs maintenance CapEx (your choice under Settings).** Buffett subtracts only the CapEx needed to keep the business where it is. Companies don't report that split, so the default subtracts all of it, which reads low for companies investing in growth (NVIDIA building capacity, Costco opening warehouses). The **Greenwald** option estimates growth CapEx as *average net PP&E ÷ sales × the increase in sales* and subtracts only the rest.
 2. **Sign convention for working capital.** The cash flow statement reports the *cash effect* of working capital, so a build-up shows as a negative number. The app flips it to get the *investment* in working capital and subtracts that. If a company has no working-capital line, the app derives it from the balance sheet (current assets − cash) − (current liabilities − short-term debt) and says so on screen.
 
 ### Accruals ratio
@@ -90,10 +90,13 @@ Buffett frames a stock as a bond with a variable coupon. If the owner-earnings y
 
 ## Made to be easy to use
 
-- Type a ticker **or a company name** ("costco"); quick-pick buttons for common names.
-- Every audit has its own link (`?ticker=NVDA`), so you can drop it straight into a Substack post.
-- Hover the **?** on any number for a definition; a 30-second guide sits at the top.
-- Colour is never the only signal: every badge says PASS / WATCH / RED FLAG with an icon, charts carry value labels, the pulse animation respects reduced-motion settings, and a full data table mirrors every chart for screen readers.
+- A landing page with one search box: type a ticker **or a company name** ("costco"), or tap a quick pick. Recently viewed companies stay one click away.
+- Every audit has its own link (`?ticker=NVDA`) with a copy button, so you can drop it straight into a Substack post.
+- The verdict comes with a score ring (checks passed) and a plain-English summary before any chart.
+- Data source, history length, CapEx basis and every threshold live under **Settings** next to the search box.
+- Hover the **?** on any number for a definition. How it works and the methodology sit at the bottom of every page.
+- Colour is never the only signal: every badge says PASS / WATCH / RED FLAG with an icon, charts carry value labels, and a full data table mirrors every chart for screen readers.
+- All motion (fade-ins, the score ring, hover lifts) switches off when your device asks for reduced motion. Works on phones too.
 
 ## The free 10-K analyzer (no AI, no key)
 
