@@ -2,7 +2,7 @@
 
 Is a company generating real cash for its shareholders, or do its GAAP earnings and 10-K footnotes hide rising capital needs and business risk?
 
-This app answers that in two passes. First it runs hard accounting tests on four years of financial statements. Then it hands those exact numbers, plus the company's own 10-K text, to Claude and asks it to cross-examine management's story.
+This app answers that in two passes. First it runs hard accounting tests on up to ten years of financial statements. Then it pulls the company's latest 10-K from SEC EDGAR and cross-examines management's story against those numbers, quote by quote. It's free: no account, no API key. Claude can write the memo instead if you bring your own key.
 
 **Live app: [10k-forensic-auditor.streamlit.app](https://10k-forensic-auditor.streamlit.app)**
 
