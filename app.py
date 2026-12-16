@@ -20,6 +20,7 @@ import filing_analyzer as fa
 import forensics as fx
 import ui
 
+import hashlib
 import importlib
 import os
 
@@ -252,8 +253,13 @@ def ticker_universe(ua: str) -> list[list[str]]:
 
 
 @st.cache_resource
-def _ticker_search_component():
+def _register_search(version: str):
+    # keyed by a hash of the component's code: a redeploy that changes it registers the new version
     return st.components.v2.component("ticker_search", html=ui.SEARCH_HTML, css=ui.SEARCH_CSS, js=ui.SEARCH_JS)
+
+
+def _ticker_search_component():
+    return _register_search(hashlib.sha1((ui.SEARCH_HTML + ui.SEARCH_CSS + ui.SEARCH_JS).encode()).hexdigest())
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
