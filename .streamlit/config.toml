@@ -1,10 +1,21 @@
 [theme]
 base = "dark"
 primaryColor = "#3DDC97"
-backgroundColor = "#0E1117"
-secondaryBackgroundColor = "#161B22"
+backgroundColor = "#0B0F14"
+secondaryBackgroundColor = "#141A22"
 textColor = "#E6EDF3"
-font = "sans serif"
+linkColor = "#3DDC97"
+linkUnderline = false
+borderColor = "#222B36"
+showWidgetBorder = true
+baseRadius = "0.7rem"
+buttonRadius = "0.7rem"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap, sans-serif"
+codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&display=swap, monospace"
+headingFontWeights = [800, 750, 700, 650, 600, 600]
+
+[client]
+toolbarMode = "minimal"
 
 [server]
 maxUploadSize = 60
