@@ -651,7 +651,7 @@ export default function (component) {
     for (let i = 0; i < list.length && hits.length < 300; i++) {
       const t = list[i][0], n = list[i][1], tl = t.toLowerCase(), nl = n.toLowerCase();
       let s = -1;
-      if (tl === q) s = 0; else if (tl.startsWith(q)) s = 1; else if (nl.startsWith(q)) s = 2;
+      if (tl === q) s = 0; else if (tl.startsWith(q) || nl.startsWith(q)) s = 1;
       else if ((' ' + nl).includes(' ' + q)) s = 3; else if (q.length > 2 && nl.includes(q)) s = 4;
       if (s >= 0) hits.push([s, i, t, n]);
     }
