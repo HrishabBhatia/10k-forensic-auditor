@@ -6,7 +6,7 @@ This app answers that in two passes. First it runs hard accounting tests on four
 
 **Live app: [10k-forensic-auditor.streamlit.app](https://10k-forensic-auditor.streamlit.app)**
 
-![Costco audit: verdict, plain-English summary and live valuation](assets/screenshot-verdict.png)
+![NVIDIA audit: verdict ring, checks passed and plain-English summary](assets/screenshot-verdict.png)
 
 ## What it does
 
