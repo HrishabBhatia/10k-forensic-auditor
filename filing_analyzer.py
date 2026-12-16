@@ -150,7 +150,7 @@ HYPO = re.compile(r"\b(?:could|may|might|would|if)\b", re.I)
 # Sentences that mention cash flow or working capital without describing what actually happened:
 # impairment-model inputs, fair-value estimates, tax boilerplate and cross-references.
 _NOISE = re.compile(r"cash flow models?|discounted cash flow|estimated (?:future )?(?:operating )?cash flows|present value|"
-                    r"fair value|undistributed earnings|indefinitely reinvest|\b(?:refer to|see) notes?\b", re.I)
+                    r"undistributed earnings|indefinitely reinvest|\b(?:refer to|see) notes?\b", re.I)
 
 
 def _facts(sents: list[str], pattern: str, limit: int, need_number: bool = False) -> list[str]:
@@ -176,7 +176,8 @@ def numbers_vs_narrative(m: pd.DataFrame, flags: list[Flag], mdna_sents: list[st
     if cash_talk:
         lines.append(f"Management's own explanation of cash flow: {_quote(cash_talk[0])}")
     else:
-        lines.append("MD&A never gives a numbers-based explanation of operating cash flow, which is unusual.")
+        lines.append("No sentence in the MD&A sections read explains operating cash flow with figures. Check the "
+                     "liquidity section of the filing before treating that as a gap.")
 
     concerns = [f for f in flags if f.level in ("red", "amber")]
     covered = 0.0
