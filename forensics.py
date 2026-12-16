@@ -9,6 +9,11 @@ import io
 import re
 from dataclasses import dataclass
 
+import os as _os
+
+# When this file was loaded; app.py reloads the module if the file on disk is newer.
+_FILE_MTIME = _os.path.getmtime(__file__)
+
 import numpy as np
 import pandas as pd
 import requests

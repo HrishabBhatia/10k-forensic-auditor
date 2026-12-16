@@ -8,6 +8,11 @@ Every animation is subtle and switched off for people who ask their OS for reduc
 """
 from __future__ import annotations
 
+import os as _os
+
+# When this file was loaded; app.py reloads the module if the file on disk is newer.
+_FILE_MTIME = _os.path.getmtime(__file__)
+
 import html
 import re
 

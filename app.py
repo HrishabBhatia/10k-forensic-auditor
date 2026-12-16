@@ -20,6 +20,23 @@ import filing_analyzer as fa
 import forensics as fx
 import ui
 
+import importlib
+import os
+
+
+def _stale(mod) -> bool:
+    """Streamlit Cloud can keep an old copy of a module after a git pull; detect it by file time."""
+    return getattr(mod, "_FILE_MTIME", None) != os.path.getmtime(mod.__file__)
+
+
+if _stale(fx):
+    fx = importlib.reload(fx)
+    fa = importlib.reload(fa)
+elif _stale(fa):
+    fa = importlib.reload(fa)
+if _stale(ui):
+    ui = importlib.reload(ui)
+
 st.set_page_config(
     page_title="10-K Forensic Auditor · Owner earnings & accounting red flags",
     page_icon="🔎", layout="wide", initial_sidebar_state="collapsed",

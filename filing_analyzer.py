@@ -15,6 +15,11 @@ research:
 """
 from __future__ import annotations
 
+import os as _os
+
+# When this file was loaded; app.py reloads the module if the file on disk is newer.
+_FILE_MTIME = _os.path.getmtime(__file__)
+
 import re
 
 import numpy as np
