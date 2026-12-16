@@ -614,16 +614,24 @@ if val and price_ccy != currency:
                  "the financial statements.")
 
 show(ui.sec("02", "Earnings quality"))
-k1, k2, k3, k4 = st.columns(4)
-k1.metric(f"Owner earnings {fy[-1]}", fx.fmt_money(last["owner_earnings"], cur),
-          f"{fx.fmt_x(last['oe_to_ni'])} net income", delta_color="off", delta_arrow="off", help=HELP["oe"])
-k2.metric(f"Owner earnings / NI ({len(m)} yrs)", fx.fmt_pct(cum_ratio), help=HELP["oe_ni"])
-k3.metric(f"Accruals ratio {fy[-1]}", fx.fmt_pct(last["accruals_ratio"]),
-          f"above {accrual_limit:.0%} limit" if last["accruals_ratio"] > accrual_limit else f"within {accrual_limit:.0%} limit",
-          delta_color="inverse" if last["accruals_ratio"] > accrual_limit else "off",
-          delta_arrow="auto" if last["accruals_ratio"] > accrual_limit else "off", help=HELP["acc"])
-k4.metric("Red / amber flags", f"{n_red} / {n_amber}", f"{n_pass} of {len(flags)} checks pass", delta_color="off",
-          delta_arrow="off", help=HELP["flags"])
+if financial:
+    show("<div class='note'>For a bank, insurer or REIT these figures are shown for reference only. "
+         "They aren't scored.</div>")
+acc_high = last["accruals_ratio"] > accrual_limit and not financial
+with st.container(key="kpis_fin" if financial else "kpis"):
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(f"Owner earnings {fy[-1]}", fx.fmt_money(last["owner_earnings"], cur),
+              f"{fx.fmt_x(last['oe_to_ni'])} net income", delta_color="off", delta_arrow="off", help=HELP["oe"])
+    k2.metric(f"Owner earnings / NI ({len(m)} yrs)", fx.fmt_pct(cum_ratio), f"{fy[0]}–{fy[-1]} combined",
+              delta_color="off", delta_arrow="off", help=HELP["oe_ni"])
+    k3.metric(f"Accruals ratio {fy[-1]}", fx.fmt_pct(last["accruals_ratio"]),
+              "not scored" if financial else
+              f"above {accrual_limit:.0%} limit" if acc_high else f"within {accrual_limit:.0%} limit",
+              delta_color="inverse" if acc_high else "off", delta_arrow="auto" if acc_high else "off",
+              help=HELP["acc"])
+    k4.metric("Red / amber flags", f"{n_red} / {n_amber}",
+              "not scored" if financial else f"{n_pass} of {len(flags)} checks pass", delta_color="off",
+              delta_arrow="off", help=HELP["flags"])
 
 if val:
     show(ui.sec("03", "Valuation at today's price"))

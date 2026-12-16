@@ -252,6 +252,8 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 [data-testid="stColumn"]:nth-child(4) [data-testid="stMetric"] {animation-delay:.15s;}
 [data-testid="stMetricLabel"] p {color:var(--muted) !important; font-size:.82rem !important; font-weight:600 !important;}
 [data-testid="stMetricValue"] {font-weight:800 !important; letter-spacing:-.02em; color:var(--text);}
+.st-key-kpis_fin [data-testid="stMetricValue"] {color:#94A3B8;}
+.st-key-kpis_fin [data-testid="stMetric"] {background:#F8FAFC; border-style:dashed;}
 
 /* ---------- tabs ---------- */
 .stTabs [role="tablist"] {gap:4px; background:var(--card); border:1px solid var(--line); padding:5px; border-radius:12px;
@@ -369,7 +371,9 @@ def chip_logo_css(logos: dict[str, str], key_prefix: str) -> str:
 
 def logo_tag(url: str | None, name: str, cls: str) -> str:
     if url:
-        return f'<img class="{cls}" src="{e(url)}" alt="{e(name)} logo" loading="lazy">'
+        # a background instead of <img>: if the logo fails to load, the tile stays plain white
+        return (f'<div class="{cls}" aria-hidden="true" style="background:#fff url(\'{e(url)}\') center/contain '
+                f'no-repeat; background-origin:content-box"></div>')
     initial = re.sub(r"^the\s+", "", (name or "?").strip(), flags=re.I)[:1].upper()
     return f'<div class="{cls}" aria-hidden="true">{e(initial)}</div>'
 
@@ -598,7 +602,7 @@ SEARCH_CSS = """
   cursor: pointer; transition: background .2s, transform .15s, box-shadow .2s;}
 .tk-go:hover {background: #0A55CC; transform: translateY(-1px); box-shadow: 0 8px 20px -10px rgba(14,102,240,.8);}
 .tk-go:focus-visible {outline: 3px solid #5AA2FF; outline-offset: 2px;}
-.tk-list {position: absolute; left: 0; top: calc(var(--h) + 8px); z-index: 1000; margin: 0; padding: 6px; list-style: none;
+.tk-list {box-sizing: border-box; position: absolute; left: 0; top: calc(var(--h) + 8px); z-index: 1000; margin: 0; padding: 6px; list-style: none;
   background: #fff; border: 1px solid #E3E8EF; border-radius: 12px; box-shadow: 0 24px 60px -18px rgba(15,23,42,.5);
   max-height: 440px; overflow-y: auto; animation: tkIn .14s ease-out both;}
 @keyframes tkIn {from {opacity: 0; transform: translateY(-4px);} to {opacity: 1; transform: none;}}
