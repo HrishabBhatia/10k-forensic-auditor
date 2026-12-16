@@ -7,6 +7,7 @@ Colour is never the only signal: verdicts, flags and rings always carry text too
 from __future__ import annotations
 
 import html
+import re
 
 GITHUB_URL = "https://github.com/HrishabBhatia/10k-forensic-auditor"
 
@@ -388,7 +389,8 @@ def skeleton(ticker: str) -> str:
 
 
 def company_header(company: str, ticker: str, tags: list[str], source: str) -> str:
-    initial = e((company or ticker).strip()[:1].upper())
+    name = re.sub(r"^the\s+", "", (company or ticker).strip(), flags=re.I)
+    initial = e(name[:1].upper())
     chips = "".join(f'<span class="tag">{e(t)}</span>' for t in tags if t)
     return (
         f'<div class="cohead"><div class="mono" aria-hidden="true">{initial}</div><div>'

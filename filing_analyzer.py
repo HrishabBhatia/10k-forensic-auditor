@@ -146,6 +146,19 @@ def _topic_for(f: Flag) -> str | None:
     return FLAG_TOPICS.get(f.check)
 
 
+HYPO = re.compile(r"\b(?:could|may|might|would|if)\b", re.I)
+# Sentences that mention cash flow or working capital without describing what actually happened:
+# impairment-model inputs, fair-value estimates, tax boilerplate and cross-references.
+_NOISE = re.compile(r"cash flow models?|discounted cash flow|estimated (?:future )?(?:operating )?cash flows|present value|"
+                    r"fair value|undistributed earnings|indefinitely reinvest|\b(?:refer to|see) notes?\b", re.I)
+
+
+def _facts(sents: list[str], pattern: str, limit: int, need_number: bool = False) -> list[str]:
+    """Factual, on-topic sentences: no hypotheticals, no model inputs, no cross-references."""
+    return [s for s in _find(sents, pattern, limit=limit * 6, need_number=need_number)
+            if not HYPO.search(s) and not _NOISE.search(s)][:limit]
+
+
 def numbers_vs_narrative(m: pd.DataFrame, flags: list[Flag], mdna_sents: list[str], cur: str) -> tuple[list[str], float]:
     last = m.iloc[-1]
     d = fy_label(m.index[-1])
@@ -157,10 +170,9 @@ def numbers_vs_narrative(m: pd.DataFrame, flags: list[Flag], mdna_sents: list[st
         f"{fmt_money(abs(gap), cur)}."
     )
     cause = r"due to|driven by|primarily|result(?:ed|ing)? (?:from|of)|reflect|because|increase|decrease"
-    cash_talk = (_find(mdna_sents, ACCRUAL_EXPLAIN, limit=1)
-                 or [x for x in _find(mdna_sents, FLAG_TOPICS["Accruals ratio"], limit=6, need_number=True)
-                     if re.search(cause, x, re.I)]
-                 or _find(mdna_sents, FLAG_TOPICS["Accruals ratio"], limit=1))
+    cash_talk = (_facts(mdna_sents, ACCRUAL_EXPLAIN, limit=1)
+                 or [x for x in _facts(mdna_sents, FLAG_TOPICS["Accruals ratio"], limit=6, need_number=True)
+                     if re.search(cause, x, re.I)])
     if cash_talk:
         lines.append(f"Management's own explanation of cash flow: {_quote(cash_talk[0])}")
     else:
@@ -168,13 +180,14 @@ def numbers_vs_narrative(m: pd.DataFrame, flags: list[Flag], mdna_sents: list[st
 
     concerns = [f for f in flags if f.level in ("red", "amber")]
     covered = 0.0
-    hypo = re.compile(r"\b(?:could|may|might|would|if)\b", re.I)
     for f in concerns:
         topic = _topic_for(f)
         if not topic:
             continue
-        hits = _find(mdna_sents, topic, limit=8)
-        factual = [h for h in hits if not hypo.search(h)]
+        hits = [h for h in _find(mdna_sents, topic, limit=12) if not _NOISE.search(h)]
+        factual = [h for h in hits if not HYPO.search(h)]
+        if f.check == "Owner earnings":  # needs actual figures, not a passing mention of working capital
+            factual = [h for h in factual if re.search(r"\d", h)]
         factual.sort(key=lambda h: not re.search(r"\d", h))
         if factual:
             covered += 1
@@ -225,7 +238,7 @@ _BOILERPLATE = re.compile(r"risk that a material weakness|no material weakness|n
 def hidden_risks(sents: list[str]) -> list[str]:
     lines = []
     for name, pat, need_num in RISK_PATTERNS:
-        pool = [x for x in sents if not re.search(r"\b(?:refer to|see) Notes?\b", x)]
+        pool = [x for x in sents if not re.search(r"\b(?:refer to|see) Notes?\b", x, re.I)]
         if name == "Material weakness in controls":
             pool = [x for x in pool if not _BOILERPLATE.search(x)]
         hits = _find(pool, pat, limit=1, need_number=need_num)
