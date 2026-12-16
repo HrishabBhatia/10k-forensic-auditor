@@ -86,6 +86,8 @@ CSS = """
 /* ---------- search ---------- */
 .st-key-searchbar {max-width:800px; margin-top:22px; animation: fadeUp .7s .14s var(--ease) both;}
 .st-key-searchbar_compact {margin:6px 0 2px;}
+[class*="st-key-searchbar"] {position: relative; z-index: 60;}
+[class*="st-key-searchbar"] [data-testid="stElementContainer"], [class*="st-key-searchbar"] [data-testid="stColumn"] {overflow: visible !important;}
 [class*="st-key-searchbar"] [data-testid="stForm"] {border:0; padding:0;}
 [class*="st-key-searchbar"] [data-testid="InputInstructions"] {display:none;}
 .st-key-hero [data-testid="stTextInputRootElement"], .st-key-band [data-testid="stTextInputRootElement"] {
@@ -545,3 +547,201 @@ def plain_box(text: str) -> str:
 def formula() -> str:
     return ('<div class="formula"><b>Owner earnings</b><span class="op">=</span>Net income<span class="op">+</span>'
             'D&amp;A<span class="op">−</span>CapEx<span class="op">−</span>Δ Working capital</div>')
+
+
+# ---------------------------------------------------------------------------
+# Live ticker search (custom component): suggestions with logos as you type
+# ---------------------------------------------------------------------------
+
+SEARCH_HTML = """
+<div class="tk-root">
+  <div class="tk-row">
+    <div class="tk-box">
+      <span class="tk-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7.5"/><path d="m20.5 20.5-4.2-4.2"/></svg></span>
+      <img class="tk-logo" alt="" hidden>
+      <input class="tk-input" type="text" autocomplete="off" spellcheck="false" role="combobox"
+             aria-expanded="false" aria-autocomplete="list" aria-controls="tk-list" aria-label="Search a company or ticker">
+      <kbd class="tk-kbd" aria-hidden="true">/</kbd>
+    </div>
+    <button class="tk-go" type="button">Analyze <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+      stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg></button>
+  </div>
+  <ul class="tk-list" id="tk-list" role="listbox" hidden></ul>
+</div>
+"""
+
+SEARCH_CSS = """
+.tk-root {position: relative; font-family: inherit; --h: 56px;}
+.tk-root.compact {--h: 46px;}
+.tk-row {display: flex; gap: 10px; align-items: stretch;}
+.tk-box {flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; height: var(--h); padding: 0 12px 0 14px;
+  border-radius: 10px; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.24);
+  transition: border-color .2s, box-shadow .2s, background .2s;}
+.tk-box:focus-within {border-color: #5AA2FF; box-shadow: 0 0 0 3px rgba(90,162,255,.25); background: rgba(255,255,255,.11);}
+.tk-ico {color: rgba(255,255,255,.6); display: grid; place-items: center; flex: none;}
+.tk-logo {width: 26px; height: 26px; border-radius: 6px; background: #fff; padding: 2px; object-fit: contain; flex: none;}
+.tk-input {flex: 1; min-width: 0; background: transparent; border: 0; outline: 0; color: #fff; font: inherit;
+  font-size: 1.03rem; letter-spacing: .01em;}
+.compact .tk-input {font-size: .95rem;}
+.tk-input::placeholder {color: rgba(255,255,255,.55);}
+.tk-kbd {font: 600 .72rem/1 inherit; color: rgba(255,255,255,.55); border: 1px solid rgba(255,255,255,.25);
+  border-radius: 5px; padding: 3px 7px; flex: none;}
+.tk-go {flex: none; height: var(--h); padding: 0 24px; border-radius: 10px; border: 0; background: #0E66F0; color: #fff;
+  font: inherit; font-weight: 650; font-size: .95rem; display: flex; align-items: center; justify-content: center; gap: 8px;
+  cursor: pointer; transition: background .2s, transform .15s, box-shadow .2s;}
+.tk-go:hover {background: #0A55CC; transform: translateY(-1px); box-shadow: 0 8px 20px -10px rgba(14,102,240,.8);}
+.tk-go:focus-visible {outline: 3px solid #5AA2FF; outline-offset: 2px;}
+.tk-list {position: absolute; left: 0; top: calc(var(--h) + 8px); z-index: 1000; margin: 0; padding: 6px; list-style: none;
+  background: #fff; border: 1px solid #E3E8EF; border-radius: 12px; box-shadow: 0 24px 60px -18px rgba(15,23,42,.5);
+  max-height: 440px; overflow-y: auto; animation: tkIn .14s ease-out both;}
+@keyframes tkIn {from {opacity: 0; transform: translateY(-4px);} to {opacity: 1; transform: none;}}
+.tk-head {font-size: .68rem; font-weight: 800; letter-spacing: .12em; text-transform: uppercase; color: #5B6B7F;
+  padding: 8px 10px 6px;}
+.tk-opt {display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 8px; cursor: pointer; color: #0F172A;}
+.tk-opt[aria-selected="true"] {background: #EEF4FF;}
+.tk-lg {width: 34px; height: 34px; border-radius: 8px; border: 1px solid #E3E8EF; background: #fff; display: grid;
+  place-items: center; flex: none; overflow: hidden; font-weight: 800; color: #334155; font-size: .86rem;}
+.tk-lg img {width: 26px; height: 26px; object-fit: contain;}
+.tk-t {font-weight: 800; min-width: 58px; font-size: .92rem; letter-spacing: .01em;}
+.tk-t mark, .tk-n mark {background: none; color: #0E66F0;}
+.tk-n {color: #5B6B7F; font-size: .9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0;}
+.tk-arrow {color: #0E66F0; opacity: 0; flex: none; font-weight: 700;}
+.tk-opt[aria-selected="true"] .tk-arrow {opacity: 1;}
+.tk-empty {padding: 12px 10px; color: #5B6B7F; font-size: .9rem;}
+@media (max-width: 640px) {.tk-row {flex-direction: column;} .tk-kbd {display: none;} .tk-list {top: calc(var(--h) + 8px);}}
+@media (prefers-reduced-motion: reduce) {.tk-list, .tk-go {animation: none; transition: none;}}
+"""
+
+SEARCH_JS = """
+export default function (component) {
+  const { data, setTriggerValue, parentElement } = component;
+  const d = data || {};
+  if (Array.isArray(d.list) && d.list.length) window.__tkList = d.list;
+  const list = window.__tkList || d.popular || [];
+  const popular = d.popular || [];
+  const root = parentElement.querySelector('.tk-root');
+  const box = root.querySelector('.tk-box');
+  const input = root.querySelector('.tk-input');
+  const logo = root.querySelector('.tk-logo');
+  const ico = root.querySelector('.tk-ico');
+  const go = root.querySelector('.tk-go');
+  const ul = root.querySelector('.tk-list');
+  root.classList.toggle('compact', !!d.compact);
+  input.placeholder = d.placeholder || 'Search a company or ticker';
+  const LOGO = (t) => 'https://financialmodelingprep.com/image-stock/' + encodeURIComponent(t) + '.png';
+  const bySymbol = new Map(list.map((r) => [r[0], r[1]]));
+  let results = [], active = -1;
+  const ac = new AbortController(), on = (el, ev, fn) => el.addEventListener(ev, fn, { signal: ac.signal });
+
+  function search(raw) {
+    const q = raw.trim().toLowerCase();
+    if (!q) return [];
+    const hits = [];
+    for (let i = 0; i < list.length && hits.length < 300; i++) {
+      const t = list[i][0], n = list[i][1], tl = t.toLowerCase(), nl = n.toLowerCase();
+      let s = -1;
+      if (tl === q) s = 0; else if (tl.startsWith(q)) s = 1; else if (nl.startsWith(q)) s = 2;
+      else if ((' ' + nl).includes(' ' + q)) s = 3; else if (q.length > 2 && nl.includes(q)) s = 4;
+      if (s >= 0) hits.push([s, i, t, n]);
+    }
+    hits.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    return hits.slice(0, 8).map((h) => [h[2], h[3]]);
+  }
+
+  function marked(text, q) {
+    const span = document.createElement('span');
+    const i = q ? text.toLowerCase().indexOf(q.toLowerCase()) : -1;
+    if (i < 0) { span.textContent = text; return span; }
+    span.append(text.slice(0, i));
+    const m = document.createElement('mark'); m.textContent = text.slice(i, i + q.length); span.append(m);
+    span.append(text.slice(i + q.length));
+    return span;
+  }
+
+  function logoTile(t, n) {
+    const tile = document.createElement('span'); tile.className = 'tk-lg';
+    const img = document.createElement('img'); img.alt = ''; img.loading = 'lazy'; img.src = LOGO(t);
+    img.onerror = () => { tile.textContent = (n || t).replace(/^the\\s+/i, '').charAt(0).toUpperCase(); };
+    tile.appendChild(img);
+    return tile;
+  }
+
+  function render() {
+    const q = input.value.trim();
+    results = q ? search(q) : popular.slice(0, 8);
+    ul.textContent = '';
+    if (!q && !results.length) { close(); return; }
+    const head = document.createElement('li'); head.className = 'tk-head'; head.setAttribute('role', 'presentation');
+    head.textContent = q ? 'Companies' : 'Popular'; ul.appendChild(head);
+    if (!results.length) {
+      const li = document.createElement('li'); li.className = 'tk-empty'; li.setAttribute('role', 'presentation');
+      li.textContent = 'No match in the US list. Press Enter to search by name.'; ul.appendChild(li);
+    }
+    results.forEach(([t, n], i) => {
+      const li = document.createElement('li');
+      li.className = 'tk-opt'; li.id = 'tk-opt-' + i; li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', i === active ? 'true' : 'false');
+      const tt = document.createElement('span'); tt.className = 'tk-t'; tt.appendChild(marked(t, q));
+      const nn = document.createElement('span'); nn.className = 'tk-n'; nn.appendChild(marked(n, q));
+      const ar = document.createElement('span'); ar.className = 'tk-arrow'; ar.textContent = '\\u2192';
+      li.append(logoTile(t, n), tt, nn, ar);
+      li.addEventListener('mousedown', (e) => { e.preventDefault(); pick(t); });
+      li.addEventListener('mousemove', () => { if (active !== i) { active = i; paint(); } });
+      ul.appendChild(li);
+    });
+    ul.style.width = box.offsetWidth + 'px';
+    ul.hidden = false; input.setAttribute('aria-expanded', 'true');
+  }
+
+  function paint() {
+    ul.querySelectorAll('.tk-opt').forEach((li, i) => li.setAttribute('aria-selected', i === active ? 'true' : 'false'));
+    if (active >= 0) { input.setAttribute('aria-activedescendant', 'tk-opt-' + active);
+      const el = ul.querySelector('#tk-opt-' + active); if (el) el.scrollIntoView({ block: 'nearest' }); }
+    else input.removeAttribute('aria-activedescendant');
+  }
+
+  function close() { ul.hidden = true; active = -1; input.setAttribute('aria-expanded', 'false'); }
+
+  function showLogo() {
+    const t = input.value.trim().toUpperCase();
+    if (t && bySymbol.has(t)) {
+      logo.onerror = () => { logo.hidden = true; ico.hidden = false; };
+      logo.src = LOGO(t); logo.hidden = false; ico.hidden = true;
+    } else { logo.hidden = true; ico.hidden = false; }
+  }
+
+  function pick(t) { input.value = t; showLogo(); close(); setTriggerValue('picked', t); }
+
+  function submit() {
+    if (active >= 0 && results[active]) return pick(results[active][0]);
+    const q = input.value.trim();
+    if (!q) { input.focus(); return; }
+    const exact = bySymbol.has(q.toUpperCase()) ? q.toUpperCase() : null;
+    if (exact) return pick(exact);
+    if (results.length) return pick(results[0][0]);
+    close(); setTriggerValue('submitted', q);
+  }
+
+  on(input, 'input', () => { active = -1; showLogo(); render(); });
+  on(input, 'focus', () => render());
+  on(input, 'blur', () => setTimeout(close, 120));
+  on(input, 'keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); if (ul.hidden) render(); active = Math.min(active + 1, results.length - 1); paint(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); active = Math.max(active - 1, -1); paint(); }
+    else if (e.key === 'Enter') { e.preventDefault(); submit(); }
+    else if (e.key === 'Escape') { close(); input.blur(); }
+  });
+  on(go, 'click', () => submit());
+  on(window, 'resize', () => { if (!ul.hidden) ul.style.width = box.offsetWidth + 'px'; });
+  on(document, 'keydown', (e) => {
+    const tag = (e.target && e.target.tagName) || '';
+    if (e.key === '/' && !['INPUT', 'TEXTAREA'].includes(tag) && !e.target.isContentEditable && d.shortcut) {
+      e.preventDefault(); input.focus();
+    }
+  });
+  showLogo();
+  return () => ac.abort();
+}
+"""

@@ -40,6 +40,20 @@ def secret(key: str, default: str = "") -> str:
 
 DEFAULT_MODEL = secret("CLAUDE_MODEL", "claude-sonnet-5-5")
 HERO_PICKS = ["MSFT", "NVDA", "AMZN", "COST", "KO"]
+# Shown when the search box is empty, and used as the company list if the SEC list can't be fetched.
+POPULAR_SEARCH = [["NVDA", "NVIDIA"], ["AAPL", "Apple"], ["MSFT", "Microsoft"], ["AMZN", "Amazon"],
+                  ["GOOGL", "Alphabet"], ["META", "Meta Platforms"], ["TSLA", "Tesla"], ["COST", "Costco Wholesale"]]
+PRETTY_NAMES = dict(POPULAR_SEARCH) | {
+    "AVGO": "Broadcom", "BRK-B": "Berkshire Hathaway", "JPM": "JPMorgan Chase", "LLY": "Eli Lilly", "V": "Visa",
+    "WMT": "Walmart", "ORCL": "Oracle", "MA": "Mastercard", "XOM": "Exxon Mobil", "NFLX": "Netflix",
+    "PG": "Procter & Gamble", "JNJ": "Johnson & Johnson", "HD": "Home Depot", "BAC": "Bank of America",
+    "ABBV": "AbbVie", "KO": "Coca-Cola", "PEP": "PepsiCo", "AMD": "Advanced Micro Devices", "ADBE": "Adobe",
+    "CRM": "Salesforce", "MCD": "McDonald's", "DIS": "Walt Disney", "NKE": "Nike", "INTC": "Intel",
+    "CSCO": "Cisco Systems", "PLTR": "Palantir Technologies", "UBER": "Uber Technologies", "SBUX": "Starbucks",
+    "RIVN": "Rivian Automotive", "TSM": "Taiwan Semiconductor", "SHOP": "Shopify", "PYPL": "PayPal",
+    "IBM": "IBM", "GE": "GE Aerospace", "UNH": "UnitedHealth Group", "CVX": "Chevron", "GS": "Goldman Sachs",
+    "MS": "Morgan Stanley", "BLK": "BlackRock", "C": "Citigroup", "WFC": "Wells Fargo", "QCOM": "Qualcomm",
+}
 KNOWN_LOGOS = {"MSFT", "NVDA", "AMZN", "COST", "KO", "AAPL", "TSLA", "META"}
 MARKET_CARDS = [("NVDA", "NVIDIA"), ("AAPL", "Apple"), ("MSFT", "Microsoft"), ("AMZN", "Amazon"),
                 ("COST", "Costco"), ("KO", "Coca-Cola"), ("TSLA", "Tesla"), ("META", "Meta Platforms")]
@@ -184,6 +198,47 @@ def market_snapshot(tickers: tuple[str, ...]) -> dict:
     return out
 
 
+_NAME_SUFFIXES = {"INC", "CORP", "CO", "LTD", "PLC", "LLC", "LP", "THE", "AND", "OF", "NV", "SA", "AG", "SE"}
+
+
+def nice_name(title: str) -> str:
+    """'COSTCO WHOLESALE CORP /NEW' -> 'Costco Wholesale Corp'; keeps short acronyms like AT&T or 3M as they are."""
+    title = re.sub(r"\s*/[A-Z]{2,4}/?\s*$", "", (title or "").strip())
+    words = []
+    for w in title.split():
+        core = re.sub(r"[^A-Za-z0-9&]", "", w).upper()
+        keep = "&" in w or any(ch.isdigit() for ch in w) or (len(core) <= 3 and core not in _NAME_SUFFIXES)
+        words.append(w if keep else w.capitalize())
+    return " ".join(words)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def ticker_universe(ua: str) -> list[list[str]]:
+    """US-listed companies from the SEC's ticker file (roughly largest first), one primary ticker per company."""
+    try:
+        rows = list(fx._sec_get("https://www.sec.gov/files/company_tickers.json", ua).json().values())
+    except Exception:
+        rows = []
+    seen, out = set(), []
+    for row in rows:
+        t = str(row.get("ticker", "")).upper()
+        cik = row.get("cik_str")
+        if cik in seen or not re.fullmatch(r"[A-Z]{1,5}(-[A-Z]{1,2})?", t):
+            continue
+        seen.add(cik)
+        out.append([t, PRETTY_NAMES.get(t) or nice_name(row.get("title", ""))])
+        if len(out) >= 5000:
+            break
+    if not out:  # SEC unreachable: fall back to the big names so search still works
+        out = [[t, n] for t, n in PRETTY_NAMES.items()]
+    return out
+
+
+@st.cache_resource
+def _ticker_search_component():
+    return st.components.v2.component("ticker_search", html=ui.SEARCH_HTML, css=ui.SEARCH_CSS, js=ui.SEARCH_JS)
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def instrument_type(ticker: str) -> str | None:
     try:
@@ -301,17 +356,6 @@ def go_home():
         del st.query_params["ticker"]
 
 
-def on_search():
-    q = (ss.get("q") or "").strip()
-    ss["q"] = ""
-    if not q:
-        return
-    if looks_like_ticker(q):
-        set_ticker(q)
-    else:
-        ss["search_q"] = q
-
-
 def settings_panel() -> dict:
     owner_key, owner_ua = secret("ANTHROPIC_API_KEY"), secret("SEC_USER_AGENT")
     with st.popover("Settings", icon=":material/tune:", width="stretch",
@@ -357,19 +401,37 @@ def settings_panel() -> dict:
     )
 
 
+def _noop():
+    pass
+
+
 def search_bar(compact: bool) -> dict:
+    """Live search (suggestions with logos as you type) plus the settings popover."""
     with st.container(key="searchbar_compact" if compact else "searchbar"):
-        c_form, c_set = st.columns([5, 1.25], vertical_alignment="center", gap="small")
-        with c_form:
-            with st.form("search", border=False):
-                c_in, c_go = st.columns([5, 1.25], vertical_alignment="center", gap="small")
-                c_in.text_input("Company or ticker", key="q", label_visibility="collapsed",
-                                placeholder="Search another company or ticker…" if compact
-                                else "Try NVDA, Costco, Apple, KO…")
-                c_go.form_submit_button("Analyze", type="primary", icon=":material/arrow_forward:",
-                                        icon_position="right", width="stretch", on_click=on_search)
+        c_search, c_set = st.columns([5, 1.25], vertical_alignment="center", gap="small")
+        with c_search:
+            res = _ticker_search_component()(
+                key="tk_band" if compact else "tk_hero",
+                data={"list": ticker_universe(secret("SEC_USER_AGENT")), "popular": POPULAR_SEARCH,
+                      "placeholder": "Search another company or ticker" if compact
+                      else "Search a company or ticker, e.g. NVDA or Costco",
+                      "compact": compact, "shortcut": True},
+                on_picked_change=_noop, on_submitted_change=_noop,
+            )
         with c_set:
-            return settings_panel()
+            cfg = settings_panel()
+    picked = getattr(res, "picked", None)
+    submitted = getattr(res, "submitted", None)
+    if picked:
+        set_ticker(picked)
+        st.rerun()
+    elif submitted:
+        if looks_like_ticker(submitted):
+            set_ticker(submitted)
+        else:
+            ss["search_q"] = submitted
+        st.rerun()
+    return cfg
 
 
 def chip_row(items: list[tuple[str, str]], key: str, label: str | None = None, center: bool = False,
