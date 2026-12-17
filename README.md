@@ -25,7 +25,7 @@ This app answers that in two passes. First it runs hard accounting tests on up t
 
 ## Two data sources
 
-- **Yahoo Finance (live)** via `yfinance`: four fiscal years plus live price, market cap and the 10-year Treasury yield.
+- **Yahoo Finance (live)** via `yfinance`: four fiscal years plus live price, market cap and the 10-year Treasury yield. While the US market is open, prices on the page refresh every minute without a reload, and the day change is measured against the last regular-session close (after-hours trades don't count), the same way Yahoo's quote page shows it.
 - **SEC EDGAR XBRL**: the numbers exactly as tagged in each 10-K, straight from `data.sec.gov`, going back about 15 years. Restated figures win over originals.
 
 In **Auto** mode the app tries Yahoo first and falls back to the SEC if Yahoo is rate-limiting, which happens on shared cloud servers.
@@ -126,6 +126,10 @@ pip install -r requirements.txt
 cp .streamlit/secrets.toml.example .streamlit/secrets.toml   # then fill in your key + email
 streamlit run app.py
 ```
+
+## Tests
+
+`python tests/regress.py` runs 20 checks against fake Yahoo and SEC data, so it needs no network or keys: landing page, search, every chip and card, the report for a normal company, a bank, a loss-maker, an ETF and an unknown ticker, both 10-K analysis paths and the export. It exits with code 1 if any check fails.
 
 ## Deploy free on Streamlit Community Cloud
 

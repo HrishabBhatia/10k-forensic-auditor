@@ -8,6 +8,9 @@ from __future__ import annotations
 import html
 import re
 import time
+from datetime import datetime, timedelta, timezone
+from datetime import time as dtime
+from zoneinfo import ZoneInfo
 
 import anthropic
 import pandas as pd
@@ -182,6 +185,53 @@ def load_market(ticker: str) -> dict:
     return out
 
 
+ET = ZoneInfo("America/New_York")
+
+
+def us_market_open(now: datetime | None = None) -> bool:
+    """Regular US session: Mon-Fri, 9:30 to 16:00 New York time. Holidays show up as a stale quote (market_status)."""
+    now = (now or datetime.now(timezone.utc)).astimezone(ET)
+    return now.weekday() < 5 and dtime(9, 30) <= now.time() < dtime(16, 0)
+
+
+def refresh_key() -> str:
+    """Cache bucket for prices: a new one every minute while the market is open, every hour otherwise."""
+    now = datetime.now(timezone.utc)
+    return now.strftime("%Y-%m-%d %H:%M" if us_market_open(now) else "%Y-%m-%d %H")
+
+
+@st.cache_data(ttl=3600, max_entries=300, show_spinner=False)
+def live_quote(ticker: str, bucket: str) -> dict:
+    """Last price and the change against the last regular-session close, the way Yahoo's quote page shows it.
+    fast_info.previous_close counts after-hours trades, so regular_market_previous_close is used instead."""
+    try:
+        tk = yf.Ticker(ticker)
+        fi = tk.fast_info
+        price, prev = fi.last_price, fi.regular_market_previous_close
+    except Exception:
+        return {}
+    out = {"price": float(price) if price else None, "prev_close": float(prev) if prev else None}
+    try:  # same request as the prices above: fast_info has already loaded the chart metadata
+        ts = (tk.get_history_metadata() or {}).get("regularMarketTime")
+        if ts:
+            out["time"] = datetime.fromtimestamp(int(ts), timezone.utc)
+    except Exception:
+        pass
+    return out
+
+
+def market_status(quote_time: datetime | None) -> tuple[bool, str]:
+    """(True, 'Live · 10:31 AM ET') during the session, else the date of the close. A quote over 20 minutes old
+    during session hours means a holiday or a halt, so it counts as closed."""
+    now = datetime.now(timezone.utc)
+    if us_market_open(now) and (quote_time is None or now - quote_time < timedelta(minutes=20)):
+        t = (quote_time or now).astimezone(ET)
+        return True, f"Live · {t:%-I:%M %p} ET"
+    if quote_time:
+        return False, f"At close · {quote_time.astimezone(ET):%b %-d}"
+    return False, "Market closed"
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def logo_url(ticker: str) -> str | None:
     """Company logo from Financial Modeling Prep's public image endpoint; None (monogram) if it isn't there."""
@@ -197,14 +247,15 @@ def logo_url(ticker: str) -> str | None:
     return None
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def market_snapshot(tickers: tuple[str, ...]) -> dict:
-    """Last price, day change and one month of closes for the landing-page cards, in one request."""
+@st.cache_data(ttl=3600, show_spinner=False)
+def market_snapshot(tickers: tuple[str, ...], bucket: str) -> dict:
+    """Last price, day change and one month of closes for the landing-page cards, in one request.
+    `bucket` (refresh_key) makes it refetch every minute while the market is open. '_last' = date of the newest bar."""
     try:
         close = yf.download(list(tickers), period="1mo", interval="1d", progress=False, threads=True)["Close"]
     except Exception:
         return {}
-    out = {}
+    out: dict = {"_last": close.index[-1].date() if len(close.index) else None}
     for t in tickers:
         try:
             s = close[t].dropna()
@@ -495,14 +546,27 @@ if not ss["ticker"]:
         chip_row([(s, s) for s in HERO_PICKS], "chips_quick", label="Popular:")
 
     show(ui.section_head("Market snapshot", "Start with a company you know",
-                         "Prices from Yahoo Finance, which may be delayed. Pick any card to run the full audit."))
-    quotes = market_snapshot(tuple(s for s, _ in MARKET_CARDS))
-    for row in (MARKET_CARDS[:4], MARKET_CARDS[4:]):
-        for col, (sym, name) in zip(st.columns(4, gap="medium"), row):
-            with col, st.container(key=f"stock_{sym}"):
-                show(ui.stock_card(sym, name, logo_url(sym), quotes.get(sym)))
-                st.button(f"Audit {sym}", key=f"cardbtn_{sym}", on_click=set_ticker, args=(sym,),
-                          icon=":material/arrow_forward:", icon_position="right", width="stretch")
+                         "Prices from Yahoo Finance. Pick any card to run the full audit."))
+
+    @st.fragment(run_every=60 if us_market_open() else None)
+    def market_cards():
+        quotes = market_snapshot(tuple(s for s, _ in MARKET_CARDS), refresh_key())
+        last, now_et = quotes.get("_last"), datetime.now(ET)
+        if us_market_open() and last == now_et.date():
+            show(ui.live_badge(True, f"Live · updated {now_et:%-I:%M %p} ET · refreshes every minute"))
+        elif last:
+            show(ui.live_badge(False, f"Market closed · prices from the {last:%b %-d} close"))
+        for row in (MARKET_CARDS[:4], MARKET_CARDS[4:]):
+            for col, (sym, name) in zip(st.columns(4, gap="medium"), row):
+                with col, st.container(key=f"stock_{sym}"):
+                    show(ui.stock_card(sym, name, logo_url(sym), quotes.get(sym)))
+                    # a click inside a fragment only reruns the fragment, so rerun the whole app to open the report
+                    if st.button(f"Audit {sym}", key=f"cardbtn_{sym}", icon=":material/arrow_forward:",
+                                 icon_position="right", width="stretch"):
+                        set_ticker(sym)
+                        st.rerun(scope="app")
+
+    market_cards()
     show(ui.product_cards() + ui.research_band() + ui.how_it_works() + ui.methodology() + ui.footer())
     st.stop()
 
@@ -574,6 +638,20 @@ n_red = sum(f.level == "red" for f in flags)
 n_amber = sum(f.level == "amber" for f in flags)
 n_pass = len(flags) - n_red - n_amber
 price_ccy = mkt.get("price_currency") or "USD"
+
+
+def live_price_and_cap() -> tuple[float | None, float | None, dict]:
+    """Latest price, and market cap scaled to it from the slower-moving Yahoo figure (no extra request)."""
+    q = live_quote(ticker, refresh_key())
+    p0, cap0 = mkt.get("price"), mkt.get("market_cap")
+    p_now = q.get("price") or p0
+    cap = cap0 * p_now / p0 if cap0 and p0 and p_now else cap0
+    return p_now, cap, q
+
+
+_p_now, _cap_now, _ = live_price_and_cap()
+if _cap_now:
+    mkt = {**mkt, "price": _p_now, "market_cap": _cap_now}
 mcap_fin = None
 if mkt.get("market_cap") and ccy_verified:
     mcap_fin = mkt["market_cap"] if price_ccy == currency else (
@@ -586,13 +664,23 @@ val = {} if financial else fx.valuation(m, mcap_fin, mkt.get("treasury_10y"))
 # ---------------------------------------------------------------------------
 
 basis_note = "Maintenance CapEx" if capex_basis == "maintenance" else "Total CapEx"
-price, prev = mkt.get("price"), mkt.get("prev_close")
-day_change = price / prev - 1 if price and prev else None
-price_str = f"{fx.currency_prefix(price_ccy)}{price:,.2f}" if price else None
-cap_str = f"Market cap {fx.fmt_money(mkt['market_cap'], fx.currency_prefix(price_ccy))}" if mkt.get("market_cap") else None
-with band:
+
+
+@st.fragment(run_every=60 if us_market_open() else None)
+def price_header():
+    price, cap, q = live_price_and_cap()
+    prev = q.get("prev_close") if q.get("price") else None
+    day_change = price / prev - 1 if price and prev else None
+    live, status = market_status(q.get("time")) if q else (False, None)
     show(ui.company_header(company, ticker, [sector, industry, f"{fy[0]}–{fy[-1]}", currency, basis_note],
-                           data["source"], logo_url(ticker), price_str, day_change, cap_str))
+                           data["source"], logo_url(ticker),
+                           f"{fx.currency_prefix(price_ccy)}{price:,.2f}" if price else None, day_change,
+                           f"Market cap {fx.fmt_money(cap, fx.currency_prefix(price_ccy))}" if cap else None,
+                           status, live))
+
+
+with band:
+    price_header()
 
 if financial:
     v_level, v_head, v_sub = ("gray", "Not a fit for this framework",
@@ -639,20 +727,30 @@ with st.container(key="kpis_fin" if financial else "kpis"):
               "not scored" if financial else f"{n_pass} of {len(flags)} checks pass", delta_color="off",
               delta_arrow="off", help=HELP["flags"])
 
-if val:
-    show(ui.sec("03", "Valuation at today's price"))
+
+
+@st.fragment(run_every=60 if us_market_open() else None)
+def valuation_row():
+    price, cap, _q = live_price_and_cap()
+    v = val
+    if cap and mcap_fin and mkt.get("market_cap"):  # re-price with the latest quote, same currency handling
+        v = fx.valuation(m, mcap_fin * cap / mkt["market_cap"], mkt.get("treasury_10y")) or val
     v1, v2, v3, v4 = st.columns(4)
-    v1.metric("Share price", f"{fx.currency_prefix(price_ccy)}{mkt['price']:,.2f}" if mkt.get("price") else "n/a",
-              help=HELP["price"])
-    v2.metric("Market cap", fx.fmt_money(val["market_cap"], cur), help=HELP["mcap"])
+    v1.metric("Share price", f"{fx.currency_prefix(price_ccy)}{price:,.2f}" if price else "n/a", help=HELP["price"])
+    v2.metric("Market cap", fx.fmt_money(v["market_cap"], cur), help=HELP["mcap"])
     v3.metric(
-        "Owner-earnings yield", fx.fmt_pct(val["oe_yield"]),
-        (f"{val['spread'] * 100:+.1f} pts vs 10-yr ({fx.fmt_pct(val['treasury_10y'])})"
-         if val.get("treasury_10y") else None),
+        "Owner-earnings yield", fx.fmt_pct(v["oe_yield"]),
+        (f"{v['spread'] * 100:+.1f} pts vs 10-yr ({fx.fmt_pct(v['treasury_10y'])})"
+         if v.get("treasury_10y") else None),
         delta_color="normal", help=HELP["yield"],
     )
-    v4.metric("Price / owner earnings", "n/a" if pd.isna(val["p_oe"]) else f"{val['p_oe']:.1f}x",
-              f"FCF yield {fx.fmt_pct(val['fcf_yield'])}", delta_color="off", delta_arrow="off", help=HELP["poe"])
+    v4.metric("Price / owner earnings", "n/a" if pd.isna(v["p_oe"]) else f"{v['p_oe']:.1f}x",
+              f"FCF yield {fx.fmt_pct(v['fcf_yield'])}", delta_color="off", delta_arrow="off", help=HELP["poe"])
+
+
+if val:
+    show(ui.sec("03", "Valuation at today's price"))
+    valuation_row()
 
 for n in notes:
     show(f"<div class='note'>⚠ {html.escape(n)}</div>")

@@ -253,6 +253,14 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 [data-testid="stMetricLabel"] p {color:var(--muted) !important; font-size:.82rem !important; font-weight:600 !important;}
 [data-testid="stMetricValue"] {font-weight:800 !important; letter-spacing:-.02em; color:var(--text);}
 .st-key-kpis_fin [data-testid="stMetricValue"] {color:#94A3B8;}
+.livebadge {display:inline-flex; align-items:center; gap:7px; font-size:12.5px; font-weight:600;
+  color:var(--muted, #64748B); margin:2px 0 10px;}
+.co-right .livebadge {color:rgba(226,232,240,.78); margin:6px 0 0; justify-content:flex-end;}
+.livebadge .dot {width:7px; height:7px; border-radius:50%; background:#94A3B8; flex:none;}
+.livebadge.on .dot {background:#16C784; box-shadow:0 0 0 0 rgba(22,199,132,.55); animation:livepulse 2s infinite;}
+@keyframes livepulse {0% {box-shadow:0 0 0 0 rgba(22,199,132,.55);} 70% {box-shadow:0 0 0 7px rgba(22,199,132,0);}
+  100% {box-shadow:0 0 0 0 rgba(22,199,132,0);}}
+@media (prefers-reduced-motion: reduce) {.livebadge.on .dot {animation:none;}}
 .st-key-kpis_fin [data-testid="stMetric"] {background:#F8FAFC; border-style:dashed;}
 
 /* ---------- tabs ---------- */
@@ -514,17 +522,24 @@ def skeleton(ticker: str) -> str:
     )
 
 
+def live_badge(live: bool, text: str) -> str:
+    """Green pulsing dot while the market is open, grey once it has closed."""
+    return f'<div class="livebadge{" on" if live else ""}"><span class="dot" aria-hidden="true"></span>{e(text)}</div>'
+
+
 def company_header(company: str, ticker: str, tags: list[str], source: str, logo: str | None,
-                   price: str | None, change: float | None, sub: str | None) -> str:
+                   price: str | None, change: float | None, sub: str | None,
+                   status: str | None = None, live: bool = False) -> str:
     chips = "".join(f'<span class="tag">{e(t)}</span>' for t in tags if t)
     right = ""
     if price:
         chg = ""
         if change is not None and change == change:
             cls, arrow = ("up", "▲") if change >= 0 else ("down", "▼")
-            chg = f'<div class="co-chg {cls}">{arrow} {abs(change):.2%} today</div>'
+            chg = f'<div class="co-chg {cls}">{arrow} {abs(change):.2%} {"today" if live else "last session"}</div>'
         right = (f'<div class="co-right"><div class="co-price">{e(price)}</div>{chg}'
-                 + (f'<div class="co-sub">{e(sub)}</div>' if sub else "") + "</div>")
+                 + (f'<div class="co-sub">{e(sub)}</div>' if sub else "")
+                 + (live_badge(live, status) if status else "") + "</div>")
     return (
         f'<div class="cohead"><div class="co-left">{logo_tag(logo, company, "co-logo")}<div style="min-width:0">'
         f'<div class="coname" role="heading" aria-level="2">{e(company)}</div>'
