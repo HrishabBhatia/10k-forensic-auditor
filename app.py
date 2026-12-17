@@ -213,8 +213,10 @@ def live_quote(ticker: str, bucket: str) -> dict:
     out = {"price": float(price) if price else None, "prev_close": float(prev) if prev else None}
     try:  # same request as the prices above: fast_info has already loaded the chart metadata
         ts = (tk.get_history_metadata() or {}).get("regularMarketTime")
-        if ts:
-            out["time"] = datetime.fromtimestamp(int(ts), timezone.utc)
+        if isinstance(ts, (int, float)):  # raw epoch seconds
+            out["time"] = datetime.fromtimestamp(ts, timezone.utc)
+        elif ts is not None:  # yfinance already turns it into a tz-aware pandas Timestamp
+            out["time"] = pd.Timestamp(ts).tz_convert("UTC").to_pydatetime()
     except Exception:
         pass
     return out
