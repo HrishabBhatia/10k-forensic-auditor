@@ -15,7 +15,7 @@ class T:
         s.income_stmt, s.balance_sheet, s.cashflow = ((F.bad_inc, F.bad_bal, F.bad_cf) if bad else (F.inc, F.bal, F.cf))
         if t == "ZZZZ": s.income_stmt = s.balance_sheet = s.cashflow = F.inc.iloc[0:0, 0:0]
     def get_history_metadata(s): return {"instrumentType": "ETF" if s.t == "SPY" else "EQUITY", "longName": "X",
-                                          "regularMarketTime": 1797454800}
+                                          "regularMarketTime": __import__("pandas").to_datetime(1797454800, unit="s", utc=True).tz_convert("America/New_York")}
     def get_info(s):
         if s.t == "BANK": return {"longName": "Big Bank Corp", "financialCurrency": "USD", "sector": "Financial Services", "industry": "Banks - Diversified"}
         return {"longName": "Test Wholesale Corp", "financialCurrency": "USD", "sector": "Consumer Defensive", "industry": "Discount Stores"}
