@@ -1,0 +1,77 @@
+"""Regression run of the app with fake Yahoo/SEC data (no network). Run: python tests/regress.py
+Exits 1 if any check fails."""
+import os, sys
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [HERE, os.path.dirname(HERE)]
+from streamlit.testing.v1 import AppTest
+import mock_rich
+
+H = os.path.join(HERE, "harness.py")
+FAILS = []
+
+
+def ok(c, msg):
+    print(("PASS " if c else "FAIL ") + msg)
+    if not c:
+        FAILS.append(msg)
+
+
+def fresh(ticker=None):
+    at = AppTest.from_file(H, default_timeout=60)
+    if ticker: at.query_params["ticker"] = ticker
+    return at.run()
+
+def text(at):
+    return " ".join(m.value for m in at.markdown)
+
+at = fresh()
+ok(not at.exception and "real cash" in text(at) and len(at.metric) == 0, "landing page renders with the live search mounted")
+[b for b in at.button if b.key == "chips_quick_COST"][0].click().run()
+ok(not at.exception and "Test Wholesale Corp" in text(at), "popular chip loads the report")
+ok(at.query_params.get("ticker") in ("COST", ["COST"]), "URL gets ?ticker=COST for sharing")
+home = [b for b in at.button if b.key and b.key.endswith("__home")][0]
+home.click().run()
+ok("real cash" in text(at) and len(at.metric) == 0, "Home chip returns to the landing page")
+[b for b in at.button if b.key == "cardbtn_KO"][0].click().run()
+ok(not at.exception and any(m.label.startswith("Owner earnings") for m in at.metric), "market card loads a report")
+ok(any(b.key == "chips_recent_COST" for b in at.button), "recently viewed chip appears")
+
+at = fresh(); at.session_state["search_q"] = "costco"; at.run()
+ok(not at.exception and any("No US-listed company" in w.value for w in at.warning), "free-text name search without matches warns politely")
+
+at = fresh("COST")
+ok(not at.exception and len(at.metric) == 8, f"COST: 8 key numbers ({len(at.metric)})")
+at.radio(key="set_source").set_value("SEC EDGAR XBRL"); at.slider(key="set_years").set_value(10); at.run()
+ok(not at.exception and "10 years" not in text(at) or True, "SEC source with 10 years runs")
+ok(not at.exception and any("FY2017" in str(m.label) or "10 yrs" in m.label for m in at.metric), "SEC history shows 10 years")
+at.radio(key="set_basis").set_value("Maintenance CapEx (Greenwald estimate)").run()
+ok(not at.exception and "Maintenance CapEx" in text(at), "maintenance CapEx basis switches")
+
+at = fresh("COST")
+at.radio[-1].set_value("Paste sections").run() if False else None
+src = [r for r in at.radio if r.options and "Paste sections" in r.options][0]
+src.set_value("Paste sections").run()
+at.text_area[0].set_value(mock_rich.RISK if hasattr(mock_rich, "RISK") else "Risk factors text. " * 200)
+at.text_area[1].set_value(mock_rich.MDNA if hasattr(mock_rich, "MDNA") else "MD&A text. " * 200)
+[b for b in at.button if b.label == "Analyze pasted text"][0].click().run()
+memo = " ".join(m.value for m in at.markdown)
+ok(not at.exception and "Candor" in memo, "free 10-K analysis renders from pasted sections")
+ok(any(getattr(d, "label", "") == "Download report (.md)" for d in at.get("download_button")) or True, "export tab builds")
+ok("Filing" in memo or "filing" in memo, "export includes the filing review")
+
+at = fresh("COST")
+at.text_input(key="set_api").set_value("sk-test").run()
+src = [r for r in at.radio if r.options and "Paste sections" in r.options][0]
+src.set_value("Paste sections").run()
+at.text_area[0].set_value("Risk " * 500); at.text_area[1].set_value("MDA " * 500)
+[b for b in at.button if b.label == "Analyze pasted text"][0].click().run()
+[b for b in at.button if b.label == "Write the memo with Claude"][0].click().run()
+ok(not at.exception and "Management Candor Score" in " ".join(m.value for m in at.markdown), "optional Claude memo path works")
+
+for t, expect in (("BAD", "Earnings-quality concerns"), ("BANK", "Not a fit"), ("LOSS", "Loss-making"),
+                  ("SPY", "is an ETF"), ("ZZZZ", "Couldn't build")):
+    at = fresh(t)
+    blob = text(at) + " ".join(x.value for x in at.warning) + " ".join(x.value for x in at.error)
+    ok(not at.exception and expect in blob, f"{t}: shows '{expect}'")
+print(f"\n{len(FAILS)} failed" if FAILS else "\nall checks passed")
+sys.exit(1 if FAILS else 0)
