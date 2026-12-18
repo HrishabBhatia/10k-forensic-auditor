@@ -26,8 +26,10 @@ def text(at):
 
 at = fresh()
 ok(not at.exception and "real cash" in text(at) and len(at.metric) == 0, "landing page renders with the live search mounted")
+ok("by <b>Hrishab Raj Bhatia</b>" in text(at), "author byline shows in the top bar")
 [b for b in at.button if b.key == "chips_quick_COST"][0].click().run()
 ok(not at.exception and "Test Wholesale Corp" in text(at), "popular chip loads the report")
+ok("by <b>Hrishab Raj Bhatia</b>" in text(at), "author byline shows on report pages too")
 ok(at.query_params.get("ticker") in ("COST", ["COST"]), "URL gets ?ticker=COST for sharing")
 home = [b for b in at.button if b.key and b.key.endswith("__home")][0]
 home.click().run()
