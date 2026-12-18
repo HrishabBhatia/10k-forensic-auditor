@@ -17,6 +17,7 @@ import html
 import re
 
 GITHUB_URL = "https://github.com/HrishabBhatia/10k-forensic-auditor"
+AUTHOR = "Hrishab Raj Bhatia"
 ASSETS = "https://raw.githubusercontent.com/HrishabBhatia/10k-forensic-auditor/main/assets"
 # Free under the Unsplash License; credited in the footer.
 HERO_PHOTO = "https://images.unsplash.com/photo-1631216166880-9e9b51577962?w=2200&q=75&auto=format&fit=crop"
@@ -72,6 +73,9 @@ CSS = """
 .brand .mark {height:30px; padding:0 8px; border-radius:8px; display:grid; place-items:center; flex:none;
               background:var(--blue); color:#fff; font-weight:850; font-size:.78rem; letter-spacing:.02em;}
 .brand .dim {color:rgba(255,255,255,.6); font-weight:500;}
+.brand-text {display:flex; flex-direction:column; gap:1px; line-height:1.2;}
+.brand .byline {color:rgba(255,255,255,.66); font-weight:500; font-size:.8rem; letter-spacing:0;}
+.brand .byline b {color:#fff; font-weight:650;}
 .navlinks {display:flex; align-items:center; gap:24px; font-size:.9rem;}
 .navlinks a {color:rgba(255,255,255,.72) !important; text-decoration:none !important; transition:color .2s;}
 .navlinks a:hover {color:#fff !important;}
@@ -348,7 +352,8 @@ def nav() -> str:
     return (
         '<nav class="topnav" aria-label="Site">'
         '<div class="brand"><span class="mark" aria-hidden="true">10-K</span>'
-        '<span>Forensic Auditor <span class="dim">· owner earnings &amp; red flags</span></span></div>'
+        '<span class="brand-text"><span>Forensic Auditor <span class="dim">· owner earnings &amp; red flags</span></span>'
+        f'<span class="byline">by <b>{AUTHOR}</b></span></span></div>'
         '<div class="navlinks"><a href="#how-it-works">How it works</a><a href="#methodology">Methodology</a>'
         f'<a class="pill-link" href="{GITHUB_URL}" target="_blank" rel="noopener">GitHub ↗</a></div></nav>'
     )
