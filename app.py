@@ -71,7 +71,7 @@ PRETTY_NAMES = dict(POPULAR_SEARCH) | {
     "ABBV": "AbbVie", "KO": "Coca-Cola", "PEP": "PepsiCo", "AMD": "Advanced Micro Devices", "ADBE": "Adobe",
     "CRM": "Salesforce", "MCD": "McDonald's", "DIS": "Walt Disney", "NKE": "Nike", "INTC": "Intel",
     "CSCO": "Cisco Systems", "PLTR": "Palantir Technologies", "UBER": "Uber Technologies", "SBUX": "Starbucks",
-    "RIVN": "Rivian Automotive", "TSM": "Taiwan Semiconductor", "SHOP": "Shopify", "PYPL": "PayPal",
+    "RIVN": "Rivian Automotive", "TSM": "Taiwan Semiconductor (TSMC)", "SHOP": "Shopify", "PYPL": "PayPal",
     "IBM": "IBM", "GE": "GE Aerospace", "UNH": "UnitedHealth Group", "CVX": "Chevron", "GS": "Goldman Sachs",
     "MS": "Morgan Stanley", "BLK": "BlackRock", "C": "Citigroup", "WFC": "Wells Fargo", "QCOM": "Qualcomm",
 }
@@ -284,12 +284,13 @@ def nice_name(title: str) -> str:
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def ticker_universe(ua: str) -> list[list[str]]:
-    """US-listed companies from the SEC's ticker file (roughly largest first), one primary ticker per company."""
-    try:
-        rows = list(fx._sec_get("https://www.sec.gov/files/company_tickers.json", ua).json().values())
-    except Exception:
-        rows = []
+def _sec_universe(ua: str) -> list[list[str]]:
+    """Every company in the SEC's ticker file (roughly largest first), one primary ticker each.
+
+    No size cap: the SEC's ordering misplaces some large foreign filers (TSM sits near row 7,100 of ~10,300),
+    so any cut-off hides real companies. Raises on failure so a bad download isn't cached for a day.
+    """
+    rows = list(fx._sec_get("https://www.sec.gov/files/company_tickers.json", ua).json().values())
     seen, out = set(), []
     for row in rows:
         t = str(row.get("ticker", "")).upper()
@@ -298,11 +299,16 @@ def ticker_universe(ua: str) -> list[list[str]]:
             continue
         seen.add(cik)
         out.append([t, PRETTY_NAMES.get(t) or nice_name(row.get("title", ""))])
-        if len(out) >= 5000:
-            break
-    if not out:  # SEC unreachable: fall back to the big names so search still works
-        out = [[t, n] for t, n in PRETTY_NAMES.items()]
+    if len(out) < 1000:
+        raise ValueError(f"SEC ticker list looks incomplete ({len(out)} rows)")
     return out
+
+
+def ticker_universe(ua: str) -> list[list[str]]:
+    try:
+        return _sec_universe(ua)
+    except Exception:  # SEC unreachable: fall back to the big names so search still works
+        return [[t, n] for t, n in PRETTY_NAMES.items()]
 
 
 @st.cache_resource
@@ -477,6 +483,10 @@ def settings_panel() -> dict:
     )
 
 
+def _resend_list():
+    ss.pop("_tk_sent", None)
+
+
 def _noop():
     pass
 
@@ -486,14 +496,19 @@ def search_bar(compact: bool) -> dict:
     with st.container(key="searchbar_compact" if compact else "searchbar"):
         c_search, c_set = st.columns([5, 1.25], vertical_alignment="center", gap="small")
         with c_search:
+            # The ~8,000-company list (~270 KB) goes to the browser once per session; the search box keeps it and
+            # asks again ("need") if it ever renders without it.
+            universe = None if ss.get("_tk_sent") else ticker_universe(secret("SEC_USER_AGENT"))
             res = _ticker_search_component()(
                 key="tk_band" if compact else "tk_hero",
-                data={"list": ticker_universe(secret("SEC_USER_AGENT")), "popular": POPULAR_SEARCH,
+                data={"list": universe, "popular": POPULAR_SEARCH,
                       "placeholder": "Search another company or ticker" if compact
                       else "Search a company or ticker, e.g. NVDA or Costco",
                       "compact": compact, "shortcut": True},
-                on_picked_change=_noop, on_submitted_change=_noop,
+                on_picked_change=_noop, on_submitted_change=_noop, on_need_change=_resend_list,
             )
+            if universe and len(universe) > len(PRETTY_NAMES):
+                ss["_tk_sent"] = True
         with c_set:
             cfg = settings_panel()
     picked = getattr(res, "picked", None)

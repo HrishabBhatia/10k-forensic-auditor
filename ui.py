@@ -648,6 +648,11 @@ export default function (component) {
   const { data, setTriggerValue, parentElement } = component;
   const d = data || {};
   if (Array.isArray(d.list) && d.list.length) window.__tkList = d.list;
+  else if (!window.__tkList && (window.__tkAsked || 0) < 3) {
+    // The full list is sent once per session; if this page never got it, ask the server for it again.
+    window.__tkAsked = (window.__tkAsked || 0) + 1;
+    setTimeout(() => setTriggerValue('need', Date.now()), 0);
+  }
   const list = window.__tkList || d.popular || [];
   const popular = d.popular || [];
   const root = parentElement.querySelector('.tk-root');
@@ -668,7 +673,7 @@ export default function (component) {
     const q = raw.trim().toLowerCase();
     if (!q) return [];
     const hits = [];
-    for (let i = 0; i < list.length && hits.length < 300; i++) {
+    for (let i = 0; i < list.length; i++) {  // ~8,000 rows: a full pass per keystroke is well under 1 ms
       const t = list[i][0], n = list[i][1], tl = t.toLowerCase(), nl = n.toLowerCase();
       let s = -1;
       if (tl === q) s = 0; else if (tl.startsWith(q) || nl.startsWith(q)) s = 1;
