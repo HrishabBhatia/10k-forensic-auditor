@@ -168,6 +168,10 @@ _CHANGE = re.compile(r"\b(?:increas|decreas|grew|grow|rose|rise|fell|fall|declin
                      r"day(?:s)? (?:sales|inventory)|turnover|levels? of)", re.I)
 
 
+_CAUSE = re.compile(r"due to|driven by|because|as a result|primarily|reflect|ahead of|in anticipation|attributable",
+                    re.I)
+
+
 def _facts(sents: list[str], pattern: str, limit: int, need_number: bool = False) -> list[str]:
     """Factual, on-topic sentences: no hypotheticals, no model inputs, no cross-references."""
     return [s for s in _find(sents, pattern, limit=limit * 6, need_number=need_number)
@@ -209,7 +213,10 @@ def numbers_vs_narrative(m: pd.DataFrame, flags: list[Flag], mdna_sents: list[st
         if f.check == "Owner earnings":  # needs actual figures, not a passing mention of working capital
             factual = [h for h in factual if re.search(r"\d", h)]
         # A build-up is only explained by a sentence about what changed, not a valuation policy that names the item
-        explained = factual if f.check != "Working capital bloat" else [h for h in factual if _CHANGE.search(h)]
+        # (a change, plus a figure or a stated cause: "rose 40%", "increased due to..." -- not "we reduce the carrying
+        # value when...", which is policy)
+        explained = factual if f.check != "Working capital bloat" else [
+            h for h in factual if _CHANGE.search(h) and (re.search(r"\d", h) or _CAUSE.search(h))]
         explained.sort(key=lambda h: not re.search(r"\d", h))
         if explained:
             covered += 1
