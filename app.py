@@ -306,11 +306,16 @@ def _sec_universe(ua: str) -> list[list[str]]:
     return out
 
 
+_UNIVERSE_FAIL = {"at": 0.0}  # when the SEC list last failed, so a slow or down SEC isn't retried on every rerun
+
+
 def ticker_universe(ua: str) -> list[list[str]]:
-    try:
-        return _sec_universe(ua)
-    except Exception:  # SEC unreachable: fall back to the big names so search still works
-        return [[t, n] for t, n in PRETTY_NAMES.items()]
+    if time.time() - _UNIVERSE_FAIL["at"] > 300:
+        try:
+            return _sec_universe(ua)
+        except Exception:
+            _UNIVERSE_FAIL["at"] = time.time()
+    return [[t, n] for t, n in PRETTY_NAMES.items()]  # SEC unreachable: the big names, so search still works
 
 
 @st.cache_resource
@@ -349,8 +354,8 @@ def search_company(query: str) -> list[tuple[str, str]]:
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def load_edgar(ticker: str, ua: str) -> dict:
-    return fx.edgar_latest_10k(ticker, ua)
+def load_edgar(ticker: str, ua: str, parser_version: str = fx.PARSER_VERSION) -> dict:
+    return fx.edgar_latest_annual(ticker, ua)
 
 
 @st.cache_data(show_spinner=False)
@@ -359,8 +364,8 @@ def load_pdf(data: bytes) -> str:
 
 
 @st.cache_data(show_spinner=False)
-def split_sections(text: str, parser_version: str = fx.PARSER_VERSION) -> dict:
-    return fx.extract_sections(text)
+def split_sections(text: str, parser_version: str = fx.PARSER_VERSION, form: str | None = "10-K") -> dict:
+    return fx.extract_sections(text, form)
 
 
 def stream_memo(api_key: str, model: str, system: str, user: str):
@@ -657,6 +662,9 @@ n_red = sum(f.level == "red" for f in flags)
 n_amber = sum(f.level == "amber" for f in flags)
 n_pass = len(flags) - n_red - n_amber
 price_ccy = mkt.get("price_currency") or "USD"
+form_hint = profile.get("form") or ("10-K" if currency == "USD" else "20-F")
+if form_hint == "40-F":
+    form_hint = "annual report"
 
 
 def live_price_and_cap() -> tuple[float | None, float | None, dict]:
@@ -712,6 +720,16 @@ show(ui.sec("01", "Verdict"))
 show(ui.verdict_card(v_level, v_head, v_sub, n_pass, len(flags)))
 if not financial:
     show(ui.plain_box(fx.plain_english(m, flags, company, val, cur)))
+    # Car makers with a lending arm (Toyota, Ford, GM) put customer loans in receivables and leased cars in CapEx,
+    # so owner earnings and the bloat tests measure the loan book as much as the factory.
+    _rec, _rev = last.get("receivables"), last.get("revenue")
+    _ratio = _rec / _rev if pd.notna(_rec) and pd.notna(_rev) and _rev > 0 else 0.0
+    if _ratio >= 0.5 or ("auto manufacturer" in str(industry or "").lower() and _ratio >= 0.15):
+        show("<div class='note'>⚠ <b>Big lending arm.</b> Receivables are "
+             f"{_ratio:.0%} of revenue, which usually means the company finances its own customers (car loans and "
+             "leases). Loans to customers count as working capital here and leased-out vehicles as CapEx, so owner "
+             "earnings and the bloat tests look worse than the core business is. Read the flags with that in "
+             "mind.</div>")
 
 notes = []
 if years > len(m):
@@ -754,7 +772,8 @@ def valuation_row():
     v = val
     if cap and mcap_fin and mkt.get("market_cap"):  # re-price with the latest quote, same currency handling
         v = fx.valuation(m, mcap_fin * cap / mkt["market_cap"], mkt.get("treasury_10y")) or val
-    v1, v2, v3, v4 = st.columns(4)
+    with st.container(key="vals"):
+        v1, v2, v3, v4 = st.columns(4)
     v1.metric("Share price", f"{fx.currency_prefix(price_ccy)}{price:,.2f}" if price else "n/a", help=HELP["price"])
     v2.metric("Market cap", fx.fmt_money(v["market_cap"], cur), help=HELP["mcap"])
     v3.metric(
@@ -782,7 +801,7 @@ show(ui.sec("04" if val else "03", "Deep dive"))
 
 tab_a, tab_b, tab_c, tab_d = st.tabs([
     ":material/account_balance_wallet: Owner earnings", ":material/flag: Red flags",
-    ":material/plagiarism: 10-K analysis", ":material/download: Export",
+    f":material/plagiarism: {'10-K' if form_hint == 'annual report' else form_hint} analysis", ":material/download: Export",
 ])
 
 # ---------------------------------------------------------------------------
@@ -893,27 +912,30 @@ filing_key, memo_key = f"filing_{ticker}", f"memo_{ticker}"
 api_key, model = cfg["api_key"], cfg["model"]
 
 with tab_c:
-    show("<div class='lead-in'>Pull the company's latest 10-K and cross-examine it against the numbers above: numbers "
-         "vs narrative, hidden footnote risks, a moat verdict and a management candor score. <b>Free, no account or "
-         "API key needed.</b> Every quote is copied word for word from the filing.</div>")
-    src = st.radio("10-K source", ["Auto-fetch from SEC EDGAR", "Upload 10-K PDF", "Paste sections"],
+    show(f"<div class='lead-in'>Pull the company's latest {form_hint} and cross-examine it against the numbers above: "
+         "numbers vs narrative, hidden footnote risks, a moat verdict and a management candor score. <b>Free, no "
+         "account or API key needed.</b> Works with US 10-Ks and the 20-F annual reports foreign companies file. Every "
+         "quote is copied word for word from the filing.</div>")
+    src = st.radio("Filing source", ["Auto-fetch from SEC EDGAR", "Upload annual report PDF", "Paste sections"],
                    horizontal=True, label_visibility="collapsed")
 
     if src == "Auto-fetch from SEC EDGAR":
-        if st.button(f"Fetch and analyze {ticker}'s latest 10-K", type="primary", icon=":material/bolt:"):
+        if st.button(f"Fetch and analyze {ticker}'s latest {form_hint}", type="primary", icon=":material/bolt:"):
             with st.spinner("Downloading from SEC EDGAR and reading the filing…"):
                 try:
-                    res = load_edgar(ticker, sec_ua)
+                    res = load_edgar(ticker, sec_ua, fx.PARSER_VERSION)
+                    form = res.get("form", "10-K")
                     ss[filing_key] = {
-                        "sections": split_sections(res["text"], fx.PARSER_VERSION),
-                        "note": f"Form 10-K for period ending {res['period']}, filed {res['filed']} ({res['url']})",
+                        "sections": split_sections(res["text"], fx.PARSER_VERSION, form),
+                        "form": form,
+                        "note": f"Form {form} for period ending {res['period']}, filed {res['filed']} ({res['url']})",
                     }
                     ss.pop(memo_key, None)
                 except Exception as e:
                     st.error(f"EDGAR fetch failed: {e}")
 
-    elif src == "Upload 10-K PDF":
-        up = st.file_uploader("10-K PDF", type="pdf")
+    elif src == "Upload annual report PDF":
+        up = st.file_uploader("Annual report PDF (10-K or 20-F)", type="pdf")
         if up is not None:
             with st.spinner("Reading PDF…"):
                 text = load_pdf(up.getvalue())
@@ -921,12 +943,13 @@ with tab_c:
                 st.error("Almost no text came out of that PDF. It's probably a scan; "
                          "use Auto-fetch or paste the sections instead.")
             else:
-                ss[filing_key] = {"sections": split_sections(text, fx.PARSER_VERSION),
-                                  "note": f"Uploaded PDF: {up.name}"}
+                sec_auto = split_sections(text, fx.PARSER_VERSION, None)
+                ss[filing_key] = {"sections": sec_auto, "note": f"Uploaded PDF: {up.name}",
+                                  "form": "20-F" if re.search(r"form\s*20-F", text[:20000], re.I) else "10-K"}
 
     else:
-        rf = st.text_area("Item 1A: Risk Factors", height=180)
-        md = st.text_area("Item 7: Management's Discussion & Analysis", height=180)
+        rf = st.text_area("Risk factors (10-K Item 1A, or 20-F Item 3.D)", height=180)
+        md = st.text_area("Management's discussion (10-K Item 7, or 20-F Item 5)", height=180)
         fn = st.text_area("Optional: notes to the financial statements (leases, commitments, segments)", height=120)
         if st.button("Analyze pasted text", type="primary") and (rf.strip() or md.strip()):
             ss[filing_key] = {"sections": fx.sections_from_paste(rf, md, fn), "note": "Excerpts pasted by user"}
@@ -935,14 +958,22 @@ with tab_c:
     filing = ss.get(filing_key)
     if filing:
         sec = filing["sections"]
+        f_form = filing.get("form", "10-K")
+        md_lab, rf_lab = (("Item 5 (operating and financial review)", "Item 3.D (risk factors)") if f_form == "20-F"
+                          else ("Item 7 (MD&A)", "Item 1A (risk factors)"))
         st.success(f"Loaded: {filing['note']}", icon=":material/check_circle:")
-        if not sec["mdna"]:
-            st.warning("Couldn't locate Item 7 (MD&A). Some companies incorporate it by reference to a separate "
-                       "annual report; paste it under **Paste sections** for a full read.")
-        if not sec["risk_factors"]:
-            st.warning("Couldn't locate Item 1A. Paste it under **Paste sections** if you need it.")
+        if not sec["mdna"] and not sec["risk_factors"] and f_form == "20-F":
+            st.warning("This 20-F is laid out as a full annual report with a cross-reference table, so the standard "
+                       "Item 3 and Item 5 headings aren't there to split on. Paste the risk factors and the financial "
+                       "review under **Paste sections** for a full read.")
+        else:
+            if not sec["mdna"]:
+                st.warning(f"Couldn't locate {md_lab}. Some companies incorporate it by reference to a separate "
+                           "annual report; paste it under **Paste sections** for a full read.")
+            if not sec["risk_factors"]:
+                st.warning(f"Couldn't locate {rf_lab}. Paste it under **Paste sections** if you need it.")
 
-        free_memo = fa.analyze(company, ticker, m, flags, sec, filing["note"], cur)
+        free_memo = fa.analyze(company, ticker, m, flags, sec, filing["note"], cur, f_form)
         claude_memo = ss.get(memo_key, {}).get("text")
         with st.container(border=True, key="memo"):
             st.markdown(claude_memo or free_memo)
@@ -953,7 +984,7 @@ with tab_c:
             s1.metric("Risk factors", f"{len(sec['risk_factors']):,} chars")
             s2.metric("MD&A", f"{len(sec['mdna']):,} chars")
             s3.metric("Footnote snippets", f"{len(sec['footnotes']):,} chars")
-            for k, lab in (("risk_factors", "Item 1A"), ("mdna", "Item 7"), ("footnotes", "Footnote snippets")):
+            for k, lab in (("risk_factors", rf_lab), ("mdna", md_lab), ("footnotes", "Footnote snippets")):
                 st.markdown(f"**{lab}**")
                 st.text((sec[k][:1500] + " …") if sec[k] else "(empty)")
 
@@ -992,7 +1023,7 @@ with tab_d:
         st.download_button("Download (.txt)", report, file_name=f"{ticker}_forensic_audit.txt", mime="text/plain",
                            icon=":material/description:")
     if not memo_state:
-        show("<div class='note'>Run the 10-K analysis first if you want the filing review in the export.</div>")
+        show(f"<div class='note'>Run the {form_hint} analysis first if you want the filing review in the export.</div>")
     with st.container(border=True, key="report"):
         st.markdown(report)
 

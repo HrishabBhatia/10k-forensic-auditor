@@ -16,7 +16,7 @@ This app answers that in two passes. First it runs hard accounting tests on up t
 | Verdict + valuation | One-line verdict (cash-backed / mixed / concerns), live share price, market cap, owner-earnings yield vs the 10-year Treasury, and price / owner earnings |
 | A · Owner Earnings | Buffett's owner earnings vs GAAP net income for 4–10 fiscal years, a waterfall bridging the two for the latest year, and operating cash flow overlaid |
 | B · Red-Flag Dashboard | Automated pass / watch / red-flag badges for accruals, cash divergence, receivables and inventory bloat, CapEx intensity and owner-earnings conversion, with charts for each |
-| C · 10-K Cross-Examiner | Pulls the latest 10-K from SEC EDGAR (or takes a PDF upload or pasted text), isolates Item 1A and Item 7, and writes a four-part memo **for free, with no API key**: numbers vs narrative, footnote risks, a moat verdict and a 1–10 management candor score, all backed by verbatim quotes. Claude can optionally write the memo instead if you have a key |
+| C · 10-K Cross-Examiner | Pulls the latest 10-K, or the 20-F a foreign company files, from SEC EDGAR (or takes a PDF upload or pasted text), isolates the risk factors and MD&A, and writes a four-part memo **for free, with no API key**: numbers vs narrative, footnote risks, a moat verdict and a 1–10 management candor score, all backed by verbatim quotes. Claude can optionally write the memo instead if you have a key |
 | D · Export | One-click `.md` / `.txt` research memo with the numbers, flags and Claude's analysis |
 
 | Owner earnings vs GAAP profit (Nvidia) | Red-flag dashboard (Nvidia) |
@@ -51,7 +51,7 @@ Implementation choices worth knowing:
 Accruals Ratio = (Net Income − Operating Cash Flow) / Average Total Assets
 ```
 
-When net income runs well ahead of operating cash flow, the gap is accruals: revenue booked but not collected, costs deferred, estimates doing the work. Academic work going back to Sloan (1996) found high-accrual companies tend to see earnings fall later. The app flags anything above **5%** (adjustable). Negative is good: cash is ahead of reported profit.
+When net income runs well ahead of operating cash flow, the gap is accruals: revenue booked but not collected, costs deferred, estimates doing the work. Academic work going back to Sloan (1996) found high-accrual companies tend to see earnings fall later. The app flags anything above **5%** (adjustable). A breach in the latest year, or in two or more years, is red; a single older spike that has since reversed is amber. Negative is good: cash is ahead of reported profit.
 
 ### Working capital bloat
 
@@ -62,7 +62,7 @@ Flag if  Inventory Growth %   − Revenue Growth %  > 5 pts
 
 Receivables outrunning sales can mean looser credit terms, aggressive revenue recognition or channel stuffing. Inventory outrunning sales can mean demand is softer than management admits.
 
-A growth gap alone over-flags companies whose receivables are tiny. Costco's are about 1% of sales, so +20% receivables growth is noise. The app therefore measures the **excess build**, the increase beyond what revenue growth justifies, and only flags it when that excess is at least **0.5% of revenue**. One material year is amber; two, or one above 1.5% of revenue, is red.
+A growth gap alone over-flags companies whose receivables are tiny. Costco's are about 1% of sales, so +20% receivables growth is noise. The app therefore measures the **excess build**, the increase beyond what revenue growth justifies, and only flags it when that excess is at least **0.5% of revenue**. It's red only when the build is still happening in the latest year and is either repeated or above 1.5% of revenue. A build that has since stopped is amber.
 
 ### CapEx intensity
 
@@ -79,6 +79,19 @@ SBC share = Stock-Based Compensation / Operating Cash Flow      FCF after SBC = 
 ```
 
 Operating cash flow adds stock comp back as "non-cash", but owners pay for it through dilution. Above 15% is a watch item; above 30% is red. Owner earnings start from net income, where stock comp is already an expense, so they already account for it.
+
+### How the verdict is decided
+
+Owner earnings, accruals and cash divergence answer the main question: is reported profit turning into cash? Working capital, CapEx and stock comp are warning signs around it.
+
+| Verdict | When |
+|---|---|
+| Earnings look cash-backed | No flags, or one minor warning outside the cash tests |
+| Cash-backed, with warnings | The cash tests pass, but working capital, CapEx or stock comp raise flags |
+| Mixed signals | A cash test is weak (amber), or one is red on its own |
+| Earnings-quality concerns | A cash test is red and another red flag agrees, or three red flags fire at once |
+
+The summary under the verdict names the tests that failed, so it never contradicts the cards below it.
 
 ### Owner-earnings yield
 
@@ -111,7 +124,7 @@ Buffett frames a stock as a bond with a variable coupon. If the owner-earnings y
 
 The full 10-K is too long and too noisy to send whole, so the app slices it first:
 
-- **Item 1A (Risk Factors)** and **Item 7 (MD&A)** are located by heading. Tables of contents match the same headings, so the app takes the longest heading-to-next-heading span, which is always the real section.
+- **Item 1A (Risk Factors)** and **Item 7 (MD&A)** are located by heading; in a 20-F they're Item 3.D and Item 5 (Operating and Financial Review). Tables of contents match the same headings, so the app takes the longest heading-to-next-heading span, which is always the real section.
 - **Footnote risks** come from a keyword scan of everything else (non-GAAP, purchase obligations, leases, off-balance-sheet, guarantees, customer concentration, material weakness and more). Matches are picked round-robin across keyword types so 300 mentions of "operating lease" can't crowd out a single "material weakness".
 - The computed metrics table and every automated flag go in alongside the text, so Claude argues from the same numbers you see.
 
@@ -129,7 +142,11 @@ streamlit run app.py
 
 ## Tests
 
-`python tests/regress.py` runs 20 checks against fake Yahoo and SEC data, so it needs no network or keys: landing page, search, every chip and card, the report for a normal company, a bank, a loss-maker, an ETF and an unknown ticker, both 10-K analysis paths and the export. It exits with code 1 if any check fails.
+Three suites, none of which need network access or keys. Each exits with code 1 if any check fails.
+
+- `python tests/regress.py` clicks through the whole app with fake Yahoo and SEC data: landing page, search, every chip and card, the report for a normal company, a bank, a loss-maker, an ETF and an unknown ticker, both filing-analysis paths and the export.
+- `python tests/quality_test.py` covers the verdict, flag severity, 20-F sections, the HTML-to-text converter and the MD&A evidence filter.
+- `python tests/search_test.py` checks the company list keeps every SEC ticker and runs the search box's own JavaScript in Node.
 
 ## Deploy free on Streamlit Community Cloud
 
@@ -152,7 +169,8 @@ Everything works free with no keys. `ANTHROPIC_API_KEY` is only for the optional
 
 - Yahoo returns four annual periods. Switch to SEC EDGAR XBRL for up to 10.
 - The SEC source derives the working-capital change from the balance sheet (current assets − cash − current liabilities + short-term debt), which can differ a little from the cash flow statement's line.
-- Foreign issuers file a 20-F, not a 10-K, so EDGAR auto-fetch won't find them. Upload or paste instead.
+- Foreign companies' 20-Fs are fetched and split automatically. Two kinds can't be: Canadian 40-F filers (the MD&A sits in a separate exhibit), and 20-Fs written as a full annual report with a cross-reference table (ASML, Shell). Upload or paste those instead.
+- Car makers with a lending arm (Toyota, Ford, GM) book customer loans as receivables and leased cars as CapEx, so their owner earnings look worse than the factory business. The report says so when receivables are unusually large.
 - Some companies incorporate MD&A by reference to a separate annual report. The app warns you when Item 7 comes back empty.
 - Banks, insurers, brokers and REITs don't fit these tests because their working capital and "CapEx" mean different things. The app detects them and says so instead of giving a misleading verdict.
 - Loss-making companies get a "Loss-making business" verdict that focuses on cash burn rather than profit quality.

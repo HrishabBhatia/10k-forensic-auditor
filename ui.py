@@ -17,6 +17,7 @@ import html
 import re
 
 GITHUB_URL = "https://github.com/HrishabBhatia/10k-forensic-auditor"
+TRADE_RISK_LAB_URL = "https://trade-risk-lab.streamlit.app"
 AUTHOR = "Hrishab Raj Bhatia"
 ASSETS = "https://raw.githubusercontent.com/HrishabBhatia/10k-forensic-auditor/main/assets"
 # Free under the Unsplash License; credited in the footer.
@@ -266,6 +267,24 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
   100% {box-shadow:0 0 0 0 rgba(22,199,132,0);}}
 @media (prefers-reduced-motion: reduce) {.livebadge.on .dot {animation:none;}}
 .st-key-kpis_fin [data-testid="stMetric"] {background:#F8FAFC; border-style:dashed;}
+/* Phones: two metric cards per row instead of one, so the key numbers fit on one screen */
+@media (max-width: 640px) {
+  .st-key-kpis [data-testid="stHorizontalBlock"], .st-key-kpis_fin [data-testid="stHorizontalBlock"],
+  .st-key-vals [data-testid="stHorizontalBlock"] {flex-flow: row wrap !important; gap: 10px !important;}
+  .st-key-kpis [data-testid="stColumn"], .st-key-kpis_fin [data-testid="stColumn"], .st-key-vals [data-testid="stColumn"] {
+    flex: 1 1 calc(50% - 5px) !important; width: calc(50% - 5px) !important; min-width: calc(50% - 5px) !important;}
+  .st-key-kpis [data-testid="stMetric"], .st-key-kpis_fin [data-testid="stMetric"], .st-key-vals [data-testid="stMetric"] {
+    padding: 12px 12px 10px; height: 100%;}
+  .st-key-kpis [data-testid="stMetricValue"], .st-key-kpis_fin [data-testid="stMetricValue"],
+  .st-key-vals [data-testid="stMetricValue"] {font-size: 1.5rem !important;}
+  /* Report pages: search box, arrow button and Settings on one row */
+  .st-key-searchbar_compact [data-testid="stHorizontalBlock"] {flex-flow: row nowrap !important; gap: 8px !important;}
+  .st-key-searchbar_compact [data-testid="stColumn"]:first-child {flex: 1 1 auto !important; width: auto !important;
+    min-width: 0 !important;}
+  .st-key-searchbar_compact [data-testid="stColumn"]:last-child {flex: 0 0 auto !important; width: auto !important;
+    min-width: 0 !important;}
+  .st-key-searchbar_compact [data-testid="stPopover"] button [data-testid="stMarkdownContainer"] {display: none;}
+}
 
 /* ---------- tabs ---------- */
 .stTabs [role="tablist"] {gap:4px; background:var(--card); border:1px solid var(--line); padding:5px; border-radius:12px;
@@ -507,10 +526,11 @@ def footer() -> str:
     credits = " and ".join(f'<a href="{u}" target="_blank" rel="noopener">{n}</a>' for n, u in CREDITS)
     return (
         '<footer class="foot"><div class="cols">'
-        '<div><b>10-K Forensic Auditor</b><br>Built by Hrishab Bhatia</div>'
+        '<div><b>10-K Forensic Auditor</b><br>Built by ' + AUTHOR + '</div>'
         '<div>Data: Yahoo Finance &amp; SEC EDGAR<br>Logos: Financial Modeling Prep</div>'
         f'<div><a href="{GITHUB_URL}" target="_blank" rel="noopener">Source code</a><br>'
-        '<a href="#methodology">Methodology</a></div></div>'
+        '<a href="#methodology">Methodology</a><br>'
+        f'Also by me: <a href="{TRADE_RISK_LAB_URL}" target="_blank" rel="noopener">Trade Risk Lab</a></div></div>'
         f'<div class="fine">Educational research tool, not investment advice. Photos by {credits} on Unsplash.</div>'
         '</footer>'
     )
@@ -593,7 +613,7 @@ SEARCH_HTML = """
              aria-expanded="false" aria-autocomplete="list" aria-controls="tk-list" aria-label="Search a company or ticker">
       <kbd class="tk-kbd" aria-hidden="true">/</kbd>
     </div>
-    <button class="tk-go" type="button">Analyze <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+    <button class="tk-go" type="button" aria-label="Analyze"><span class="tk-go-t">Analyze</span> <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
       stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg></button>
   </div>
@@ -639,7 +659,9 @@ SEARCH_CSS = """
 .tk-arrow {color: #0E66F0; opacity: 0; flex: none; font-weight: 700;}
 .tk-opt[aria-selected="true"] .tk-arrow {opacity: 1;}
 .tk-empty {padding: 12px 10px; color: #5B6B7F; font-size: .9rem;}
-@media (max-width: 640px) {.tk-row {flex-direction: column;} .tk-kbd {display: none;} .tk-list {top: calc(var(--h) + 8px);}}
+@media (max-width: 640px) {.tk-row {flex-direction: column;} .tk-kbd {display: none;} .tk-list {top: calc(var(--h) + 8px);}
+  .tk-root.compact .tk-row {flex-direction: row;} .tk-root.compact .tk-go {padding: 0 15px;}
+  .tk-root.compact .tk-go-t {display: none;} .tk-root.compact .tk-list {top: calc(var(--h) + 6px);}}
 @media (prefers-reduced-motion: reduce) {.tk-list, .tk-go {animation: none; transition: none;}}
 """
 

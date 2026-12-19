@@ -250,11 +250,17 @@ def detect_flags(
     if not acc.empty:
         breaches = acc[acc > accrual_limit]
         if not breaches.empty:
+            # Sloan's signal is about the latest year: a single older spike that has since reversed is a warning,
+            # not proof that profit is running ahead of cash today.
+            latest_bad = acc.iloc[-1] > accrual_limit
+            level = "red" if latest_bad or len(breaches) >= 2 else "amber"
             flags.append(Flag(
-                "red", "Accruals ratio",
+                level, "Accruals ratio",
                 f"Accruals above {accrual_limit:.0%} in {len(breaches)} of {len(acc)} years",
                 "; ".join(f"{fy_label(d)}: {v:.1%}" for d, v in breaches.items())
-                + ". Reported profit is running ahead of the cash coming in.",
+                + (". Reported profit is running ahead of the cash coming in." if level == "red" else
+                   f". The latest year ({fy_label(acc.index[-1])}: {acc.iloc[-1]:.1%}) is back under the limit, "
+                   "so watch whether it repeats."),
             ))
         else:
             flags.append(Flag(
@@ -291,7 +297,10 @@ def detect_flags(
         if material.any():
             hits = pair[material]
             worst = excess[material].max()
-            level = "red" if (worst >= 3 * materiality or material.sum() >= 2) else "amber"
+            # Red only when the build-up is still happening in the latest year and is either large or repeated;
+            # a build that has since stopped is a warning.
+            latest_hit = bool(material.iloc[-1])
+            level = "red" if latest_hit and (worst >= 3 * materiality or material.sum() >= 2) else "amber"
             caveat = ""
             if name == "Receivables" and (hits["rev_growth"] > 0.5).any():
                 caveat = (" Caveat: in hypergrowth, year-end receivables track the last quarter's sales, which run "
@@ -491,6 +500,10 @@ def pdf_to_text(data: bytes) -> str:
     return "\n".join((p.extract_text() or "") for p in reader.pages)
 
 
+_BLOCK_TAGS = re.compile(r"(<(?:/?(?:p|div|tr|td|th|li|h[1-6]|table|section|ul|ol|dt|dd|blockquote|article|header"
+                         r"|footer)\b[^>]*|br\b[^>]*)>)", re.I)
+
+
 def html_to_text(html: str) -> str:
     import warnings
 
@@ -498,12 +511,15 @@ def html_to_text(html: str) -> str:
 
     warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
+    # Break only between block elements. Joining every text node with a space split words that filings style
+    # across several <span>s ("Fina ncial", "Unresolve d"), which hid section headings.
+    html = _BLOCK_TAGS.sub(r"\1\n", html)
     soup = BeautifulSoup(html, "lxml")
     for tag in soup(["script", "style"]):
         tag.decompose()
     for tag in soup.find_all(re.compile(r"^ix:header$", re.I)):  # hidden XBRL block
         tag.decompose()
-    return soup.get_text(" ")
+    return soup.get_text("").replace("\u200b", " ")
 
 
 SEC_DEFAULT_UA = "10K-Forensic-Auditor/2.0 (educational research app; github.com)"
@@ -565,25 +581,38 @@ def sec_annual_form(ticker: str, user_agent: str | None = None) -> str | None:
     return sec_profile(ticker, user_agent).get("form")
 
 
-def edgar_latest_10k(ticker: str, user_agent: str | None = None) -> dict:
-    """Latest 10-K for a ticker straight from SEC EDGAR (no API key needed)."""
+ANNUAL_FORMS = ("10-K", "20-F", "40-F")
+
+
+def edgar_latest_annual(ticker: str, user_agent: str | None = None) -> dict:
+    """Latest annual report from SEC EDGAR (no API key needed): a 10-K for US companies, a 20-F for most
+    foreign ones. Canadian 40-F filers keep the annual report and MD&A in exhibits, so they get a clear message."""
     cik = sec_cik(ticker, user_agent)
     r = _sec_get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", user_agent)
     sub = r.json()
     recent = sub["filings"]["recent"]
     for i, form in enumerate(recent["form"]):
-        if form == "10-K":
-            acc = recent["accessionNumber"][i].replace("-", "")
-            url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc}/{recent['primaryDocument'][i]}"
-            doc = _sec_get(url, user_agent, timeout=90)
-            return {
-                "text": html_to_text(doc.text),
-                "url": url,
-                "filed": recent["filingDate"][i],
-                "period": recent["reportDate"][i],
-                "company": sub.get("name", ticker),
-            }
-    raise ValueError(f"No 10-K in {ticker}'s recent filings (foreign issuers file a 20-F instead)")
+        if form not in ANNUAL_FORMS:
+            continue
+        if form == "40-F":
+            raise ValueError(f"{ticker} files a Form 40-F (the Canadian annual report), which keeps the MD&A and annual "
+                             "information form in separate exhibits that can't be fetched automatically. Use "
+                             "**Upload PDF** or **Paste sections** instead.")
+        acc = recent["accessionNumber"][i].replace("-", "")
+        url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc}/{recent['primaryDocument'][i]}"
+        doc = _sec_get(url, user_agent, timeout=90)
+        return {
+            "text": html_to_text(doc.text),
+            "url": url,
+            "form": form,
+            "filed": recent["filingDate"][i],
+            "period": recent["reportDate"][i],
+            "company": sub.get("name", ticker),
+        }
+    raise ValueError(f"No 10-K or 20-F in {ticker}'s recent SEC filings.")
+
+
+edgar_latest_10k = edgar_latest_annual  # old name, kept for anything that still imports it
 
 
 # --- SEC XBRL "company facts": the same statements, exactly as filed ---------
@@ -691,19 +720,55 @@ def valuation(m: pd.DataFrame, market_cap: float | None, treasury_10y: float | N
     }
 
 
+CORE_CHECKS = ("Owner earnings", "Accruals ratio", "Cash divergence")  # the tests that ask "is profit cash?"
+
+
+def _area(f: Flag) -> str:
+    if f.check == "Working capital bloat":
+        return "receivables" if "Receivable" in f.title else "inventory"
+    return {"Accruals ratio": "accruals", "Cash divergence": "operating cash flow", "CapEx intensity": "CapEx",
+            "Stock-based comp": "stock comp", "Owner earnings": "owner earnings"}.get(f.check, f.check.lower())
+
+
+def _join(items: list[str]) -> str:
+    items = list(dict.fromkeys(items))
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
 def verdict(flags: list[Flag], m: pd.DataFrame | None = None) -> tuple[str, str, str]:
+    """Headline verdict. The cash-conversion tests (owner earnings, accruals, cash divergence) decide whether
+    profit is real; the rest (working capital, CapEx, stock comp) are warnings unless several fire at once."""
     if m is not None and m["net_income"].sum() <= 0:
         burning = m["owner_earnings"].sum() < 0
         return ("red" if burning else "amber", "Loss-making business",
                 "It lost money over the period, so the question isn't profit quality but how fast it "
                 + ("burns cash and how long it can fund itself." if burning else "can turn its cash flow into profit."))
-    red = sum(f.level == "red" for f in flags)
-    amber = sum(f.level == "amber" for f in flags)
-    if red == 0 and amber <= 1:
-        return "green", "Earnings look cash-backed", "Reported profit is turning into owner cash with no serious accounting warnings."
-    if red <= 1:
-        return "amber", "Mixed signals", "Some of the reported profit isn't reaching owners. Read the flags before trusting GAAP earnings."
-    return "red", "Earnings-quality concerns", "Several independent tests say reported profit is running ahead of real cash."
+    red = [f for f in flags if f.level == "red"]
+    amber = [f for f in flags if f.level == "amber"]
+    core = [f for f in red + amber if f.check in CORE_CHECKS]
+    core_red = [f for f in red if f.check in CORE_CHECKS]
+    if not red and not amber:
+        return "green", "Earnings look cash-backed", "Reported profit is turning into owner cash with no accounting warnings."
+    if not red and len(amber) == 1 and not core:
+        return ("green", "Earnings look cash-backed",
+                f"Reported profit is turning into owner cash. One minor warning ({_area(amber[0])}) is worth a look.")
+    if core_red and len(red) >= 2:
+        others = [_area(f) for f in red if f not in core_red]
+        return ("red", "Earnings-quality concerns",
+                f"Reported profit is running ahead of real cash ({_join([_area(f) for f in core_red])}), and "
+                + (f"{_join(others)} {'points' if len(others) == 1 else 'point'} the same way." if others
+                   else "more than one cash test agrees."))
+    if len(red) >= 3:
+        return ("red", "Earnings-quality concerns",
+                f"Profit still converts to cash, but {len(red)} serious warnings fire at once "
+                f"({_join([_area(f) for f in red])}). Problems like these often show up before earnings weaken.")
+    if core:
+        return ("amber", "Mixed signals",
+                f"Some of the reported profit isn't reaching owners ({_join([_area(f) for f in core])}). "
+                "Read the flags before trusting GAAP earnings.")
+    return ("amber", "Cash-backed, with warnings",
+            f"Profit is turning into owner cash, but {_join([_area(f) for f in red + amber])} "
+            f"{'needs' if len(red + amber) == 1 else 'need'} a closer look.")
 
 
 def plain_english(m: pd.DataFrame, flags: list[Flag], company: str, val: dict | None = None,
@@ -764,7 +829,7 @@ def plain_english(m: pd.DataFrame, flags: list[Flag], company: str, val: dict | 
 
 
 def normalize(text: str) -> str:
-    return re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
+    return re.sub(r"\s+", " ", text.replace("\xa0", " ").replace("\u200b", " ")).strip()
 
 
 _SEP = r"\s*[\.\:\-–—]?\s*"
@@ -779,7 +844,20 @@ SECTION_PATTERNS = {
     ),
 }
 
-PARSER_VERSION = "2"  # bump whenever extraction logic changes, so cached parses are refreshed
+# A 20-F puts risk factors under Item 3 (Key Information, part D) and the MD&A equivalent in Item 5.
+SECTION_PATTERNS_20F = {
+    "risk_factors": (
+        rf"item\s*3{_SEP}key\s*information",
+        rf"item\s*4{_SEP}information\s*(?:on|about)|item\s*4a{_SEP}unresolved",
+    ),
+    "mdna": (
+        rf"item\s*5{_SEP}operating\s*and\s*financial\s*review",
+        rf"item\s*6{_SEP}directors",
+    ),
+}
+_RF_HEADING = re.compile(r"(?:\bD\s*[.:\-–—]?\s*)?risk\s*factors\b", re.I)
+
+PARSER_VERSION = "3"  # bump whenever extraction logic changes, so cached parses are refreshed
 
 SECTION_BUDGET = {"risk_factors": 60_000, "mdna": 80_000, "footnotes": 25_000}
 
@@ -863,14 +941,39 @@ def footnote_snippets(text: str, skip: list[tuple[int, int]] | None = None,
     return "\n[...]\n".join(f"…{s}…" for s in snippets)
 
 
-def extract_sections(raw_text: str) -> dict[str, str]:
+def _trim_to_risk_heading(text: str, span: tuple[int, int]) -> tuple[int, int]:
+    """Inside a 20-F's Item 3, skip parts A-C (often long China-structure disclosures) and start at the
+    'D. Risk Factors' heading: not a cross-reference, not in quotes, followed by a new sentence."""
+    a, b = span
+    for mt in _RF_HEADING.finditer(text, a, b):
+        s, e = mt.start(), mt.end()
+        if _is_xref(text, s, e) or re.search(r"[\"“”'‘’]", text[max(0, s - 6):s]):
+            continue
+        if re.match(r"\s[A-Z]", text[e:e + 2]):
+            return s, b
+    return span
+
+
+def extract_sections(raw_text: str, form: str | None = "10-K") -> dict[str, str]:
+    """Risk factors, MD&A and footnote snippets. form=None (an uploaded PDF) tries 10-K headings, then 20-F."""
     text = normalize(raw_text)
-    out, spans = {}, []
-    for name, (start, end) in SECTION_PATTERNS.items():
-        body, span = extract_section(text, start, end)
-        out[name] = body[: SECTION_BUDGET[name]]
-        if span:
-            spans.append(span)
+
+    def run(patterns: dict, is_20f: bool):
+        out, spans = {}, []
+        for name, (start, end) in patterns.items():
+            body, span = extract_section(text, start, end)
+            if span and is_20f and name == "risk_factors":
+                span = _trim_to_risk_heading(text, span)
+                body = text[span[0]:span[1]]
+            out[name] = body[: SECTION_BUDGET[name]]
+            if span:
+                spans.append(span)
+        return out, spans
+
+    is_20f = form == "20-F"
+    out, spans = run(SECTION_PATTERNS_20F if is_20f else SECTION_PATTERNS, is_20f)
+    if form is None and not out["mdna"] and not out["risk_factors"]:
+        out, spans = run(SECTION_PATTERNS_20F, True)
     out["footnotes"] = footnote_snippets(text, skip=spans)
     return out
 

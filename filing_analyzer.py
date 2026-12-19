@@ -1,5 +1,5 @@
 """
-filing_analyzer.py: a free, rule-based cross-examination of a 10-K.
+filing_analyzer.py: a free, rule-based cross-examination of a 10-K or 20-F.
 
 No AI and no API key. Every quote is copied verbatim from the filing, so it
 cannot be invented. The scores are transparent heuristics built on published
@@ -155,7 +155,11 @@ HYPO = re.compile(r"\b(?:could|may|might|would|if)\b", re.I)
 # Sentences that mention cash flow or working capital without describing what actually happened:
 # impairment-model inputs, fair-value estimates, tax boilerplate and cross-references.
 _NOISE = re.compile(r"cash flow models?|discounted cash flow|estimated (?:future )?(?:operating )?cash flows|present value|"
-                    r"undistributed earnings|indefinitely reinvest|\b(?:refer to|see) notes?\b", re.I)
+                    r"undistributed earnings|indefinitely reinvest|\b(?:refer to|see) notes?\b|"
+                    # new accounting rules mention inventory or receivables without saying anything about them
+                    r"\bASU\s*\d|accounting standards? update|\bFASB\b|\bIASB\b|\bIFRS\s*\d|"
+                    r"(?:new|recently (?:issued|adopted)) accounting (?:standard|pronouncement|guidance)|"
+                    r"will require (?:the company|us|entities|companies) to disclose", re.I)
 
 
 def _facts(sents: list[str], pattern: str, limit: int, need_number: bool = False) -> list[str]:
@@ -386,7 +390,7 @@ def _hedge_count(s: str) -> int:
 # ---------------------------------------------------------------------------
 
 def analyze(company: str, ticker: str, m: pd.DataFrame, flags: list[Flag], sections: dict[str, str],
-            filing_note: str, cur: str = "$") -> str:
+            filing_note: str, cur: str = "$", form: str = "10-K") -> str:
     mdna = sections.get("mdna", "") or ""
     risk = sections.get("risk_factors", "") or ""
     notes = sections.get("footnotes", "") or ""
@@ -397,7 +401,8 @@ def analyze(company: str, ticker: str, m: pd.DataFrame, flags: list[Flag], secti
     risks = hidden_risks(all_sents)
     moat_lines, moat_v = moat(m, mdna_sents + risk_sents, risk_sents)
     score, candor_lines = candor(mdna, mdna_sents, coverage) if mdna else (np.nan, [
-        "**Score: n/a.** Item 7 (MD&A) wasn't found, so there's nothing to grade. Paste it under Paste sections."])
+        f"**Score: n/a.** {'Item 5 (operating and financial review)' if form == '20-F' else 'Item 7 (MD&A)'} "
+        "wasn't found, so there's nothing to grade. Paste it under Paste sections."])
 
     n_red = sum(f.level == "red" for f in flags)
     silent = sum(1 for line in nvn if "MD&A is silent" in line)
@@ -406,7 +411,7 @@ def analyze(company: str, ticker: str, m: pd.DataFrame, flags: list[Flag], secti
         f"{f', and management skips {silent} of them in MD&A' if silent else ''}. "
         f"Moat verdict from the filing: **{moat_v}**"
         f"{'' if np.isnan(score) else f', and disclosure quality scores **{score}/10**'}. "
-        "Every quote below is copied from the 10-K, so check the full context before relying on it."
+        f"Every quote below is copied from the {form}, so check the full context before relying on it."
     )
     out = [
         bottom, "",
