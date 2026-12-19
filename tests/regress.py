@@ -75,5 +75,37 @@ for t, expect in (("BAD", "Earnings-quality concerns"), ("BANK", "Not a fit"), (
     at = fresh(t)
     blob = text(at) + " ".join(x.value for x in at.warning) + " ".join(x.value for x in at.error)
     ok(not at.exception and expect in blob, f"{t}: shows '{expect}'")
+# --- round 2 ---------------------------------------------------------------------------------------------------------
+at = fresh("FORN")  # Yahoo's profile call fails for a foreign filer: currency comes from matching SEC revenue
+blob = text(at)
+ok(not at.exception and "EUR " in blob and "$275" not in blob, "foreign filer with Yahoo blocked: figures shown in EUR, not $")
+ok("Couldn't confirm the reporting currency" not in blob and "converted from USD to EUR" in blob,
+   "currency confirmed from SEC revenue, so the valuation row shows (converted to EUR)")
+ok(len(at.metric) == 8, f"FORN: valuation row present ({len(at.metric)} metrics)")
+
+at = fresh("COST")
+b10 = [b for b in at.button if b.key == "go_10y"]
+ok(bool(b10), "report offers 'See up to 10 years from the SEC filings'")
+b10[0].click().run()
+ok(not at.exception and at.session_state["set_source"] == "SEC EDGAR XBRL" and at.session_state["set_years"] == 10
+   and any(b.key == "go_4y" for b in at.button), "one click switches to 10 years of SEC data, with a way back")
+ok(not any("set_years" in str(w.value) for w in at.warning), "no Streamlit default-value warning from the slider")
+[b for b in at.button if b.key == "go_4y"][0].click().run()
+ok(not at.exception and at.session_state["set_source"] == "Auto" and at.session_state["set_years"] == 4,
+   "back to Yahoo with one click")
+ok("Numbers for Excel (.csv)" in [d.proto.label for d in at.get("download_button")], "Export offers the numbers as a CSV")
+
+at = fresh("SPY")
+ok(not at.exception and any(b.key == "chips_hold_NVDA" for b in at.button)
+   and any(b.key == "chips_hold_BRK-B" for b in at.button), "ETF page offers its top holdings (BRK.B as BRK-B)")
+at = fresh("BTC-USD")
+blob = " ".join(x.value for x in at.warning)
+ok(not at.exception and "cryptocurrency" in blob and "biggest holdings" not in blob
+   and any(b.key == "chips_crypto_COIN" for b in at.button), "crypto page suggests crypto companies, not 'holdings'")
+at = fresh("MSFTT")
+ok(not at.exception and any(b.key == "chips_dym_MSFT" for b in at.button), "a typo'd ticker gets 'Did you mean: MSFT'")
+at = fresh("brk.b")
+ok(at.session_state["ticker"] == "BRK-B", f"BRK.B is read as BRK-B ({at.session_state['ticker']})")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall checks passed")
 sys.exit(1 if FAILS else 0)

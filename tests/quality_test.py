@@ -217,5 +217,58 @@ first = fa.analyze("Apple Inc.", "AAPL", mm, two, {"mdna": mdna_txt, "risk_facto
 ok("1 red flag and 1 amber warning, and MD&A doesn't discuss any of them" in first and "copied from the 20-F" in first,
    f"bottom line counts both flags and names the form: {first[:110]}")
 
+# --- reporting currency from SEC revenue ------------------------------------------------------------------------------
+rev = pd.Series([275e9, 254e9, 242e9], index=pd.to_datetime(["2025-08-31", "2024-09-01", "2023-09-03"]))
+by = {"EUR": {"2025-08-29": 275.5e9, "2024-09-01": 254e9, "2023-09-03": 241e9},  # dates a couple of days apart
+      "USD": {"2025-08-31": 300e9, "2024-09-01": 280e9}}
+ok(fx.match_currency(by, rev) == "EUR", "currency picked by matching revenue, not by most entries")
+ok(fx.match_currency({"USD": {"2025-08-31": 400e9}}, rev) is None, "no matching revenue -> no guess")
+ok(fx.match_currency({}, rev) is None, "no SEC data -> no guess")
+
+
+def fake_concepts(url, ua, timeout=30):
+    if "ifrs-full/Revenue.json" in url:
+        return R({"units": {
+            "TWD": [{"fp": "FY", "form": "20-F", "start": "2025-01-01", "end": "2025-12-31", "val": 3.8e12},
+                    {"fp": "FY", "form": "20-F", "start": "2025-10-01", "end": "2025-12-31", "val": 1.0e12},
+                    {"fp": "Q2", "form": "6-K", "start": "2025-04-01", "end": "2025-06-30", "val": 0.9e12}],
+            "USD/shares": [{"fp": "FY", "form": "20-F", "end": "2025-12-31", "val": 2.1}]}})
+    raise RuntimeError("404 Not Found")
+
+
+orig_get, orig_cik = fx._sec_get, fx.sec_cik
+fx.sec_cik = lambda t, ua=None: 1046179
+fx._sec_get = fake_concepts
+try:
+    got = fx.sec_revenue_by_currency("TSM")
+finally:
+    fx._sec_get, fx.sec_cik = orig_get, orig_cik
+ok(got == {"TWD": {"2025-12-31": 3.8e12}}, f"SEC revenue: full years only, currencies only: {got}")
+
+# --- SEC ticker list is downloaded once, not on every lookup ----------------------------------------------------------
+calls = {"n": 0}
+
+
+def fake_tickers(url, ua, timeout=30):
+    calls["n"] += 1
+    return R({"0": {"cik_str": 320193, "ticker": "AAPL"}, "1": {"cik_str": 1067983, "ticker": "BRK-B"}})
+
+
+fx._TICKER_MAP.update(map=None, at=0.0)
+fx._sec_get = fake_tickers
+try:
+    a, b = fx.sec_cik("AAPL"), fx.sec_cik("brk.b")
+finally:
+    fx._sec_get = orig_get
+    fx._TICKER_MAP.update(map=None, at=0.0)
+ok(a == 320193 and b == 1067983 and calls["n"] == 1, f"two lookups, one download ({calls['n']}); BRK.B finds BRK-B")
+
+# --- CSV export -------------------------------------------------------------------------------------------------------
+csv_m = pd.DataFrame({"revenue": [100.0, 110.0], "net_income": [10.0, 12.0], "accruals_ratio": [0.02, -0.01]},
+                     index=pd.to_datetime(["2025-09-30", "2026-09-30"]))
+csv = fx.metrics_csv(csv_m, "EUR")
+ok(csv.startswith("Metric,FY2025,FY2026") and "Revenue (EUR),100,110" in csv and "Accruals ratio (fraction),0.02,-0.01" in csv,
+   "CSV has plain numbers, currency in the row name, one column per year")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)

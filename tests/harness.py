@@ -5,6 +5,7 @@ ROOT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, ROOT]
 import fixtures as F
 fake_yf = types.ModuleType("yfinance")
+EMPTY = {"ZZZZ", "MSFTT", "BTC-USD"}  # tickers with no statements
 class T:
     def __init__(s, t):
         s.t = t; bad = t == "BAD"
@@ -13,14 +14,22 @@ class T:
             s.income_stmt, s.balance_sheet, s.cashflow = X.get(t)
             return
         s.income_stmt, s.balance_sheet, s.cashflow = ((F.bad_inc, F.bad_bal, F.bad_cf) if bad else (F.inc, F.bal, F.cf))
-        if t == "ZZZZ": s.income_stmt = s.balance_sheet = s.cashflow = F.inc.iloc[0:0, 0:0]
-    def get_history_metadata(s): return {"instrumentType": "ETF" if s.t == "SPY" else "EQUITY", "longName": "X",
+        if t in EMPTY: s.income_stmt = s.balance_sheet = s.cashflow = F.inc.iloc[0:0, 0:0]
+    def get_history_metadata(s): return {"instrumentType": {"SPY": "ETF", "BTC-USD": "CRYPTOCURRENCY"}.get(s.t, "EQUITY"), "longName": "X",
                                           "regularMarketTime": __import__("pandas").to_datetime(1797454800, unit="s", utc=True).tz_convert("America/New_York")}
     def get_info(s):
+        if s.t == "FORN": raise RuntimeError("Yahoo profile blocked")  # foreign filer, currency unknown to Yahoo
         if s.t == "BANK": return {"longName": "Big Bank Corp", "financialCurrency": "USD", "sector": "Financial Services", "industry": "Banks - Diversified"}
         return {"longName": "Test Wholesale Corp", "financialCurrency": "USD", "sector": "Consumer Defensive", "industry": "Discount Stores"}
     @property
-    def fast_info(s): return types.SimpleNamespace(last_price=4.2 if s.t=="^TNX" else 970.5, market_cap=430e9, currency="USD",
+    def funds_data(s):
+        import pandas as pd
+        if s.t != "SPY": raise RuntimeError("not a fund")
+        return types.SimpleNamespace(top_holdings=pd.DataFrame(
+            {"Name": ["NVIDIA Corp", "Microsoft Corp", "Apple Inc", "Berkshire Hathaway Inc Class B"],
+             "Holding Percent": [0.07, 0.065, 0.06, 0.02]}, index=["NVDA", "MSFT", "AAPL", "BRK.B"]))
+    @property
+    def fast_info(s): return types.SimpleNamespace(last_price=4.2 if s.t=="^TNX" else 0.92 if s.t.endswith("=X") else 970.5, market_cap=430e9, currency="USD",
                                                        regular_market_previous_close=955.0, previous_close=900.0)
 fake_yf.Ticker = T
 def _download(tickers, **kw):
@@ -42,10 +51,16 @@ CAPTURE = {}
 anthropic.Anthropic = FakeClient
 import forensics, sec_fixture
 def _fake_sec(t, ua=None):
-    if t == "ZZZZ":
-        raise RuntimeError("No SEC filer found for ticker ZZZZ")
+    if t in EMPTY:
+        raise RuntimeError(f"No SEC filer found for ticker {t}")
     if t == "SPY":
         raise RuntimeError("404 Client Error: Not Found for url: https://data.sec.gov/api/xbrl/companyfacts/CIK0000884394.json")
     return (*forensics.statements_from_companyfacts(sec_fixture.load()), "COSTCO WHOLESALE CORP /NEW")
 forensics.sec_statements = _fake_sec
+_FORN = {"form": "20-F", "name": "FOREIGN CO NV", "industry": "Semiconductors", "sic": 3674, "financial": False}
+forensics.sec_profile = lambda t, ua=None: dict(_FORN) if t == "FORN" else {}
+# SEC revenue for FORN: EUR matches the statements in three years; USD (a convenience translation) is 9% off in one
+forensics.sec_revenue_by_currency = lambda t, ua=None: (
+    {"EUR": {"2025-08-31": 275e9, "2024-09-01": 254e9, "2023-09-03": 242e9}, "USD": {"2025-08-31": 300e9}}
+    if t == "FORN" else {})
 runpy.run_path(os.path.join(ROOT, "app.py"), run_name="__main__")
