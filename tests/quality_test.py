@@ -188,6 +188,13 @@ policy = ["Inventories are stated at the lower of cost or net realizable value f
 lines, _cov = fa.numbers_vs_narrative(mm := pd.DataFrame({"ocf": [12.0], "net_income": [10.0]},
                                                           index=pd.to_datetime(["2026-09-30"])), inv, policy, "$")
 ok(not any("does address it" in x for x in lines), "an inventory valuation-policy sentence isn't an explanation")
+policy2 = ["We evaluate our ending inventory based on standard cost under normal capacity utilization, and reduce the "
+           "carrying value of our inventory when the actual capacity utilization is lower."]
+lines, _cov = fa.numbers_vs_narrative(mm, inv, policy2, "$")
+ok(not any("does address it" in x for x in lines), "a write-down policy sentence isn't an explanation either")
+causal = ["Inventory increased primarily because we built stock ahead of new product launches."]
+lines, _cov = fa.numbers_vs_narrative(mm, inv, causal, "$")
+ok(any("MD&A does address it" in x for x in lines), "a stated cause without figures still counts")
 real = ["Inventory increased to $15.2 billion as we built stock ahead of new product launches."]
 lines, _cov = fa.numbers_vs_narrative(mm, inv, real, "$")
 ok(any("MD&A does address it" in x for x in lines), "a sentence about the inventory build counts as an explanation")
