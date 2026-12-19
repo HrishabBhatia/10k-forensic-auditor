@@ -14,10 +14,10 @@ This app answers that in two passes. First it runs hard accounting tests on up t
 |---|---|
 | Plain-English summary | A jargon-free paragraph that says what the numbers mean, generated from the data (no AI call needed) |
 | Verdict + valuation | One-line verdict (cash-backed / mixed / concerns), live share price, market cap, owner-earnings yield vs the 10-year Treasury, and price / owner earnings |
-| A · Owner Earnings | Buffett's owner earnings vs GAAP net income for 4–10 fiscal years, a waterfall bridging the two for the latest year, and operating cash flow overlaid |
+| A · Owner Earnings | Buffett's owner earnings vs GAAP net income for 4 fiscal years, or up to 10 with one click (the SEC's as-filed data), a waterfall bridging the two for the latest year, and operating cash flow overlaid |
 | B · Red-Flag Dashboard | Automated pass / watch / red-flag badges for accruals, cash divergence, receivables and inventory bloat, CapEx intensity and owner-earnings conversion, with charts for each |
 | C · 10-K Cross-Examiner | Pulls the latest 10-K, or the 20-F a foreign company files, from SEC EDGAR (or takes a PDF upload or pasted text), isolates the risk factors and MD&A, and writes a four-part memo **for free, with no API key**: numbers vs narrative, footnote risks, a moat verdict and a 1–10 management candor score, all backed by verbatim quotes. Claude can optionally write the memo instead if you have a key |
-| D · Export | One-click `.md` / `.txt` research memo with the numbers, flags and Claude's analysis |
+| D · Export | One-click `.md` / `.txt` research memo with the numbers, flags and filing review, plus a `.csv` of every yearly number for Excel or Google Sheets |
 
 | Owner earnings vs GAAP profit (Nvidia) | Red-flag dashboard (Nvidia) |
 |---|---|
@@ -174,7 +174,8 @@ Everything works free with no keys. `ANTHROPIC_API_KEY` is only for the optional
 - Some companies incorporate MD&A by reference to a separate annual report. The app warns you when Item 7 comes back empty.
 - Banks, insurers, brokers and REITs don't fit these tests because their working capital and "CapEx" mean different things. The app detects them and says so instead of giving a misleading verdict.
 - Loss-making companies get a "Loss-making business" verdict that focuses on cash burn rather than profit quality.
-- ETFs and funds are recognised and explained; the tool audits individual companies.
-- Foreign companies that report in another currency are valued by converting market cap at the live exchange rate.
+- ETFs and funds are recognised and their biggest holdings offered instead; crypto tickers get companies whose results move with crypto. A mistyped ticker gets "Did you mean" suggestions.
+- Share classes work either way: BRK.B is read as BRK-B, the way Yahoo writes it.
+- Foreign companies that report in another currency are valued by converting market cap at the live exchange rate. If Yahoo can't say which currency a company reports in, the app checks the revenue the company reported to the SEC and uses the currency that matches, instead of assuming dollars.
 
 Educational research tool. Not investment advice.

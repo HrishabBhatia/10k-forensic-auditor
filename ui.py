@@ -393,7 +393,7 @@ def hero_copy() -> str:
         '<div class="hero-h1" role="heading" aria-level="1">Find out if a company\'s profit is '
         '<span class="accent">real cash</span>.</div>'
         '<p class="hero-lede">Buffett\'s owner earnings, Sloan\'s accruals test and a quote-by-quote read of the '
-        'latest 10-K, for any US-listed company. No account, no API key.</p>'
+        'latest 10-K or 20-F, for any US-listed company, foreign ones included. No account, no API key.</p>'
     )
 
 
@@ -527,8 +527,11 @@ def methodology() -> str:
     body = "".join(f'<div class="card"><div class="ico {c}">{ICON[i]}</div><div class="card-t">{t}</div><p>{d}</p></div>'
                    for i, c, t, d in cards)
     return (section_head("Methodology", "Every test, in one line", anchor="methodology") +
-            f'<div class="grid5">{body}</div><p class="note" style="margin-top:14px">Thresholds are adjustable under '
-            f'Settings. Full write-up in the <a href="{GITHUB_URL}#readme" target="_blank" rel="noopener">README</a>.</p>')
+            f'<div class="grid5">{body}</div><p class="note" style="margin-top:14px"><b>The verdict:</b> owner earnings, '
+            'accruals and cash divergence decide whether profit is real cash; working capital, CapEx and stock comp are '
+            'warnings around it, and only turn the verdict red when a cash test agrees or three fire at once. '
+            f'Thresholds are adjustable under Settings. Full write-up in the '
+            f'<a href="{GITHUB_URL}#readme" target="_blank" rel="noopener">README</a>.</p>')
 
 
 def footer() -> str:

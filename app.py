@@ -5,6 +5,7 @@ Run locally:  streamlit run app.py
 """
 from __future__ import annotations
 
+import difflib
 import html
 import re
 import time
@@ -342,6 +343,38 @@ def instrument_type(ticker: str) -> str | None:
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
+def load_sec_revenue(ticker: str, ua: str) -> dict:
+    """Revenue as reported to the SEC, by currency: the check when Yahoo can't say what currency it reports in."""
+    try:
+        return fx.sec_revenue_by_currency(ticker, ua)
+    except Exception:
+        return {}
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def load_fx(pc: str, fc: str) -> float | None:
+    try:
+        return float(yf.Ticker(f"{pc}{fc}=X").fast_info.last_price) or None
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fund_holdings(ticker: str) -> list[tuple[str, str]]:
+    """An ETF's or fund's biggest US-listed holdings, to offer instead of the fund itself."""
+    try:
+        th = yf.Ticker(ticker).funds_data.top_holdings
+    except Exception:
+        return []
+    out = []
+    for sym, row in th.iterrows():
+        sym = str(sym).upper().replace(".", "-")
+        if re.fullmatch(r"[A-Z]{1,5}(-[A-Z])?", sym):
+            out.append((sym, nice_name(str(row.get("Name") or sym))))
+    return out[:6]
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
 def load_profile(ticker: str, ua: str) -> dict:
     """SEC name, SIC industry and annual form: the fallback when Yahoo's profile endpoint is blocked."""
     return fx.sec_profile(ticker, ua)
@@ -387,7 +420,8 @@ def looks_like_ticker(q: str) -> bool:
 
 
 def clean_ticker(s: str | None) -> str:
-    return re.sub(r"[^A-Za-z.\-]", "", s or "").upper()[:10]
+    t = re.sub(r"[^A-Za-z.\-]", "", s or "").upper()[:10]
+    return re.sub(r"^([A-Z]{1,5})\.([ABC])$", r"\1-\2", t)  # BRK.B -> BRK-B, the way Yahoo writes share classes
 
 
 # ---------------------------------------------------------------------------
@@ -460,7 +494,8 @@ def settings_panel() -> dict:
             help="Auto tries live Yahoo Finance first and falls back to the SEC's XBRL data (the numbers exactly "
                  "as filed in each 10-K). SEC data goes back about 15 years.",
         )
-        years = st.slider("Years of history", 3, 10, 4, key="set_years",
+        ss.setdefault("set_years", 4)  # default via session state, so the 10-year button can change it cleanly
+        years = st.slider("Years of history", 3, 10, key="set_years",
                           help="Yahoo provides 4 fiscal years. Pick SEC EDGAR XBRL for up to 10.")
         basis_label = st.radio(
             "CapEx in owner earnings",
@@ -493,6 +528,14 @@ def settings_panel() -> dict:
                         materiality=materiality),
         api_key=api_in or owner_key, sec_ua=ua_in.strip() or owner_ua, model=model,
     )
+
+
+def _ten_years():
+    ss["set_source"], ss["set_years"] = "SEC EDGAR XBRL", 10
+
+
+def _four_years():
+    ss["set_source"], ss["set_years"] = "Auto", 4
 
 
 def _resend_list():
@@ -630,11 +673,32 @@ if load_error is not None:
     if kind in ("ETF", "MUTUALFUND", "INDEX", "CRYPTOCURRENCY", "CURRENCY", "FUTURE"):
         label = {"ETF": "an ETF", "MUTUALFUND": "a mutual fund", "INDEX": "an index",
                  "CRYPTOCURRENCY": "a cryptocurrency", "CURRENCY": "a currency", "FUTURE": "a futures contract"}[kind]
-        st.warning(f"**{ticker} is {label}, not a company.** This tool audits a single company's financial "
-                   "statements and 10-K. Try one of its biggest holdings instead.", icon=":material/info:")
+        lead = (f"**{ticker} is {label}, not a company.** This tool audits one company's financial statements "
+                "and annual report.")
+        if kind in ("ETF", "MUTUALFUND"):
+            hold = fund_holdings(ticker)
+            st.warning(lead + (" Audit one of its biggest holdings instead:" if hold else
+                               " Try one of its biggest holdings instead."), icon=":material/info:")
+            if hold:
+                chip_row([(s_, f"{s_} · {n_}") for s_, n_ in hold], "chips_hold", light=True)
+        elif kind == "CRYPTOCURRENCY":
+            st.warning(lead + " A coin has no financial statements, but these companies' results move with "
+                       "crypto:", icon=":material/info:")
+            chip_row([("COIN", "COIN · Coinbase"), ("MSTR", "MSTR · Strategy"), ("HOOD", "HOOD · Robinhood")],
+                     "chips_crypto", light=True)
+        else:
+            st.warning(lead + " Try a company instead:", icon=":material/info:")
+            chip_row([(t, t) for t in POPULAR_SEARCH[:6]], "chips_try", light=True)
     else:
         st.error(f"Couldn't build the financials for **{ticker}**.", icon=":material/error:")
+        if cfg["src_key"] == "SEC":
+            st.button("Switch back to Yahoo Finance data", key="back_yahoo", icon=":material/undo:",
+                      on_click=_four_years, type="primary")
         hits = search_company(ticker)
+        if not hits:  # Yahoo search found nothing: suggest close tickers from the SEC list instead
+            uni = ticker_universe(sec_ua)
+            names = dict(uni)
+            hits = [(c, names[c]) for c in difflib.get_close_matches(ticker, list(names), n=4, cutoff=0.6)]
         if hits and hits[0][0] != ticker:
             chip_row([(s, f"{s} · {n}") for s, n in hits], "chips_dym", label="Did you mean:", light=True)
         st.info("This tool needs a US-listed company with at least three years of annual reports. If Yahoo is "
@@ -651,9 +715,19 @@ if not ss["recent"] or ss["recent"][0] != ticker:
 profile = load_profile(ticker, sec_ua) if not (mkt.get("fin_currency") and mkt.get("industry")) else {}
 currency, ccy_verified = mkt.get("fin_currency"), True
 if not currency:
-    form = profile.get("form")
-    currency = "USD" if form == "10-K" else (mkt.get("price_currency") or "USD")
-    ccy_verified = form == "10-K"
+    if profile.get("form") == "10-K":
+        currency = "USD"
+    else:
+        # Yahoo's profile call failed: use the currency whose SEC-reported revenue matches these statements,
+        # rather than assuming dollars (which once put "$" on ASML's euro figures).
+        found = (fx.match_currency(load_sec_revenue(ticker, sec_ua), m["revenue"])
+                 if profile.get("form") and "revenue" in m.columns else None)
+        currency, ccy_verified = found or mkt.get("price_currency") or "USD", bool(found)
+if (ccy_verified and mkt.get("price_currency") and mkt["price_currency"] != currency
+        and not mkt.get("fx_to_fin")):
+    _rate = load_fx(mkt["price_currency"], currency)
+    if _rate:
+        mkt = {**mkt, "fx_to_fin": _rate}
 cur = fx.currency_prefix(currency)
 sec_name = profile.get("name")
 company = (mkt.get("name") or data.get("name")
@@ -735,6 +809,14 @@ if not financial:
              "leases). Loans to customers count as working capital here and leased-out vehicles as CapEx, so owner "
              "earnings and the bloat tests look worse than the core business is. Read the flags with that in "
              "mind.</div>")
+
+if cfg["src_key"] != "SEC" and len(m) < 10 and currency == "USD" and profile.get("form") in (None, "10-K"):
+    st.button("See up to 10 years from the SEC filings", key="go_10y", icon=":material/history:",
+              on_click=_ten_years, type="tertiary",
+              help="Yahoo gives 4 years. The SEC's own XBRL data, as filed in each 10-K, goes back further.")
+elif cfg["src_key"] == "SEC":
+    st.button("Back to live Yahoo data (4 years)", key="go_4y", icon=":material/undo:", on_click=_four_years,
+              type="tertiary")
 
 notes = []
 if years > len(m):
@@ -1027,6 +1109,9 @@ with tab_d:
                            mime="text/markdown", type="primary", icon=":material/download:")
         st.download_button("Download (.txt)", report, file_name=f"{ticker}_forensic_audit.txt", mime="text/plain",
                            icon=":material/description:")
+        st.download_button("Numbers for Excel (.csv)", fx.metrics_csv(m, currency),
+                           file_name=f"{ticker}_owner_earnings_{fy[0]}-{fy[-1]}.csv", mime="text/csv",
+                           icon=":material/table_view:")
     if not memo_state:
         show(f"<div class='note'>Run the {form_hint} analysis first if you want the filing review in the export.</div>")
     with st.container(border=True, key="report"):

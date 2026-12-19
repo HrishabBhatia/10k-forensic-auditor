@@ -499,6 +499,16 @@ def metrics_table(m: pd.DataFrame, cur: str = "$", rows=TABLE_ROWS) -> pd.DataFr
     return pd.DataFrame(data, index=[r[0] for r in rows])
 
 
+def metrics_csv(m: pd.DataFrame, currency: str = "USD", rows=TABLE_ROWS) -> str:
+    """The yearly numbers as plain values for Excel or Google Sheets: money in full units, ratios as decimals."""
+    unit = {"money": f" ({currency})", "x": " (x)", "pct": " (fraction)", "spct": " (fraction)", "days": " (days)"}
+    labels = fy_labels(m)
+    df = pd.DataFrame({lab: [m.iloc[i][col] if col in m.columns else np.nan for _, col, _ in rows]
+                       for i, lab in enumerate(labels)},
+                      index=pd.Index([name + unit[kind] for name, _, kind in rows], name="Metric"))
+    return df.to_csv(float_format="%.6g")
+
+
 def metrics_markdown(m: pd.DataFrame, cur: str = "$") -> str:
     t = metrics_table(m, cur)
     lines = ["| Metric | " + " | ".join(t.columns) + " |", "|---|" + "---:|" * len(t.columns)]
@@ -563,13 +573,70 @@ def _sec_get(url: str, user_agent: str | None, timeout: int = 30) -> requests.Re
     return r
 
 
+_TICKER_MAP: dict = {"at": 0.0, "map": None}  # module-level, so it survives Streamlit reruns
+
+
+def sec_ticker_map(user_agent: str | None = None) -> dict[str, int]:
+    """Ticker -> CIK from the SEC's ~1 MB ticker file, downloaded at most once a day instead of on every lookup."""
+    import time
+    if _TICKER_MAP["map"] is None or time.time() - _TICKER_MAP["at"] > 86400:
+        rows = _sec_get("https://www.sec.gov/files/company_tickers.json", user_agent).json().values()
+        mp: dict[str, int] = {}
+        for row in rows:
+            mp.setdefault(str(row["ticker"]).upper(), int(row["cik_str"]))
+        _TICKER_MAP.update(map=mp, at=time.time())
+    return _TICKER_MAP["map"]
+
+
 def sec_cik(ticker: str, user_agent: str | None = None) -> int:
-    r = _sec_get("https://www.sec.gov/files/company_tickers.json", user_agent)
-    want = ticker.upper().replace(".", "-")
-    cik = next((row["cik_str"] for row in r.json().values() if row["ticker"].upper() == want), None)
+    cik = sec_ticker_map(user_agent).get(ticker.upper().replace(".", "-"))
     if cik is None:
         raise ValueError(f"{ticker} isn't in the SEC's list of US filers")
     return int(cik)
+
+
+# Revenue concepts that 10-K and 20-F filers tag; each answer carries the currency it was reported in.
+_REVENUE_CONCEPTS = ("us-gaap/RevenueFromContractWithCustomerExcludingAssessedTax", "us-gaap/Revenues",
+                     "ifrs-full/Revenue", "ifrs-full/RevenueFromContractsWithCustomers")
+
+
+def sec_revenue_by_currency(ticker: str, user_agent: str | None = None) -> dict[str, dict[str, float]]:
+    """Full-year revenue as reported to the SEC, by currency: {"TWD": {"2025-12-31": 3.81e12, ...}, "USD": {...}}.
+    Small per-concept requests (not the multi-MB company-facts file)."""
+    cik = sec_cik(ticker, user_agent)
+    out: dict[str, dict[str, float]] = {}
+    for concept in _REVENUE_CONCEPTS:
+        try:
+            j = _sec_get(f"https://data.sec.gov/api/xbrl/companyconcept/CIK{cik:010d}/{concept}.json",
+                         user_agent, timeout=20).json()
+        except Exception:
+            continue
+        for unit, facts in (j.get("units") or {}).items():
+            if not re.fullmatch(r"[A-Z]{3}", unit) or not isinstance(facts, list):
+                continue
+            for x in facts:
+                if (x.get("fp") != "FY" or not str(x.get("form", "")).startswith(("10-K", "20-F", "40-F"))
+                        or not x.get("end") or not x.get("val")):
+                    continue
+                if x.get("start") and (pd.Timestamp(x["end"]) - pd.Timestamp(x["start"])).days < 300:
+                    continue  # a quarter or half-year inside an annual filing
+                out.setdefault(unit, {})[x["end"]] = float(x["val"])
+    return out
+
+
+def match_currency(rev_by_ccy: dict[str, dict[str, float]], revenue: pd.Series, tol: float = 0.15) -> str | None:
+    """The currency whose SEC-reported revenue matches the statements' revenue for the same fiscal year (within
+    15%). Matching on numbers, not just picking the most common unit, catches companies whose SEC filings and
+    Yahoo data use different currencies."""
+    best: tuple[str, int] | None = None
+    rev = revenue.dropna()
+    for unit, by_end in rev_by_ccy.items():
+        ends = [(pd.Timestamp(e), v) for e, v in by_end.items()]
+        hits = sum(1 for d, v in rev.items()
+                   if any(abs((e - pd.Timestamp(d)).days) <= 10 and sv and abs(v / sv - 1) <= tol for e, sv in ends))
+        if hits and (best is None or hits > best[1]):
+            best = (unit, hits)
+    return best[0] if best else None
 
 
 def sic_is_financial(sic: int | None) -> bool:
