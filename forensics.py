@@ -204,10 +204,20 @@ def is_financial(m: pd.DataFrame, sector: str | None = None, industry: str | Non
                 and pd.notna(r.get("revenue")) and r["total_assets"] > 6 * r["revenue"])
 
 
+OE_RATIO_MAX = 5.0  # above 500%, profit has nearly netted to zero and the percentage stops meaning anything
+
+
+def oe_ratio(oe_sum: float, ni_sum: float) -> float:
+    """Owner earnings / net income, or NaN when it isn't meaningful (no profit, or profit close to zero)."""
+    if not ni_sum or ni_sum <= 0:
+        return np.nan
+    r = oe_sum / ni_sum
+    return r if r <= OE_RATIO_MAX else np.nan
+
+
 def cumulative_oe_ratio(m: pd.DataFrame) -> float:
     ok = m["owner_earnings"].notna()
-    ni = m.loc[ok, "net_income"].sum()
-    return m.loc[ok, "owner_earnings"].sum() / ni if ni > 0 else np.nan
+    return oe_ratio(m.loc[ok, "owner_earnings"].sum(), m.loc[ok, "net_income"].sum())
 
 
 def fy_label(d: pd.Timestamp) -> str:
@@ -384,7 +394,7 @@ def detect_flags(
     # --- Owner earnings vs GAAP ---------------------------------------------
     oe, ni = m["owner_earnings"].dropna(), m["net_income"][m["owner_earnings"].notna()]
     neg = oe[oe < 0]
-    ratio = oe.sum() / ni.sum() if ni.sum() > 0 else np.nan
+    ratio = oe_ratio(oe.sum(), ni.sum())
     if not neg.empty:
         flags.append(Flag(
             "red", "Owner earnings",
@@ -392,6 +402,14 @@ def detect_flags(
             ", ".join(f"{fy_label(d)}" for d in neg.index)
             + ": after reinvestment the business consumed cash rather than producing it. "
             + (f"Cumulative owner earnings were {fmt_money(oe.sum())} against {fmt_money(ni.sum())} of net income."),
+        ))
+    elif ni.sum() > 0 and pd.isna(ratio):
+        flags.append(Flag(
+            "green", "Owner earnings",
+            "Owner earnings far above GAAP net income",
+            f"Cumulative over {len(m)} years: net income nearly netted to zero ({fmt_money(ni.sum())}) while owner "
+            f"earnings totalled {fmt_money(oe.sum())}, so a percentage isn't meaningful. Big non-cash charges "
+            "usually explain the gap; check them in the 10-K.",
         ))
     elif pd.notna(ratio):
         if ratio < 0.8:
@@ -763,9 +781,8 @@ def verdict(flags: list[Flag], m: pd.DataFrame | None = None) -> tuple[str, str,
                 f"Profit still converts to cash, but {len(red)} serious warnings fire at once "
                 f"({_join([_area(f) for f in red])}). Problems like these often show up before earnings weaken.")
     if core:
-        return ("amber", "Mixed signals",
-                f"Some of the reported profit isn't reaching owners ({_join([_area(f) for f in core])}). "
-                "Read the flags before trusting GAAP earnings.")
+        said = _join([f.title[0].lower() + f.title[1:] for f in core])
+        return ("amber", "Mixed signals", f"{said[0].upper() + said[1:]}. Read the flags before trusting GAAP earnings.")
     return ("amber", "Cash-backed, with warnings",
             f"Profit is turning into owner cash, but {_join([_area(f) for f in red + amber])} "
             f"{'needs' if len(red + amber) == 1 else 'need'} a closer look.")
@@ -783,6 +800,12 @@ def plain_english(m: pd.DataFrame, flags: list[Flag], company: str, val: dict | 
             f"Over the last {n} years {company} reported {fmt_money(m['net_income'].sum(), cur)} of profit, but after "
             f"paying for equipment and working capital the business consumed {fmt_money(-oe_sum, cur)} of cash "
             "instead of producing any for its owners."
+        )
+    elif ni_sum > 0 and pd.isna(oe_ratio(oe_sum, ni_sum)):
+        parts.append(
+            f"Over the last {n} years {company}'s reported profit nearly netted out to "
+            f"{fmt_money(m['net_income'].sum(), cur)}, while the cash an owner could actually take out came to "
+            f"{fmt_money(oe_sum, cur)}. Here the cash figures say more than reported profit."
         )
     elif ni_sum > 0:
         parts.append(

@@ -162,6 +162,10 @@ _NOISE = re.compile(r"cash flow models?|discounted cash flow|estimated (?:future
                     r"will require (?:the company|us|entities|companies) to disclose", re.I)
 
 
+_CHANGE = re.compile(r"\b(?:increas|decreas|grew|grow|rose|rise|fell|fall|declin|higher|lower|build|built|reduc|"
+                     r"day(?:s)? (?:sales|inventory)|turnover|levels? of)", re.I)
+
+
 def _facts(sents: list[str], pattern: str, limit: int, need_number: bool = False) -> list[str]:
     """Factual, on-topic sentences: no hypotheticals, no model inputs, no cross-references."""
     return [s for s in _find(sents, pattern, limit=limit * 6, need_number=need_number)
@@ -178,6 +182,10 @@ def numbers_vs_narrative(m: pd.DataFrame, flags: list[Flag], mdna_sents: list[st
         f"{fmt_money(last['net_income'], cur)}, so cash {'beat' if gap >= 0 else 'lagged'} profit by "
         f"{fmt_money(abs(gap), cur)}."
     )
+    if not mdna_sents:  # nothing to check against: don't call management "silent" about a section we never read
+        lines.append("Management's discussion wasn't found in this filing, so the flags can't be checked against "
+                     "it. Paste it under **Paste sections** to run this part.")
+        return lines, 0.0
     cause = r"due to|driven by|primarily|result(?:ed|ing)? (?:from|of)|reflect|because|increase|decrease"
     cash_talk = (_facts(mdna_sents, ACCRUAL_EXPLAIN, limit=1)
                  or [x for x in _facts(mdna_sents, FLAG_TOPICS["Accruals ratio"], limit=6, need_number=True)
@@ -198,10 +206,17 @@ def numbers_vs_narrative(m: pd.DataFrame, flags: list[Flag], mdna_sents: list[st
         factual = [h for h in hits if not HYPO.search(h)]
         if f.check == "Owner earnings":  # needs actual figures, not a passing mention of working capital
             factual = [h for h in factual if re.search(r"\d", h)]
-        factual.sort(key=lambda h: not re.search(r"\d", h))
-        if factual:
+        # A build-up is only explained by a sentence about what changed, not a valuation policy that names the item
+        explained = factual if f.check != "Working capital bloat" else [h for h in factual if _CHANGE.search(h)]
+        explained.sort(key=lambda h: not re.search(r"\d", h))
+        if explained:
             covered += 1
-            lines.append(f"Flag “{f.title}”: MD&A does address it. {_quote(factual[0], 260)}")
+            lines.append(f"Flag “{f.title}”: MD&A does address it. {_quote(explained[0], 260)}")
+        elif factual:
+            covered += 0.5
+            item = "receivables" if "Receivable" in f.title else "inventory"
+            lines.append(f"Flag “{f.title}”: MD&A mentions {item} but doesn't explain the build-up. "
+                         f"{_quote(factual[0], 220)}")
         elif hits:
             covered += 0.5
             lines.append(f"Flag “{f.title}”: MD&A only mentions it as a hypothetical risk, not as something that "
@@ -405,10 +420,17 @@ def analyze(company: str, ticker: str, m: pd.DataFrame, flags: list[Flag], secti
         "wasn't found, so there's nothing to grade. Paste it under Paste sections."])
 
     n_red = sum(f.level == "red" for f in flags)
+    n_amber = sum(f.level == "amber" for f in flags)
+    shown = " and ".join(p for p in (f"{n_red} red flag{'s' if n_red != 1 else ''}" if n_red else "",
+                                     f"{n_amber} amber warning{'s' if n_amber != 1 else ''}" if n_amber else "") if p)
     silent = sum(1 for line in nvn if "MD&A is silent" in line)
+    total = n_red + n_amber
+    skipped = ("" if not silent else
+               ", and MD&A doesn't discuss it" if total == 1 else
+               ", and MD&A doesn't discuss any of them" if silent >= total else
+               f", and MD&A skips {silent} of them")
     bottom = (
-        f"**Bottom line.** {company}'s numbers show {n_red} red flag{'s' if n_red != 1 else ''}"
-        f"{f', and management skips {silent} of them in MD&A' if silent else ''}. "
+        f"**Bottom line.** {company}'s numbers show {shown or 'no red or amber flags'}{skipped}. "
         f"Moat verdict from the filing: **{moat_v}**"
         f"{'' if np.isnan(score) else f', and disclosure quality scores **{score}/10**'}. "
         f"Every quote below is copied from the {form}, so check the full context before relying on it."
