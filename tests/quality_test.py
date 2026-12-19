@@ -46,13 +46,23 @@ ok(lvl == "red" and head == "Earnings-quality concerns" and "accruals" in sub an
 
 lvl, head, sub = fx.verdict([Flag("amber", "Owner earnings", "Owner earnings only 59% of GAAP net income", ""),
                              G("Accruals ratio")])
-ok(lvl == "amber" and head == "Mixed signals" and "owner earnings" in sub, f"weak cash conversion -> mixed: {sub}")
+ok(lvl == "amber" and head == "Mixed signals" and "Owner earnings only 59%" in sub, f"weak cash conversion -> mixed: {sub}")
 
 three = base[:2] + [Flag("red", "Working capital bloat", "Receivables piling up faster than sales", ""),
                     Flag("red", "CapEx intensity", "CapEx eats 90%", ""),
                     Flag("red", "Stock-based comp", "Much of the 'cash flow' is paid in stock", "")]
 lvl, head, sub = fx.verdict(three)
 ok(lvl == "red" and "3 serious warnings" in sub, f"three non-cash reds -> red: {sub}")
+
+lvl, head, sub = fx.verdict([Flag("red", "Owner earnings", "Negative owner earnings", ""), G("Accruals ratio")])
+ok(lvl == "amber" and sub.startswith("Negative owner earnings."), f"mixed verdict names the actual problem: {sub}")
+
+# Ford-like: profit nets to ~zero over four years, so owner earnings / net income isn't a meaningful percentage
+ford = pd.DataFrame({"net_income": [-2.0, 4.3, 5.9, -8.137], "owner_earnings": [1.0, 2.0, 3.0, 3.09],
+                     "ocf": [6.8, 14.9, 15.4, 18.0]}, index=pd.to_datetime(["2022", "2023", "2024", "2025"]))
+ok(pd.isna(fx.cumulative_oe_ratio(ford)), "owner earnings / net income is 'n/a' when profit nets to about zero")
+pe = fx.plain_english(ford, [], "Ford Motor Company")
+ok("%" not in pe.split(".")[0] and "nearly netted out" in pe, f"summary skips the meaningless percentage: {pe[:120]}")
 
 loss = pd.DataFrame({"net_income": [-5.0, -3.0], "owner_earnings": [-6.0, -4.0]})
 ok(fx.verdict([], loss)[1] == "Loss-making business", "loss-makers keep their own verdict")
@@ -170,6 +180,34 @@ ok(bool(fa._NOISE.search("ASU 2024-03 will require the Company to disclose the a
    "accounting-standard boilerplate isn't counted as explaining an inventory build")
 ok(not fa._NOISE.search("Inventory increased 40% due to component purchases ahead of new product launches."),
    "a real inventory explanation still counts")
+
+# --- working-capital flags need a sentence about what changed ---------------------------------------------------------
+inv = [Flag("red", "Working capital bloat", "Inventory piling up faster than sales", "")]
+policy = ["The net realizable value of the inventory is determined mainly based on assumptions of future demand."]
+lines, _cov = fa.numbers_vs_narrative(mm := pd.DataFrame({"ocf": [12.0], "net_income": [10.0]},
+                                                          index=pd.to_datetime(["2026-09-30"])), inv, policy, "$")
+ok(any("mentions inventory but doesn't explain the build-up" in x for x in lines), "a valuation-policy sentence isn't an explanation")
+real = ["Inventory increased to $15.2 billion as we built stock ahead of new product launches."]
+lines, _cov = fa.numbers_vs_narrative(mm, inv, real, "$")
+ok(any("MD&A does address it" in x for x in lines), "a sentence about the inventory build counts as an explanation")
+
+nomd = fa.analyze("ASML Holding N.V.", "ASML", mm, inv, {"mdna": "", "risk_factors": "", "footnotes": ""}, "test",
+                  "EUR ", "20-F")
+ok("MD&A is silent" not in nomd and "wasn't found in this filing" in nomd and "doesn't discuss" not in nomd,
+   "no MD&A found: says so instead of calling management silent")
+
+# --- bottom line counts red and amber correctly ------------------------------------------------------------------------
+idx2 = pd.to_datetime(["2025-09-30", "2026-09-30"])
+mm = pd.DataFrame({"ocf": [10.0, 12.0], "net_income": [9.0, 10.0], "revenue": [100.0, 110.0],
+                   "gross_profit": [40.0, 45.0]}, index=idx2)
+two = [Flag("red", "Working capital bloat", "Inventory piling up faster than sales", ""),
+       Flag("amber", "Working capital bloat", "Receivables piling up faster than sales", "")]
+mdna_txt = ("Total net sales increased 6% compared with the prior year, driven by higher sales of iPhone and Services. "
+            "Gross margin percentage rose because of a more favorable mix and cost savings across the product line.")
+first = fa.analyze("Apple Inc.", "AAPL", mm, two, {"mdna": mdna_txt, "risk_factors": "", "footnotes": ""},
+                   "test", "$", "20-F").split("\n")[0]
+ok("1 red flag and 1 amber warning, and MD&A doesn't discuss any of them" in first and "copied from the 20-F" in first,
+   f"bottom line counts both flags and names the form: {first[:110]}")
 
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
