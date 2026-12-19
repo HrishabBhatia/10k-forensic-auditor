@@ -306,15 +306,20 @@ def _sec_universe(ua: str) -> list[list[str]]:
     return out
 
 
-_UNIVERSE_FAIL = {"at": 0.0}  # when the SEC list last failed, so a slow or down SEC isn't retried on every rerun
+@st.cache_resource
+def _universe_fail() -> dict:
+    """When the SEC list last failed. cache_resource keeps it across reruns (a plain module variable is reset every
+    time Streamlit re-runs the script), so a slow or down SEC isn't retried on every click."""
+    return {"at": 0.0}
 
 
 def ticker_universe(ua: str) -> list[list[str]]:
-    if time.time() - _UNIVERSE_FAIL["at"] > 300:
+    fail = _universe_fail()
+    if time.time() - fail["at"] > 300:
         try:
             return _sec_universe(ua)
         except Exception:
-            _UNIVERSE_FAIL["at"] = time.time()
+            fail["at"] = time.time()
     return [[t, n] for t, n in PRETTY_NAMES.items()]  # SEC unreachable: the big names, so search still works
 
 

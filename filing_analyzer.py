@@ -159,7 +159,9 @@ _NOISE = re.compile(r"cash flow models?|discounted cash flow|estimated (?:future
                     # new accounting rules mention inventory or receivables without saying anything about them
                     r"\bASU\s*\d|accounting standards? update|\bFASB\b|\bIASB\b|\bIFRS\s*\d|"
                     r"(?:new|recently (?:issued|adopted)) accounting (?:standard|pronouncement|guidance)|"
-                    r"will require (?:the company|us|entities|companies) to disclose", re.I)
+                    r"will require (?:the company|us|entities|companies) to disclose|"
+                    # inventory valuation policy ("stated at the lower of cost or net realizable value")
+                    r"lower of (?:cost|average cost)|net reali[sz]able value", re.I)
 
 
 _CHANGE = re.compile(r"\b(?:increas|decreas|grew|grow|rose|rise|fell|fall|declin|higher|lower|build|built|reduc|"
