@@ -1,0 +1,108 @@
+"""Search list checks (no network). Run: python tests/search_test.py
+
+1. The company list keeps every SEC ticker, so big foreign filers that the SEC file ranks low (TSM sits near
+   row 7,100) still show up.
+2. The search box's own JavaScript ranks an exact ticker first and finds TSM by "tsm", "tsmc" and "taiwan",
+   even at the end of an 8,000-row list.
+"""
+import ast, json, os, re, subprocess, sys, types
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+FAILS = []
+
+
+def ok(c, msg):
+    print(("PASS " if c else "FAIL ") + msg)
+    if not c:
+        FAILS.append(msg)
+
+
+# --- 1. Python: build the list from a fake SEC file ------------------------------------------------------
+tree = ast.parse(open(os.path.join(ROOT, "app.py")).read())
+want = {"POPULAR_SEARCH", "PRETTY_NAMES", "_NAME_SUFFIXES", "nice_name", "_sec_universe", "ticker_universe"}
+picked = []
+for node in tree.body:
+    names = ({t.id for t in node.targets if isinstance(t, ast.Name)} if isinstance(node, ast.Assign)
+             else {node.name} if isinstance(node, ast.FunctionDef) else set())
+    if names & want:
+        if isinstance(node, ast.FunctionDef):
+            node.decorator_list = []  # drop @st.cache_data
+        picked.append(node)
+ok(len(picked) == len(want), f"found the search-list code in app.py ({len(picked)}/{len(want)})")
+
+def _tk(i):  # 8,000 distinct letter-only tickers: QAAAA, QAAAB, ...
+    s = ""
+    for _ in range(4):
+        i, r = divmod(i, 26)
+        s = chr(65 + r) + s
+    return "Q" + s
+
+
+rows = {str(i): {"cik_str": 100000 + i, "ticker": _tk(i), "title": f"FILLER COMPANY {i} INC"} for i in range(8000)}
+rows["7100"] = {"cik_str": 1046179, "ticker": "TSM", "title": "TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD"}
+rows["7101"] = {"cik_str": 1046179, "ticker": "TSMWS", "title": "TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD"}
+
+
+class _Resp:
+    def __init__(self, payload): self.payload = payload
+    def json(self): return self.payload
+
+
+calls = {"n": 0}
+
+
+def _fake_get(url, ua, timeout=30):
+    calls["n"] += 1
+    if calls["n"] == 1:
+        return _Resp(rows)
+    raise ConnectionError("SEC unreachable")
+
+
+ns = {"re": re, "fx": types.SimpleNamespace(_sec_get=_fake_get)}
+exec(compile(ast.Module(body=picked, type_ignores=[]), "app.py", "exec"), ns)
+uni = ns["ticker_universe"]("test")
+tick = [t for t, _ in uni]
+ok(len(uni) == 7999, f"no 5,000 cap: all {len(uni)} companies kept (one ticker per company)")
+ok("TSM" in tick and "TSMWS" not in tick, "TSM is in the list; its second ticker for the same company isn't")
+ok(dict(uni)["TSM"] == "Taiwan Semiconductor (TSMC)", "TSM shows as 'Taiwan Semiconductor (TSMC)'")
+fallback = ns["ticker_universe"]("test")  # second call: the fake SEC is down and there's no cache here
+ok(len(fallback) == len(ns["PRETTY_NAMES"]) and ["TSM", "Taiwan Semiconductor (TSMC)"] in fallback,
+   "SEC down: falls back to the built-in big names (TSM included)")
+
+# --- 2. JavaScript: the search box's ranking --------------------------------------------------------------
+import ui  # noqa: E402
+
+js = ui.SEARCH_JS
+start = js.index("  function search(raw) {")
+end = js.index("\n  }\n", start) + 4
+search_fn = js[start:end]
+script = f"""
+const list = {json.dumps(uni)};
+{search_fn}
+const out = {{}};
+for (const q of ["tsm", "TSM", "tsmc", "taiwan", "taiwan semi", "qaaab", "qa"]) out[q] = search(q);
+console.log(JSON.stringify(out));
+"""
+import tempfile  # noqa: E402
+with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+    f.write(script)
+try:
+    res = subprocess.run(["node", f.name], capture_output=True, text=True, timeout=60)
+finally:
+    os.unlink(f.name)
+ok(res.returncode == 0, "search script runs in Node" + (f": {res.stderr[:300]}" if res.returncode else ""))
+if res.returncode == 0:
+    out = json.loads(res.stdout)
+    ok(out["tsm"][:1] == [["TSM", "Taiwan Semiconductor (TSMC)"]], f"'tsm' puts TSM first: {out['tsm'][:2]}")
+    ok(out["TSM"][:1] == out["tsm"][:1], "search ignores case")
+    ok(any(t == "TSM" for t, _ in out["tsmc"]), "'tsmc' finds TSM")
+    ok(out["taiwan"][:1] and out["taiwan"][0][0] == "TSM", "'taiwan' finds TSM")
+    ok(out["taiwan semi"][:1] and out["taiwan semi"][0][0] == "TSM", "'taiwan semi' finds TSM")
+    ok(out["qaaab"][:1] and out["qaaab"][0][0] == "QAAAB", "exact ticker wins")
+    ok(len(out["qa"]) == 8, "a busy query still returns a full page of 8 matches")
+ok("setTriggerValue('need'" in js, "search box asks for the list again if it's missing")
+
+print(f"\n{len(FAILS)} failed" if FAILS else "\nall search checks passed")
+sys.exit(1 if FAILS else 0)
