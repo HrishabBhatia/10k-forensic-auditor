@@ -21,7 +21,8 @@ def ok(c, msg):
 
 # --- 1. Python: build the list from a fake SEC file ------------------------------------------------------
 tree = ast.parse(open(os.path.join(ROOT, "app.py")).read())
-want = {"POPULAR_SEARCH", "PRETTY_NAMES", "_NAME_SUFFIXES", "nice_name", "_sec_universe", "ticker_universe"}
+want = {"POPULAR_SEARCH", "PRETTY_NAMES", "_NAME_SUFFIXES", "nice_name", "_sec_universe", "ticker_universe",
+        "_UNIVERSE_FAIL"}
 picked = []
 for node in tree.body:
     names = ({t.id for t in node.targets if isinstance(t, ast.Name)} if isinstance(node, ast.Assign)
@@ -61,7 +62,8 @@ def _fake_get(url, ua, timeout=30):
     raise ConnectionError("SEC unreachable")
 
 
-ns = {"re": re, "fx": types.SimpleNamespace(_sec_get=_fake_get)}
+import time  # noqa: E402
+ns = {"re": re, "time": time, "fx": types.SimpleNamespace(_sec_get=_fake_get)}
 exec(compile(ast.Module(body=picked, type_ignores=[]), "app.py", "exec"), ns)
 uni = ns["ticker_universe"]("test")
 tick = [t for t, _ in uni]
@@ -72,6 +74,9 @@ ok(dict(uni)["TSM"] == "Taiwan Semiconductor (TSMC)", "TSM shows as 'Taiwan Semi
 fallback = ns["ticker_universe"]("test")  # second call: the fake SEC is down and there's no cache here
 ok(len(fallback) == len(ns["PRETTY_NAMES"]) and ["TSM", "Taiwan Semiconductor (TSMC)"] in fallback,
    "SEC down: falls back to the built-in big names (TSM included)")
+n_before = calls["n"]
+ns["ticker_universe"]("test")
+ok(calls["n"] == n_before, "after a failure, SEC isn't retried on every rerun (5-minute back-off)")
 
 # --- 2. JavaScript: the search box's ranking --------------------------------------------------------------
 import ui  # noqa: E402

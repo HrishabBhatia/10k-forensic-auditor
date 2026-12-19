@@ -1,0 +1,175 @@
+"""Scoring and filing-reader checks (no network). Run: python tests/quality_test.py
+
+Covers the verdict wording, flag severity, 20-F support, the HTML-to-text fix for words split across tags,
+and the filter that keeps accounting-standard boilerplate out of the MD&A evidence.
+"""
+import os, sys
+
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+import filing_analyzer as fa  # noqa: E402
+import forensics as fx  # noqa: E402
+from forensics import Flag  # noqa: E402
+
+FAILS = []
+
+
+def ok(c, msg):
+    print(("PASS " if c else "FAIL ") + msg)
+    if not c:
+        FAILS.append(msg)
+
+
+# --- verdict ---------------------------------------------------------------------------------------------
+G = lambda check, title="ok": Flag("green", check, title, "")  # noqa: E731
+base = [G("Accruals ratio"), G("Owner earnings"), G("CapEx intensity"), G("Stock-based comp")]
+
+lvl, head, sub = fx.verdict(base + [G("Working capital bloat"), G("Working capital bloat")])
+ok(lvl == "green" and head == "Earnings look cash-backed", "all clear -> green")
+
+lvl, head, sub = fx.verdict(base + [Flag("amber", "CapEx intensity", "CapEx at 60%", "")])
+ok(lvl == "green" and "One minor warning (CapEx)" in sub, f"one minor non-cash warning stays green: {sub}")
+
+apple_like = base + [Flag("red", "Working capital bloat", "Inventory piling up faster than sales", ""),
+                     Flag("amber", "Working capital bloat", "Receivables piling up faster than sales", "")]
+lvl, head, sub = fx.verdict(apple_like)
+ok(lvl == "amber" and head == "Cash-backed, with warnings" and "inventory and receivables" in sub,
+   f"cash tests pass, working capital flagged -> 'Cash-backed, with warnings': {sub}")
+
+nvda_like = [Flag("red", "Accruals ratio", "Accruals above 5% in 2 of 4 years", ""), G("Owner earnings"),
+             Flag("red", "Working capital bloat", "Inventory piling up faster than sales", "")]
+lvl, head, sub = fx.verdict(nvda_like)
+ok(lvl == "red" and head == "Earnings-quality concerns" and "accruals" in sub and "inventory points the same way" in sub,
+   f"cash test red + another red -> red, naming both: {sub}")
+
+lvl, head, sub = fx.verdict([Flag("amber", "Owner earnings", "Owner earnings only 59% of GAAP net income", ""),
+                             G("Accruals ratio")])
+ok(lvl == "amber" and head == "Mixed signals" and "owner earnings" in sub, f"weak cash conversion -> mixed: {sub}")
+
+three = base[:2] + [Flag("red", "Working capital bloat", "Receivables piling up faster than sales", ""),
+                    Flag("red", "CapEx intensity", "CapEx eats 90%", ""),
+                    Flag("red", "Stock-based comp", "Much of the 'cash flow' is paid in stock", "")]
+lvl, head, sub = fx.verdict(three)
+ok(lvl == "red" and "3 serious warnings" in sub, f"three non-cash reds -> red: {sub}")
+
+loss = pd.DataFrame({"net_income": [-5.0, -3.0], "owner_earnings": [-6.0, -4.0]})
+ok(fx.verdict([], loss)[1] == "Loss-making business", "loss-makers keep their own verdict")
+
+
+# --- flag severity -------------------------------------------------------------------------------------------
+def frame(acc, ar, inv, rev_g=(0.0, 0.05, 0.05, 0.05)):
+    idx = pd.to_datetime(["2023-09-30", "2024-09-30", "2025-09-30", "2026-09-30"])
+    rev = pd.Series([100.0, 105.0, 110.25, 115.76], index=idx)
+    df = pd.DataFrame(index=idx)
+    df["revenue"] = rev
+    df["rev_growth"] = list(rev_g)
+    df["rev_growth"] = df["rev_growth"].where(df.index != idx[0])
+    df["receivables"], df["inventory"] = 10.0, 10.0
+    df["ar_growth"], df["inv_growth"] = list(ar), list(inv)
+    df["accruals_ratio"] = list(acc)
+    df["net_income"], df["ocf"], df["owner_earnings"] = 10.0, 12.0, 9.5
+    df["capex_intensity"], df["capex"] = 0.1, 1.2
+    df["sbc_to_ocf"], df["fcf_after_sbc"] = 0.05, 10.0
+    return df
+
+
+def flag(m, check, word=""):
+    return next((f for f in fx.detect_flags(m) if f.check == check and word in f.title), None)
+
+
+f = flag(frame([0.07, 0.01, 0.0, -0.02], [None, 0, 0, 0], [None, 0, 0, 0]), "Accruals ratio")
+ok(f.level == "amber" and "back under the limit" in f.detail, "one old accruals spike -> amber, says it reversed")
+f = flag(frame([0.01, 0.0, 0.0, 0.08], [None, 0, 0, 0], [None, 0, 0, 0]), "Accruals ratio")
+ok(f.level == "red", "accruals spike in the latest year -> red")
+f = flag(frame([0.07, 0.06, 0.0, 0.01], [None, 0, 0, 0], [None, 0, 0, 0]), "Accruals ratio")
+ok(f.level == "red", "two accruals breaches -> red")
+
+f = flag(frame([0, 0, 0, 0], [None, 0.15, 0.20, 0.0], [None, 0, 0, 0]), "Working capital bloat", "Receivables")
+ok(f is not None and f.level == "amber", "receivables build in older years only -> amber")
+f = flag(frame([0, 0, 0, 0], [None, 0.0, 0.15, 0.20], [None, 0, 0, 0]), "Working capital bloat", "Receivables")
+ok(f is not None and f.level == "red", "repeated build that's still happening -> red")
+
+# --- HTML to text: words split across tags stay whole ----------------------------------------------------------
+html = ("<html><body><p><span>ITEM 5.</span><span>OPERATING AND FINA</span><span>NCIAL REVIEW</span></p>"
+        "<p>Revenue rose.</p><table><tr><td>Cash</td><td>12</td></tr></table>"
+        "<div><ix:header>hidden xbrl</ix:header>Visible</div></body></html>")
+t = fx.normalize(fx.html_to_text(html))
+ok("FINANCIAL REVIEW" in t and "FINA NCIAL" not in t, f"split words rejoined: {t[:60]}")
+ok("REVIEW Revenue rose." in t and "Cash 12" in t, "blocks and table cells still separated")
+ok("hidden xbrl" not in t and "Visible" in t, "hidden XBRL header still removed")
+
+# --- 20-F sections -------------------------------------------------------------------------------------------------
+filler = lambda word, n: " ".join(f"{word} sentence number {i} explains the business in plain words." for i in range(n))  # noqa: E731
+doc_20f = (
+    "Table of Contents ITEM 3. KEY INFORMATION 4 ITEM 4. INFORMATION ON THE COMPANY 30 "
+    "ITEM 5. OPERATING AND FINANCIAL REVIEW AND PROSPECTS 40 ITEM 6. DIRECTORS, SENIOR MANAGEMENT 60 "
+    "Forward-looking statements are discussed in “Item 3. Key Information — D. Risk Factors.” "
+    + filler("Intro", 20) +
+    " ITEM 3. KEY INFORMATION A. [Reserved] B. Capitalization and Indebtedness Not applicable. "
+    + filler("Holding structure", 30) + " See “— D. Risk Factors — Risks Related to Our Structure” for more. "
+    " D. Risk Factors Investing in our shares involves significant risk. " + filler("Risk", 60) +
+    " ITEM 4. INFORMATION ON THE COMPANY " + filler("Company", 40) +
+    " ITEM 5.OPERATING AND FINANCIAL REVIEWS AND PROSPECTS Revenue increased 12% due to higher demand. "
+    + filler("Review", 60) + " ITEM 6. DIRECTORS, SENIOR MANAGEMENT AND EMPLOYEES " + filler("Board", 10)
+)
+sec = fx.extract_sections(doc_20f, "20-F")
+ok(sec["risk_factors"].startswith("D. Risk Factors Investing"),
+   f"20-F risk factors start at the real 'D. Risk Factors' heading: {sec['risk_factors'][:40]!r}")
+ok("Holding structure" not in sec["risk_factors"] and "Company sentence" not in sec["risk_factors"],
+   "20-F risk factors skip parts A-C and stop at Item 4")
+ok(sec["mdna"].startswith("ITEM 5.OPERATING") and "Revenue increased 12%" in sec["mdna"]
+   and "DIRECTORS" not in sec["mdna"], "20-F Item 5 found (also 'REVIEWS', no space after the dot) and stops at Item 6")
+auto = fx.extract_sections(doc_20f, None)
+ok(auto["mdna"] == sec["mdna"], "an uploaded PDF falls back to 20-F headings when 10-K ones aren't there")
+
+doc_10k = ("ITEM 1A. RISK FACTORS " + filler("Risk", 40) + " ITEM 1B. UNRESOLVED STAFF COMMENTS None. "
+           "ITEM 7. MANAGEMENT'S DISCUSSION AND ANALYSIS " + filler("MDA", 40) +
+           " ITEM 7A. QUANTITATIVE AND QUALITATIVE DISCLOSURES")
+sec10 = fx.extract_sections(doc_10k)
+ok(sec10["risk_factors"].startswith("ITEM 1A") and sec10["mdna"].startswith("ITEM 7."), "10-K sections still found")
+
+
+# --- EDGAR fetch: 10-K, 20-F, 40-F -------------------------------------------------------------------------------
+class R:
+    def __init__(self, j=None, text=""): self._j, self.text = j, text
+    def json(self): return self._j
+
+
+def fake_edgar(forms):
+    def get(url, ua, timeout=30):
+        if "submissions" in url:
+            n = len(forms)
+            return R({"name": "TEST CO", "filings": {"recent": {
+                "form": forms, "accessionNumber": [f"0000-00-{i}" for i in range(n)],
+                "primaryDocument": [f"doc{i}.htm" for i in range(n)], "filingDate": ["2026-04-16"] * n,
+                "reportDate": ["2025-12-31"] * n}}})
+        return R(text="<p>ITEM 5. OPERATING</p>")
+    return get
+
+
+orig_get, orig_cik = fx._sec_get, fx.sec_cik
+fx.sec_cik = lambda t, ua=None: 1046179
+try:
+    fx._sec_get = fake_edgar(["6-K", "20-F", "10-Q"])
+    ok(fx.edgar_latest_annual("TSM")["form"] == "20-F", "a foreign filer's latest 20-F is fetched")
+    fx._sec_get = fake_edgar(["10-Q", "10-K"])
+    ok(fx.edgar_latest_10k("AAPL")["form"] == "10-K", "US 10-K still fetched (old function name kept)")
+    fx._sec_get = fake_edgar(["6-K", "40-F"])
+    try:
+        fx.edgar_latest_annual("RY")
+        ok(False, "40-F should explain itself")
+    except ValueError as e:
+        ok("40-F" in str(e) and "Upload PDF" in str(e), "a 40-F filer gets a clear 'upload or paste' message")
+finally:
+    fx._sec_get, fx.sec_cik = orig_get, orig_cik
+
+# --- MD&A evidence filter --------------------------------------------------------------------------------------------
+ok(bool(fa._NOISE.search("ASU 2024-03 will require the Company to disclose the amounts of purchases of inventory.")),
+   "accounting-standard boilerplate isn't counted as explaining an inventory build")
+ok(not fa._NOISE.search("Inventory increased 40% due to component purchases ahead of new product launches."),
+   "a real inventory explanation still counts")
+
+print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
+sys.exit(1 if FAILS else 0)
