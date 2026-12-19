@@ -301,6 +301,8 @@ def _sec_universe(ua: str) -> list[list[str]]:
         out.append([t, PRETTY_NAMES.get(t) or nice_name(row.get("title", ""))])
     if len(out) < 1000:
         raise ValueError(f"SEC ticker list looks incomplete ({len(out)} rows)")
+    # Well-known names first, so they win ties in search ("taiwan" -> TSMC before the small Taiwan Fund).
+    out.sort(key=lambda r: r[0] not in PRETTY_NAMES)
     return out
 
 
