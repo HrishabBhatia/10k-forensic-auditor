@@ -41,6 +41,7 @@ def _tk(i):  # 8,000 distinct letter-only tickers: QAAAA, QAAAB, ...
 
 
 rows = {str(i): {"cik_str": 100000 + i, "ticker": _tk(i), "title": f"FILLER COMPANY {i} INC"} for i in range(8000)}
+rows["500"] = {"cik_str": 1004655, "ticker": "TWN", "title": "TAIWAN FUND INC"}
 rows["7100"] = {"cik_str": 1046179, "ticker": "TSM", "title": "TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD"}
 rows["7101"] = {"cik_str": 1046179, "ticker": "TSMWS", "title": "TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD"}
 
@@ -64,6 +65,7 @@ ns = {"re": re, "fx": types.SimpleNamespace(_sec_get=_fake_get)}
 exec(compile(ast.Module(body=picked, type_ignores=[]), "app.py", "exec"), ns)
 uni = ns["ticker_universe"]("test")
 tick = [t for t, _ in uni]
+ok(tick[0] in ns["PRETTY_NAMES"] and tick.index("TSM") < tick.index("TWN"), "well-known names come first in the list")
 ok(len(uni) == 7999, f"no 5,000 cap: all {len(uni)} companies kept (one ticker per company)")
 ok("TSM" in tick and "TSMWS" not in tick, "TSM is in the list; its second ticker for the same company isn't")
 ok(dict(uni)["TSM"] == "Taiwan Semiconductor (TSMC)", "TSM shows as 'Taiwan Semiconductor (TSMC)'")
@@ -98,7 +100,7 @@ if res.returncode == 0:
     ok(out["tsm"][:1] == [["TSM", "Taiwan Semiconductor (TSMC)"]], f"'tsm' puts TSM first: {out['tsm'][:2]}")
     ok(out["TSM"][:1] == out["tsm"][:1], "search ignores case")
     ok(any(t == "TSM" for t, _ in out["tsmc"]), "'tsmc' finds TSM")
-    ok(out["taiwan"][:1] and out["taiwan"][0][0] == "TSM", "'taiwan' finds TSM")
+    ok(out["taiwan"][:1] and out["taiwan"][0][0] == "TSM", f"'taiwan' puts TSMC above the small Taiwan Fund: {out['taiwan'][:2]}")
     ok(out["taiwan semi"][:1] and out["taiwan semi"][0][0] == "TSM", "'taiwan semi' finds TSM")
     ok(out["qaaab"][:1] and out["qaaab"][0][0] == "QAAAB", "exact ticker wins")
     ok(len(out["qa"]) == 8, "a busy query still returns a full page of 8 matches")
