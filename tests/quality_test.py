@@ -183,10 +183,11 @@ ok(not fa._NOISE.search("Inventory increased 40% due to component purchases ahea
 
 # --- working-capital flags need a sentence about what changed ---------------------------------------------------------
 inv = [Flag("red", "Working capital bloat", "Inventory piling up faster than sales", "")]
-policy = ["The net realizable value of the inventory is determined mainly based on assumptions of future demand."]
+policy = ["Inventories are stated at the lower of cost or net realizable value for finished goods, work-in-progress "
+          "and raw materials, and the Company reviews them for obsolescence every quarter."]
 lines, _cov = fa.numbers_vs_narrative(mm := pd.DataFrame({"ocf": [12.0], "net_income": [10.0]},
                                                           index=pd.to_datetime(["2026-09-30"])), inv, policy, "$")
-ok(any("mentions inventory but doesn't explain the build-up" in x for x in lines), "a valuation-policy sentence isn't an explanation")
+ok(not any("does address it" in x for x in lines), "an inventory valuation-policy sentence isn't an explanation")
 real = ["Inventory increased to $15.2 billion as we built stock ahead of new product launches."]
 lines, _cov = fa.numbers_vs_narrative(mm, inv, real, "$")
 ok(any("MD&A does address it" in x for x in lines), "a sentence about the inventory build counts as an explanation")

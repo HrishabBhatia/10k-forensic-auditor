@@ -22,7 +22,7 @@ def ok(c, msg):
 # --- 1. Python: build the list from a fake SEC file ------------------------------------------------------
 tree = ast.parse(open(os.path.join(ROOT, "app.py")).read())
 want = {"POPULAR_SEARCH", "PRETTY_NAMES", "_NAME_SUFFIXES", "nice_name", "_sec_universe", "ticker_universe",
-        "_UNIVERSE_FAIL"}
+        "_universe_fail"}
 picked = []
 for node in tree.body:
     names = ({t.id for t in node.targets if isinstance(t, ast.Name)} if isinstance(node, ast.Assign)
@@ -65,6 +65,8 @@ def _fake_get(url, ua, timeout=30):
 import time  # noqa: E402
 ns = {"re": re, "time": time, "fx": types.SimpleNamespace(_sec_get=_fake_get)}
 exec(compile(ast.Module(body=picked, type_ignores=[]), "app.py", "exec"), ns)
+_fail_state = ns["_universe_fail"]()
+ns["_universe_fail"] = lambda: _fail_state  # what @st.cache_resource does in the app: one shared dict
 uni = ns["ticker_universe"]("test")
 tick = [t for t, _ in uni]
 ok(tick[0] in ns["PRETTY_NAMES"] and tick.index("TSM") < tick.index("TWN"), "well-known names come first in the list")
