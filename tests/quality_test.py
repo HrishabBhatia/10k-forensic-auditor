@@ -5,6 +5,7 @@ and the filter that keeps accounting-standard boilerplate out of the MD&A eviden
 """
 import os, sys
 
+import numpy as np
 import pandas as pd
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -337,6 +338,27 @@ ok(len(fin_s) == 5 and fin_s["revenue"].iloc[-1] == 275e9 and fin_s.index[-1] ==
    f"income statement dated a day later merges into the same fiscal year ({len(fin_s)} rows)")
 ok(pd.notna(ms_s["revenue"].iloc[-1]) and fx.beneish_m(ms_s) is not None and fx.piotroski_f(ms_s)["out_of"] == 9,
    "so the latest year keeps its revenue, and the M-Score and all nine Piotroski tests can run")
+
+# --- Yahoo's half-filled newest year (Costco, Dec 2026): Total Revenue and diluted shares not in yet --------------
+half = FX.inc.copy()
+half.loc["Operating Revenue"] = half.loc["Total Revenue"]
+half.loc["Total Revenue", half.columns[0]] = np.nan
+half.loc["Diluted Average Shares", half.columns[0]] = np.nan
+bal_sh = FX.bal.copy()
+bal_sh.loc["Ordinary Shares Number"] = [443.3e6, 443.2e6, 443.1e6, 442.8e6, 442.6e6]
+fin_h = fx.build_financials(half, bal_sh, FX.cf)
+ok(fin_h["revenue"].iloc[-1] == 275e9, "a gap in Total Revenue is filled from Operating Revenue when the two agree")
+ok(fin_h["shares"].iloc[-1] == 443.3e6 and fin_h["shares"].iloc[-2] == 443.2e6,
+   "share counts come from one label that reaches the newest year, not a mix of average and period-end counts")
+ms_h = fx.compute_metrics(fin_h)
+pf_h = fx.piotroski_f(ms_h)
+ok(fx.beneish_m(ms_h) is not None and pf_h["out_of"] == 9, f"so the M-Score runs and Piotroski has all 9 tests ({pf_h['out_of']})")
+odd = FX.inc.copy()
+odd.loc["Operating Revenue"] = odd.loc["Total Revenue"] * 0.6      # a different concept (e.g. a bank's)
+odd.loc["Total Revenue", odd.columns[0]] = np.nan
+ok(pd.isna(fx.build_financials(odd, FX.bal, FX.cf)["revenue"].iloc[-1]),
+   "a fallback label that disagrees by more than 2% is never used to fill the gap")
+ok(fx.build_financials(FX.inc, FX.bal, FX.cf)["shares"].iloc[-1] == 444e6, "complete data still uses diluted average shares")
 
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
