@@ -104,13 +104,35 @@ def _row(df: pd.DataFrame | None, key: str) -> pd.Series | None:
     return pd.Series(row.values, index=pd.to_datetime(row.index))
 
 
+# Yahoo fills a new fiscal year in pieces. For weeks after a 10-K, Costco's FY2026 column had "Operating Revenue"
+# but not yet "Total Revenue", and no "Diluted Average Shares", so taking the first label that exists blanked the
+# newest year's revenue and switched off the M-Score and three Piotroski tests.
+SAME_CONCEPT_TOL = 0.02     # a fallback label may fill gaps only if it matches the main one within 2% where both exist
+WHOLE_ROW = {"shares"}      # share counts are never mixed across labels: average diluted vs period-end would fake a buyback
+
+
 def pick(statements: dict[str, pd.DataFrame], metric: str) -> pd.Series | None:
+    cands: list[pd.Series] = []
     for src in SOURCES[metric]:
         for key in LABELS[metric]:
             row = _row(statements.get(src), key)
             if row is not None:
-                return row
-    return None
+                cands.append(row.groupby(level=0).first())
+    if not cands:
+        return None
+    if metric in WHOLE_ROW:
+        # the label that reaches the newest year, then the one with most years, then the preferred one
+        return max(enumerate(cands), key=lambda ic: (ic[1].last_valid_index(), ic[1].notna().sum(), -ic[0]))[1]
+    out = cands[0]
+    for c in cands[1:]:
+        both = out.notna() & c.reindex(out.index).notna()
+        if not both.any() or out.isna().sum() == 0 and not (c.index.difference(out.index)).size:
+            continue
+        a, b = out[both].astype(float), c.reindex(out.index)[both].astype(float)
+        rel = ((b - a).abs() / a.abs().where(a != 0)).median()
+        if pd.notna(rel) and rel <= SAME_CONCEPT_TOL:
+            out = out.combine_first(c)
+    return out
 
 
 def build_financials(income: pd.DataFrame, balance: pd.DataFrame, cashflow: pd.DataFrame) -> pd.DataFrame:
@@ -123,9 +145,9 @@ def build_financials(income: pd.DataFrame, balance: pd.DataFrame, cashflow: pd.D
     if not dates:
         raise ValueError("Yahoo Finance returned no annual statements")
 
-    # Companies on a 52/53-week year can get a different period-end date on each statement (Yahoo dated Costco's
-    # FY2026 income statement apart from its cash flow statement), which split one fiscal year into two half-empty
-    # rows and blanked the latest revenue. Dates within 10 days of each other are one fiscal year, keyed by the latest.
+    # A 52/53-week fiscal year can carry slightly different period-end dates on different statements (Yahoo usually
+    # rounds to the month end, the SEC's XBRL doesn't), which would split one year into two half-empty rows.
+    # Dates within 10 days of each other are one fiscal year, keyed by the latest.
     canon: dict[pd.Timestamp, pd.Timestamp] = {}
     group: list[pd.Timestamp] = []
     for d in sorted(pd.Timestamp(x) for x in dates):
