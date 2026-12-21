@@ -269,6 +269,8 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 .st-key-kpis_fin [data-testid="stMetric"] {background:#F8FAFC; border-style:dashed;}
 /* Reverse-DCF scenario table and the score breakdown tables */
 .muted {color:#667085; font-size:.86rem;}
+.tblwrap {overflow-x:auto; -webkit-overflow-scrolling:touch;} table.cmp {min-width:980px;}
+table.cmp td a {text-decoration:none;}
 ul.events {margin:4px 0 10px 18px; padding:0; font-size:.9rem;} ul.events li {margin:3px 0;}
 table.dcf, table.scoretbl {width:100%; border-collapse:collapse; margin:10px 0 6px; font-size:.92rem;}
 table.dcf th, table.scoretbl th {text-align:left; font-weight:650; color:#475467; border-bottom:1px solid #E4E7EC;

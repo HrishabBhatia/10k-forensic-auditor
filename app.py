@@ -174,7 +174,8 @@ def load_market(ticker: str) -> dict:
     try:
         info = yf.Ticker(ticker).get_info()
         out.update(name=info.get("longName") or info.get("shortName"), sector=info.get("sector"),
-                   industry=info.get("industry"), fin_currency=info.get("financialCurrency"))
+                   industry=info.get("industry"), fin_currency=info.get("financialCurrency"),
+                   industry_key=info.get("industryKey"))
     except Exception:
         pass
     if not out.get("name"):
@@ -415,7 +416,58 @@ def load_insiders(ticker: str) -> dict:
            "sold": num("sales", "Shares"), "sells": num("sales", "Trans"),
            "net": num("net shares purchased (sold)", "Shares"), "held": num("total insider shares held", "Shares"),
            "net_pct": num("% net shares purchased (sold)", "Shares")}
-    return out if pd.notna(out["bought"]) or pd.notna(out["sold"]) else {}
+    active = any(pd.notna(out[k]) and out[k] > 0 for k in ("bought", "sold"))
+    return out if active else {}
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def industry_peers(industry_key: str, exclude: str) -> list[tuple[str, str]]:
+    """The biggest companies in the same Yahoo industry, as suggested rivals for the Compare tab."""
+    try:
+        df = yf.Industry(industry_key).top_companies
+    except Exception:
+        return []
+    if df is None or getattr(df, "empty", True):
+        return []
+    out = []
+    for sym, row in df.iterrows():
+        sym = str(sym).upper().replace(".", "-")
+        if sym != exclude and re.fullmatch(r"[A-Z]{1,5}(-[A-Z])?", sym):
+            out.append((sym, nice_name(str(row.get("name") or sym))))
+    return out[:8]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple) -> dict:
+    """The headline numbers for one company, run through the same pipeline as the main report."""
+    try:
+        d = load_financials(t, src, ua)
+        pm = fx.audit(d["inc"], d["bal"], d["cf"], years=years, capex_basis=basis)
+    except Exception as e:
+        return {"ticker": t, "error": str(e)[:160]}
+    mk = load_market(t)
+    fc, pc = mk.get("fin_currency"), mk.get("price_currency")
+    fl = fx.detect_flags(pm, **dict(th))
+    fin_co = fx.is_financial(pm, mk.get("sector"), mk.get("industry"))
+    lvl, head, _ = fx.verdict(fl, pm)
+    if fin_co:
+        lvl, head = "gray", "Not a fit (financial)"
+    mcap = mk.get("market_cap")
+    mcap_f = (mcap if fc and pc == fc else mcap * mk["fx_to_fin"] if mcap and fc and mk.get("fx_to_fin") else None)
+    v = fx.valuation(pm, mcap_f, mk.get("treasury_10y")) if mcap_f and not fin_co else {}
+    oe = pm["owner_earnings"].dropna()
+    ms = None if fin_co else fx.beneish_m(pm)
+    zs = None if fin_co else fx.altman_z(pm, mcap_f)
+    fs = None if fin_co else fx.piotroski_f(pm)
+    return {
+        "ticker": t, "name": mk.get("name") or d.get("name") or t, "level": lvl, "head": head,
+        "years": f"{fx.fy_labels(pm)[0]}–{fx.fy_labels(pm)[-1]}",
+        "oe_ni": fx.cumulative_oe_ratio(pm), "accruals": pm["accruals_ratio"].iloc[-1],
+        "red": sum(f.level == "red" for f in fl), "amber": sum(f.level == "amber" for f in fl), "checks": len(fl),
+        "m": ms, "z": zs, "f": fs, "oe_yield": v.get("oe_yield") if v else None,
+        "implied": fx.implied_growth(oe.iloc[-1], mcap_f, 0.09) if v and len(oe) else None,
+        "rev_growth": fx.cagr(pm["revenue"]), "financial": fin_co,
+    }
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -903,7 +955,7 @@ with st.container(key="kpis_fin" if financial else "kpis"):
 ZONE_COLOR = {"green": "green", "amber": "orange", "red": "red"}
 mscore = None if financial else fx.beneish_m(m)
 zscore = None if financial else fx.altman_z(m, mcap_fin)
-fscore = fx.piotroski_f(m)
+fscore = None if financial else fx.piotroski_f(m)
 frec = load_filing_events(ticker, sec_ua)
 fflags = fx.filing_record_flags(frec) if frec else []
 insiders = load_insiders(ticker)
@@ -927,8 +979,8 @@ with st.container(key="scores"):
         s3.metric(f"Piotroski F-Score {fx.fy_label(fscore['year'])}", f"{fscore['score']} / {fscore['out_of']}",
                   fscore["label"], delta_color=ZONE_COLOR[fscore["zone"]], delta_arrow="off", help=HELP["fscore"])
     else:
-        s3.metric("Piotroski F-Score", "n/a", "not enough data", delta_color="off", delta_arrow="off",
-                  help=HELP["fscore"])
+        s3.metric("Piotroski F-Score", "n/a", "not meaningful for banks" if financial else "not enough data",
+                  delta_color="off", delta_arrow="off", help=HELP["fscore"])
     if fflags:
         _worst = min(fflags, key=lambda f: {"red": 0, "amber": 1, "green": 2}[f.level])
         _issues = [f for f in fflags if f.level != "green"]
@@ -943,7 +995,7 @@ if insiders:
     _bits = []
     if pd.notna(insiders.get("bought")):
         _n = insiders.get("buys")
-        _bits.append(f"bought {fx.fmt_count(insiders['bought'])} shares"
+        _bits.append(f"acquired {fx.fmt_count(insiders['bought'])} shares"
                      + (f" in {int(_n)} trade{'s' if _n != 1 else ''}" if pd.notna(_n) else ""))
     if pd.notna(insiders.get("sold")):
         _n = insiders.get("sells")
@@ -952,9 +1004,9 @@ if insiders:
     _np = insiders.get("net_pct")
     _net = (f", a net {abs(_np):.1%} {'rise' if _np > 0 else 'cut'} in their holdings"
             if pd.notna(_np) and abs(_np) >= 0.0005 else "")
-    show(f"<div class='note'>👤 <b>Insiders, last 6 months:</b> {html.escape(' and '.join(_bits))}{_net}. Most "
-         "insider selling is pre-planned or for taxes; insiders buying with their own money is the stronger "
-         "signal.</div>")
+    show(f"<div class='note'>👤 <b>Insiders, last 6 months:</b> {html.escape(' and '.join(_bits))}{_net}. "
+         "Acquisitions include stock awards and option exercises, and most selling is pre-planned or for taxes, "
+         "so the open-market buys in the 10-K's Form 4s are the stronger signal.</div>")
 show("<div class='note'>These scores come from published research and don't change the verdict above: they're a "
      "second opinion. The workings are under <b>Scores &amp; filings</b> in the deep dive.</div>")
 
@@ -1041,9 +1093,9 @@ sh2.code(f"{APP_URL}/?ticker={ticker}", language=None)
 
 show(ui.sec("05" if val else "04", "Deep dive"))
 
-tab_a, tab_b, tab_s, tab_c, tab_d = st.tabs([
+tab_a, tab_b, tab_s, tab_p, tab_c, tab_d = st.tabs([
     ":material/account_balance_wallet: Owner earnings", ":material/flag: Red flags",
-    ":material/fact_check: Scores & filings",
+    ":material/fact_check: Scores & filings", ":material/compare_arrows: Compare",
     f":material/plagiarism: {'10-K' if form_hint == 'annual report' else form_hint} analysis", ":material/download: Export",
 ])
 
@@ -1207,7 +1259,9 @@ with tab_s:
              "those scoring 0-1 by a wide margin.</p>"
              f"<table class='scoretbl'><thead><tr><th>Test</th><th>Result</th></tr></thead><tbody>{rows}</tbody></table>")
     else:
-        show("<div class='note'>Not shown: needs at least two years of profit, cash flow, assets and revenue.</div>")
+        show("<div class='note'>Not shown: " + ("gross margin, the current ratio and asset turnover don't mean "
+             "the same thing for a bank, so the tests don't apply." if financial else "needs at least two years of "
+             "profit, cash flow, assets and revenue.") + "</div>")
 
     st.markdown("#### Filing record with the SEC")
     if frec:
@@ -1226,15 +1280,85 @@ with tab_s:
 
     if insiders:
         st.markdown("#### Insider buying and selling (last 6 months)")
-        cells = [("Bought", fx.fmt_count(insiders.get("bought")), insiders.get("buys")),
+        cells = [("Acquired (incl. awards)", fx.fmt_count(insiders.get("bought")), insiders.get("buys")),
                  ("Sold", fx.fmt_count(insiders.get("sold")), insiders.get("sells"))]
         rows = "".join(f"<tr><td>{a}</td><td class='num'>{b} shares</td>"
                        f"<td class='num'>{'' if pd.isna(c) else f'{int(c)} trades'}</td></tr>" for a, b, c in cells)
         _np = insiders.get("net_pct")
         show(f"<table class='scoretbl'><tbody>{rows}</tbody></table>"
              + (f"<p>Net change in insider holdings: <b>{_np:+.1%}</b>.</p>" if pd.notna(_np) else "")
-             + "<div class='note'>From Form 4 filings via Yahoo Finance. Selling is common (taxes, planned sales); "
-               "several insiders buying at once is rarer and more telling.</div>")
+             + "<div class='note'>From Form 4 filings via Yahoo Finance. Acquisitions include stock awards and "
+               "option exercises, not just open-market buys. Selling is common (taxes, planned sales); several "
+               "insiders buying on the open market at once is rarer and more telling.</div>")
+
+# ---------------------------------------------------------------------------
+# Compare: the same audit for up to four rivals, side by side (Simply Wall St / GuruFocus-style peer view)
+# ---------------------------------------------------------------------------
+
+def _zone_cell(x: dict | None, fmt: str) -> str:
+    if not x:
+        return "<span class='muted'>n/a</span>"
+    val = fmt.format(**x) if "{" in fmt else fmt
+    return f"<span class='pill {x['zone']}'>{html.escape(val)}</span>"
+
+
+@st.fragment
+def compare_panel():
+    on_key = f"cmp_on_{ticker}"
+    if not ss.get(on_key):
+        show(f"<div class='lead-in'>Line {html.escape(ticker)} up against its rivals: the same verdict, scores and "
+             "valuation for each, side by side. Peers load only when you ask, so reports stay fast.</div>")
+        if st.button("Compare with rivals", key=f"cmp_go_{ticker}", type="primary", icon=":material/compare_arrows:"):
+            ss[on_key] = True
+            st.rerun(scope="fragment")
+        return
+    sugg = industry_peers(mkt["industry_key"], ticker) if mkt.get("industry_key") else []
+    names = dict(sugg)
+    picked = st.multiselect(
+        "Companies to compare (type any ticker)", [s for s, _ in sugg], default=[s for s, _ in sugg][:3],
+        max_selections=4, accept_new_options=True, key=f"cmp_peers_{ticker}",
+        format_func=lambda s: f"{s} · {names[s]}" if s in names else s,
+        help="Suggestions are the biggest companies in the same Yahoo industry.")
+    picked = [clean_ticker(p) for p in picked if clean_ticker(p) and clean_ticker(p) != ticker][:4]
+    th = tuple(sorted(thresholds.items()))
+    rows = [peer_summary(ticker, cfg["src_key"], sec_ua, years, capex_basis, th)]
+    with st.spinner("Auditing the rivals…"):
+        rows += [peer_summary(p, cfg["src_key"], sec_ua, years, capex_basis, th) for p in picked]
+    head = ("<tr><th>Company</th><th>Verdict</th><th>Owner earnings / NI</th><th>Accruals</th><th>Red / amber</th>"
+            "<th>Beneish M</th><th>Altman Z</th><th>Piotroski F</th><th>Owner-earnings yield</th>"
+            "<th>Price implies</th><th>Revenue growth</th></tr>")
+    body = ""
+    for r in rows:
+        link = f"<a href='{APP_URL}/?ticker={r['ticker']}' target='_top'><b>{r['ticker']}</b></a>"
+        if r.get("error"):
+            body += (f"<tr><td>{link}</td><td colspan='10'><span class='muted'>Couldn't audit: "
+                     f"{html.escape(r['error'][:90])}</span></td></tr>")
+            continue
+        here = " <span class='pill gray'>this report</span>" if r["ticker"] == ticker else ""
+
+        def pct(v, signed=False, suffix=""):
+            if v is None or pd.isna(v):
+                return "n/a"
+            return (f"{v:+.1%}" if signed else f"{v:.1%}" if abs(v) < 0.1 else f"{v:.0%}") + suffix
+        name_txt = html.escape(str(r["name"]))[:40]
+        body += (
+            f"<tr><td>{link}{here}<br><span class='muted'>{name_txt} · {r['years']}</span></td>"
+            f"<td><span class='pill {r['level']}'>{html.escape(r['head'])}</span></td>"
+            f"<td class='num'>{pct(r['oe_ni'])}</td><td class='num'>{pct(r['accruals'])}</td>"
+            f"<td class='num'>{r['red']} / {r['amber']}</td>"
+            f"<td>{_zone_cell(r['m'], '{score:.2f}')}</td><td>{_zone_cell(r['z'], '{score:.2f}')}</td>"
+            f"<td>{_zone_cell(r['f'], '{score} / {out_of}')}</td>"
+            f"<td class='num'>{pct(r['oe_yield'])}</td>"
+            f"<td class='num'>{pct(r['implied'], True, ' a yr')}</td>"
+            f"<td class='num'>{pct(r['rev_growth'], True, ' a yr')}</td></tr>")
+    show(f"<div class='tblwrap'><table class='scoretbl cmp'><thead>{head}</thead><tbody>{body}</tbody></table></div>"
+         "<div class='note'>Each company runs through the same tests and thresholds as this report. 'Price implies' is "
+         "the yearly owner-earnings growth today's price needs at a 9% required return (see the reverse DCF). "
+         "Click a ticker to open its full audit.</div>")
+
+
+with tab_p:
+    compare_panel()
 
 # ---------------------------------------------------------------------------
 # Module C: 10-K cross-examiner

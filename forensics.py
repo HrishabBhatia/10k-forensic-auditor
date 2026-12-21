@@ -709,8 +709,12 @@ def filing_record_flags(rec: dict) -> list[Flag]:
                         "A Form NT means the company couldn't finish a 10-K or 10-Q on time, often because the "
                         "books or the audit weren't ready. Recurring reports are routine, so missing one is a red flag."))
     if by["auditor"]:
-        out.append(Flag("red" if len(by["auditor"]) >= 2 else "amber", "Filing record",
-                        f"Changed auditor {len(by['auditor'])}× since {since}",
+        # One switch usually takes two 8-Ks (the old auditor leaving, the new one appointed), so filings within
+        # 90 days of each other count as a single change.
+        dates = sorted(pd.Timestamp(e["date"]) for e in by["auditor"])
+        changes = 1 + sum(1 for a, b in zip(dates, dates[1:]) if (b - a).days > 90)
+        out.append(Flag("red" if changes >= 2 else "amber", "Filing record",
+                        f"Changed auditor {changes}× since {since}",
                         "Auditor changes (8-K Item 4.01) are often routine, but roughly 3 in 10 restating companies "
                         "changed auditor the year before. Read the 8-K for disagreements."))
     if len(by["amend"]) >= 2:
