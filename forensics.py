@@ -123,10 +123,27 @@ def build_financials(income: pd.DataFrame, balance: pd.DataFrame, cashflow: pd.D
     if not dates:
         raise ValueError("Yahoo Finance returned no annual statements")
 
-    fin = pd.DataFrame(index=pd.DatetimeIndex(sorted(dates), name="period_end"))
+    # Companies on a 52/53-week year can get a different period-end date on each statement (Yahoo dated Costco's
+    # FY2026 income statement apart from its cash flow statement), which split one fiscal year into two half-empty
+    # rows and blanked the latest revenue. Dates within 10 days of each other are one fiscal year, keyed by the latest.
+    canon: dict[pd.Timestamp, pd.Timestamp] = {}
+    group: list[pd.Timestamp] = []
+    for d in sorted(pd.Timestamp(x) for x in dates):
+        if group and (d - group[0]).days > 10:
+            canon.update({g: group[-1] for g in group})
+            group = []
+        group.append(d)
+    canon.update({g: group[-1] for g in group})
+
+    fin = pd.DataFrame(index=pd.DatetimeIndex(sorted(set(canon.values())), name="period_end"))
     for metric in LABELS:
         row = pick(statements, metric)
-        fin[metric] = row.reindex(fin.index) if row is not None else np.nan
+        if row is None:
+            fin[metric] = np.nan
+            continue
+        row = row.copy()
+        row.index = [canon.get(pd.Timestamp(i), pd.Timestamp(i)) for i in row.index]
+        fin[metric] = row.groupby(level=0).first().reindex(fin.index)
 
     if fin["change_wc"].isna().all():
         # Fallback: operating working capital from the balance sheet.
