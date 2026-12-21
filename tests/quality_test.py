@@ -328,5 +328,15 @@ md = fx.scores_markdown(ms, zs, fs, one_amend)
 ok(md.startswith("\n## Second opinion") and "Beneish M-Score (FY2025): -2.57" in md and "failed: current ratio improved; "
    "asset turnover improved" in md, "report section lists each score and the failed Piotroski tests")
 
+# --- statements dated a day apart are one fiscal year (52/53-week years, e.g. Costco) -------------------------------
+shifted = FX.inc.copy()
+shifted.columns = [c + pd.Timedelta(days=1) if i == 0 else c for i, c in enumerate(shifted.columns)]
+fin_s = fx.build_financials(shifted, FX.bal, FX.cf)
+ms_s = fx.audit(shifted, FX.bal, FX.cf)
+ok(len(fin_s) == 5 and fin_s["revenue"].iloc[-1] == 275e9 and fin_s.index[-1] == pd.Timestamp("2025-09-01"),
+   f"income statement dated a day later merges into the same fiscal year ({len(fin_s)} rows)")
+ok(pd.notna(ms_s["revenue"].iloc[-1]) and fx.beneish_m(ms_s) is not None and fx.piotroski_f(ms_s)["out_of"] == 9,
+   "so the latest year keeps its revenue, and the M-Score and all nine Piotroski tests can run")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
