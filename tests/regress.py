@@ -135,5 +135,27 @@ fr = {x.label: x for x in at.metric}.get("Filing record (5 yrs)")
 ok(fr is not None and fr.value == "2 issues" and "Restated" in str(fr.delta), f"BAD: filing record shows the restatement ({fr and fr.value})")
 ok("NT 10-K" in text(at), "BAD: the late-filing notice is listed with its form")
 
+# --- round 4: Compare tab, banks, insider wording ------------------------------------------------------------------
+at = fresh("COST")
+ok("acquired 12K shares in 3 trades" in text(at) and "stock awards" in text(at),
+   "insider line says 'acquired' and explains that awards count")
+go = [b for b in at.button if b.key == "cmp_go_COST"]
+ok(bool(go) and not any(b.key and b.key.startswith("cmp_peers") for b in at.multiselect),
+   "Compare tab loads nothing until asked (reports stay fast)")
+go[0].click().run()
+msel = [x for x in at.multiselect if x.key == "cmp_peers_COST"]
+ok(not at.exception and bool(msel) and msel[0].value == ["WMT", "TGT", "BJ"],
+   f"Compare suggests the industry's biggest rivals, minus the company itself ({msel and msel[0].value})")
+blob = text(at)
+ok("this report" in blob and "?ticker=WMT" in blob and "?ticker=BJ" in blob and "Price implies" in blob,
+   "comparison table has a row per company, linked to its own audit")
+msel[0].set_value(["WMT", "ZZZZ"]).run()
+ok(not at.exception and "Couldn't audit" in text(at) and "?ticker=ZZZZ" in text(at),
+   "a peer that can't be audited gets a row saying so instead of breaking the table")
+
+at = fresh("BANK")
+pf = next((x for x in at.metric if x.label.startswith("Piotroski")), None)
+ok(pf is not None and pf.value == "n/a" and "banks" in str(pf.delta), "banks: Piotroski shown as not meaningful")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall checks passed")
 sys.exit(1 if FAILS else 0)

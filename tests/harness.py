@@ -20,7 +20,8 @@ class T:
     def get_info(s):
         if s.t == "FORN": raise RuntimeError("Yahoo profile blocked")  # foreign filer, currency unknown to Yahoo
         if s.t == "BANK": return {"longName": "Big Bank Corp", "financialCurrency": "USD", "sector": "Financial Services", "industry": "Banks - Diversified"}
-        return {"longName": "Test Wholesale Corp", "financialCurrency": "USD", "sector": "Consumer Defensive", "industry": "Discount Stores"}
+        return {"longName": "Test Wholesale Corp", "financialCurrency": "USD", "sector": "Consumer Defensive", "industry": "Discount Stores",
+                "industryKey": "discount-stores"}
     @property
     def insider_purchases(s):
         import pandas as pd
@@ -39,6 +40,15 @@ class T:
     def fast_info(s): return types.SimpleNamespace(last_price=4.2 if s.t=="^TNX" else 0.92 if s.t.endswith("=X") else 970.5, market_cap=430e9, currency="USD",
                                                        regular_market_previous_close=955.0, previous_close=900.0)
 fake_yf.Ticker = T
+class Industry:  # Yahoo's top companies per industry, for the Compare tab's suggestions
+    def __init__(s, key): s.key = key
+    @property
+    def top_companies(s):
+        import pandas as pd
+        return pd.DataFrame({"name": ["Walmart Inc.", "Costco Wholesale Corp", "Target Corp", "BJ's Wholesale Club",
+                                      "ZZZZ Holdings"], "rating": [None] * 5, "market weight": [0.5, 0.3, 0.1, 0.05, 0.01]},
+                            index=pd.Index(["WMT", "COST", "TGT", "BJ", "ZZZZ"], name="symbol"))
+fake_yf.Industry = Industry
 def _download(tickers, **kw):
     import numpy as np, pandas as pd
     idx = pd.bdate_range(end="2026-12-16", periods=22)

@@ -315,6 +315,10 @@ old_d, new_d = "2022-05-01", pd.Timestamp.today().strftime("%Y-%m-%d")
 lv = {f.title.split(" ")[0]: f.level for f in fx.filing_record_flags(
     {"since": "2021-12-21", "events": [ev("restate", old_d), ev("late", new_d), ev("auditor", old_d)]})}
 ok(lv == {"Restated": "red", "Filed": "red", "Changed": "amber"}, f"restatement red, recent late filing red, one auditor change amber: {lv}")
+smci = fx.filing_record_flags({"since": "2021-12-21", "events": [
+    ev("auditor", "2023-03-15"), ev("auditor", "2024-10-30"), ev("auditor", "2024-11-18")]})
+ok(smci[0].title == "Changed auditor 2× since 2021" and smci[0].level == "red",
+   f"old auditor leaving + new one appointed (two 8-Ks, 19 days apart) count as one change: {smci[0].title}")
 ok([f.level for f in fx.filing_record_flags({"since": "2021-12-21", "events": [ev("late", old_d)]})] == ["amber"],
    "a late filing more than two years ago is amber")
 one_amend = fx.filing_record_flags({"since": "2021-12-21", "events": [ev("amend", old_d)]})
