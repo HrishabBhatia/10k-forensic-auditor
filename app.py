@@ -86,6 +86,16 @@ C = {
     "red": "#DC3545", "amber": "#D97706", "green": "#0F9F6E",
 }
 HELP = {
+    "mscore": "Beneish (1999): eight ratios that were higher, on average, at companies later caught manipulating "
+              "earnings. Above −1.78 is the 'likely manipulator' zone in his study; below −2.22 is clearly unlikely. "
+              "A statistical screen, not proof.",
+    "zscore": "Altman (1968): working capital, retained earnings, operating profit, market value and sales, each "
+              "against assets or debt. Below 1.81 = distress zone (bankruptcy risk within two years in his sample), "
+              "above 2.99 = safe. Built on manufacturers, so asset-light firms tend to score high.",
+    "fscore": "Piotroski (2000): nine pass/fail tests on profitability, debt and liquidity, and efficiency, this "
+              "year against last. 7-9 is strong, 0-3 weak.",
+    "filing": "From the SEC's own records for the last five years: restatements (8-K Item 4.02), late-filing notices "
+              "(Form NT), auditor changes (8-K Item 4.01) and amended annual reports.",
     "oe": "Net income + depreciation & amortization − CapEx − increase in working capital. "
           "The cash an owner could take out each year without hurting the business (Buffett, 1986).",
     "oe_ni": "Owner earnings divided by reported net income, added up over the period. "
@@ -372,6 +382,40 @@ def fund_holdings(ticker: str) -> list[tuple[str, str]]:
         if re.fullmatch(r"[A-Z]{1,5}(-[A-Z])?", sym):
             out.append((sym, nice_name(str(row.get("Name") or sym))))
     return out[:6]
+
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def load_filing_events(ticker: str, ua: str) -> dict:
+    """Late filings, restatements, auditor changes and amended annual reports from the SEC's submissions feed."""
+    try:
+        return fx.sec_filing_events(ticker, ua)
+    except Exception:
+        return {}
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def load_insiders(ticker: str) -> dict:
+    """Yahoo's six-month summary of insider buying and selling (taken from Form 4 filings)."""
+    try:
+        df = yf.Ticker(ticker).insider_purchases
+    except Exception:
+        return {}
+    if df is None or getattr(df, "empty", True) or len(df.columns) < 2:
+        return {}
+    lab = df.columns[0]
+    rows = {str(r[lab]).strip().lower(): r for _, r in df.iterrows()}
+
+    def num(row_key: str, col: str) -> float:
+        r = rows.get(row_key)
+        try:
+            return float(r[col]) if r is not None and col in r.index else float("nan")
+        except (TypeError, ValueError):
+            return float("nan")
+    out = {"bought": num("purchases", "Shares"), "buys": num("purchases", "Trans"),
+           "sold": num("sales", "Shares"), "sells": num("sales", "Trans"),
+           "net": num("net shares purchased (sold)", "Shares"), "held": num("total insider shares held", "Shares"),
+           "net_pct": num("% net shares purchased (sold)", "Shares")}
+    return out if pd.notna(out["bought"]) or pd.notna(out["sold"]) else {}
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -853,6 +897,68 @@ with st.container(key="kpis_fin" if financial else "kpis"):
 
 
 
+# ---------------------------------------------------------------------------
+# Second opinion: the classic scores GuruFocus and Stockopedia show, plus an Audit Analytics-style filing record
+# ---------------------------------------------------------------------------
+ZONE_COLOR = {"green": "green", "amber": "orange", "red": "red"}
+mscore = None if financial else fx.beneish_m(m)
+zscore = None if financial else fx.altman_z(m, mcap_fin)
+fscore = fx.piotroski_f(m)
+frec = load_filing_events(ticker, sec_ua)
+fflags = fx.filing_record_flags(frec) if frec else []
+insiders = load_insiders(ticker)
+
+show(ui.sec("03", "Second opinion: classic forensic scores"))
+with st.container(key="scores"):
+    s1, s2, s3, s4 = st.columns(4)
+    if mscore:
+        s1.metric(f"Beneish M-Score {fx.fy_label(mscore['year'])}", f"{mscore['score']:.2f}", mscore["label"],
+                  delta_color=ZONE_COLOR[mscore["zone"]], delta_arrow="off", help=HELP["mscore"])
+    else:
+        s1.metric("Beneish M-Score", "n/a", "not meaningful for banks" if financial else "not enough data",
+                  delta_color="off", delta_arrow="off", help=HELP["mscore"])
+    if zscore:
+        s2.metric(f"Altman Z-Score {fx.fy_label(zscore['year'])}", f"{zscore['score']:.2f}", zscore["label"],
+                  delta_color=ZONE_COLOR[zscore["zone"]], delta_arrow="off", help=HELP["zscore"])
+    else:
+        s2.metric("Altman Z-Score", "n/a", "not meaningful for banks" if financial else
+                  "needs market cap and balance sheet", delta_color="off", delta_arrow="off", help=HELP["zscore"])
+    if fscore:
+        s3.metric(f"Piotroski F-Score {fx.fy_label(fscore['year'])}", f"{fscore['score']} / {fscore['out_of']}",
+                  fscore["label"], delta_color=ZONE_COLOR[fscore["zone"]], delta_arrow="off", help=HELP["fscore"])
+    else:
+        s3.metric("Piotroski F-Score", "n/a", "not enough data", delta_color="off", delta_arrow="off",
+                  help=HELP["fscore"])
+    if fflags:
+        _worst = min(fflags, key=lambda f: {"red": 0, "amber": 1, "green": 2}[f.level])
+        _issues = [f for f in fflags if f.level != "green"]
+        s4.metric("Filing record (5 yrs)",
+                  "Clean" if not _issues else f"{len(_issues)} issue{'s' if len(_issues) > 1 else ''}",
+                  f"since {frec['since'][:4]}" if not _issues else _worst.title,
+                  delta_color=ZONE_COLOR[_worst.level], delta_arrow="off", help=HELP["filing"])
+    else:
+        s4.metric("Filing record (5 yrs)", "n/a", "not an SEC filer", delta_color="off", delta_arrow="off",
+                  help=HELP["filing"])
+if insiders:
+    _bits = []
+    if pd.notna(insiders.get("bought")):
+        _n = insiders.get("buys")
+        _bits.append(f"bought {fx.fmt_count(insiders['bought'])} shares"
+                     + (f" in {int(_n)} trade{'s' if _n != 1 else ''}" if pd.notna(_n) else ""))
+    if pd.notna(insiders.get("sold")):
+        _n = insiders.get("sells")
+        _bits.append(f"sold {fx.fmt_count(insiders['sold'])}"
+                     + (f" in {int(_n)} trade{'s' if _n != 1 else ''}" if pd.notna(_n) else ""))
+    _np = insiders.get("net_pct")
+    _net = (f", a net {abs(_np):.1%} {'rise' if _np > 0 else 'cut'} in their holdings"
+            if pd.notna(_np) and abs(_np) >= 0.0005 else "")
+    show(f"<div class='note'>👤 <b>Insiders, last 6 months:</b> {html.escape(' and '.join(_bits))}{_net}. Most "
+         "insider selling is pre-planned or for taxes; insiders buying with their own money is the stronger "
+         "signal.</div>")
+show("<div class='note'>These scores come from published research and don't change the verdict above: they're a "
+     "second opinion. The workings are under <b>Scores &amp; filings</b> in the deep dive.</div>")
+
+
 @st.fragment(run_every=60 if us_market_open() else None)
 def valuation_row():
     price, cap, _q = live_price_and_cap()
@@ -873,9 +979,58 @@ def valuation_row():
               f"FCF yield {fx.fmt_pct(v['fcf_yield'])}", delta_color="off", delta_arrow="off", help=HELP["poe"])
 
 
+@st.fragment
+def priced_in():
+    """Reverse DCF in the style of Alpha Spread and Expectations Investing, run on owner earnings instead of
+    analyst forecasts, plus a worst / your / best fair-value range."""
+    oe_series = m["owner_earnings"].dropna()
+    c1, c2, c3 = st.columns([1.15, 1, 1.25])
+    start = c1.radio("Start from", ["Latest year", "3-year average"], horizontal=True, key="dcf_start",
+                     help="The owner earnings to grow from. The average smooths out a lumpy year.")
+    disc = c2.slider("Required return", 6.0, 14.0, 9.0, 0.5, format="%.1f%%", key="dcf_r",
+                     help="The yearly return you want. 8-10% is typical for a large, steady company.") / 100
+    hist = fx.cagr(m["revenue"])
+    base_g = min(max(hist if hist is not None else 0.05, -0.05), 0.25)
+    your_g = c3.slider("Your growth guess (next 10 years)", -10.0, 30.0, round(base_g * 100, 1), 0.5,
+                       format="%.1f%%", key=f"dcf_g_{ticker}",
+                       help="Starts at the company's past revenue growth. After year 10 it grows 2.5% a year.") / 100
+    oe0 = oe_series.iloc[-1] if start == "Latest year" else oe_series.tail(3).mean()
+    if pd.isna(oe0) or oe0 <= 0 or not mcap_fin:
+        show("<div class='note'>Owner earnings are negative, so there's no cash stream to discount yet. Today's "
+             "price is a bet that the business turns cash-positive.</div>")
+        return
+    g_imp = fx.implied_growth(oe0, mcap_fin, disc)
+    if g_imp is not None:
+        imp_txt = f"<b>{g_imp:+.1%} a year</b> for the next 10 years"
+    elif fx.dcf_value(oe0, 1.0, disc) < mcap_fin:
+        imp_txt = "<b>more than 100% a year</b>, which no business sustains for a decade"
+    else:
+        imp_txt = "<b>shrink by more than half every year</b>, so the price looks very low for these earnings"
+    past = (f" For comparison, revenue grew {hist:+.1%} a year over the last {len(m)} years."
+            if hist is not None else "")
+    show(f"<div class='plain'><div><b>What the price assumes.</b> At a {disc * 100:.1f}% required return, today's "
+         f"market value of {fx.fmt_money(mcap_fin, cur)} only makes sense if owner earnings grow {imp_txt}, then "
+         f"2.5% a year after that.{past}</div></div>")
+    price_now = mkt.get("price")
+    body = ""
+    for name, g in (("Worst case", your_g - 0.05), ("Your case", your_g), ("Best case", your_g + 0.05)):
+        v = fx.dcf_value(oe0, g, disc)
+        up = v / mcap_fin - 1
+        per_share = f"{fx.currency_prefix(price_ccy)}{price_now * (1 + up):,.2f}" if price_now else "n/a"
+        body += (f"<tr><td>{name}</td><td class='num'>{g:+.1%} a year</td><td class='num'>{fx.fmt_money(v, cur)}</td>"
+                 f"<td class='num'>{per_share}</td><td class='num'><span class='pill {'green' if up >= 0 else 'red'}'>"
+                 f"{up:+.0%}</span></td></tr>")
+    show("<table class='dcf'><thead><tr><th>Scenario</th><th>Owner-earnings growth</th><th>Business worth</th>"
+         "<th>Per share</th><th>vs today</th></tr></thead><tbody>" + body + "</tbody></table>"
+         "<div class='note'>A two-stage discounted cash flow on owner earnings, not analyst forecasts. Small changes "
+         "to the inputs move the answer a lot, so treat it as a range, not a price target.</div>")
+
+
 if val:
-    show(ui.sec("03", "Valuation at today's price"))
+    show(ui.sec("04", "Valuation at today's price"))
     valuation_row()
+    with st.expander("What's priced in? Reverse DCF and a fair-value range", icon=":material/calculate:"):
+        priced_in()
 
 for n in notes:
     show(f"<div class='note'>⚠ {html.escape(n)}</div>")
@@ -884,10 +1039,11 @@ sh1, sh2 = st.columns([1, 3.2], vertical_alignment="center")
 sh1.markdown("<div class='note' style='font-weight:650'>🔗 Share this audit</div>", unsafe_allow_html=True)
 sh2.code(f"{APP_URL}/?ticker={ticker}", language=None)
 
-show(ui.sec("04" if val else "03", "Deep dive"))
+show(ui.sec("05" if val else "04", "Deep dive"))
 
-tab_a, tab_b, tab_c, tab_d = st.tabs([
+tab_a, tab_b, tab_s, tab_c, tab_d = st.tabs([
     ":material/account_balance_wallet: Owner earnings", ":material/flag: Red flags",
+    ":material/fact_check: Scores & filings",
     f":material/plagiarism: {'10-K' if form_hint == 'annual report' else form_hint} analysis", ":material/download: Export",
 ])
 
@@ -990,6 +1146,95 @@ with tab_b:
 
     with st.expander("Full metrics table (screen-reader friendly view of every chart)"):
         st.dataframe(fx.metrics_table(m, cur), width="stretch")
+
+# ---------------------------------------------------------------------------
+# Scores & filings: the workings behind the second-opinion row
+# ---------------------------------------------------------------------------
+
+def _pill(zone: str, text: str) -> str:
+    return f"<span class='pill {zone}'>{html.escape(text)}</span>"
+
+
+with tab_s:
+    show("<div class='lead-in'>Three scoring models from academic research that sites like GuruFocus, "
+         "Stockopedia and Stock Rover show side by side, plus the company's filing record with the SEC. Each is a "
+         "screen, not a conclusion: a bad score is a reason to read the 10-K closely, not proof of anything.</div>")
+
+    st.markdown("#### Beneish M-Score: was profit dressed up?")
+    if mscore:
+        rows = "".join(
+            f"<tr><td><b>{k}</b> · {fx.BENEISH_LABEL[k][0]}<br><span class='muted'>{fx.BENEISH_LABEL[k][1]}</span></td>"
+            f"<td class='num'>{v:.3f}{' (no data, set to 1)' if k in mscore['imputed'] else ''}</td>"
+            f"<td class='num'>{fx.BENEISH_W[k]:+.3f}</td><td class='num'>{fx.BENEISH_W[k] * v:+.3f}</td></tr>"
+            for k, v in mscore["parts"].items())
+        show(f"<p>{fx.fy_label(mscore['year'])} against the year before: <b>{mscore['score']:.2f}</b> "
+             f"{_pill(mscore['zone'], mscore['label'])}. Beneish's cut-off is −1.78: above it, a company looked more "
+             "like the manipulators in his sample than the honest reporters. Most healthy companies sit between "
+             "−3 and −2.2.</p>"
+             "<table class='scoretbl'><thead><tr><th>Input</th><th>Value</th><th>Weight</th><th>Adds</th></tr></thead>"
+             f"<tbody>{rows}<tr><td><b>Constant</b></td><td></td><td></td><td class='num'>−4.840</td></tr></tbody>"
+             "</table>")
+    else:
+        show("<div class='note'>Not shown: " + ("Beneish built the model on industrial companies; it doesn't fit a "
+             "bank's balance sheet." if financial else "needs at least two years of receivables, sales, total "
+             "assets and operating cash flow.") + "</div>")
+
+    st.markdown("#### Altman Z-Score: how close to financial distress?")
+    if zscore:
+        names = {"X1": ("Working capital / total assets", 1.2), "X2": ("Retained earnings / total assets", 1.4),
+                 "X3": ("Operating profit (EBIT) / total assets", 3.3), "X4": ("Market value / total liabilities", 0.6),
+                 "X5": ("Sales / total assets", 1.0)}
+        rows = "".join(f"<tr><td>{names[k][0]}{' (no data, set to 0)' if k in zscore['missing'] else ''}</td>"
+                       f"<td class='num'>{v:.3f}</td><td class='num'>×{names[k][1]}</td>"
+                       f"<td class='num'>{names[k][1] * v:+.3f}</td></tr>" for k, v in zscore["parts"].items())
+        show(f"<p>{fx.fy_label(zscore['year'])}: <b>{zscore['score']:.2f}</b> {_pill(zscore['zone'], zscore['label'])}. "
+             "Above 2.99 is safe and below 1.81 is the distress zone, where most of Altman's bankrupt companies sat "
+             "two years before failing. Asset-light businesses (software, services) score high almost by default, "
+             "so the model says most about capital-heavy companies.</p>"
+             "<table class='scoretbl'><thead><tr><th>Ratio</th><th>Value</th><th>Weight</th><th>Adds</th></tr></thead>"
+             f"<tbody>{rows}</tbody></table>")
+    else:
+        show("<div class='note'>Not shown: " + ("the model doesn't fit banks, insurers or REITs." if financial else
+             "needs a market cap plus total liabilities and operating profit on the balance sheet.") + "</div>")
+
+    st.markdown("#### Piotroski F-Score: is the business getting stronger?")
+    if fscore:
+        rows = "".join(
+            f"<tr><td>{name}</td><td>{_pill('gray', 'no data') if ok is None else _pill('green', 'Pass') if ok else _pill('red', 'Fail')}</td></tr>"
+            for name, ok in fscore["tests"])
+        show(f"<p>{fx.fy_label(fscore['year'])} against the year before: <b>{fscore['score']} of {fscore['out_of']}</b> "
+             f"{_pill(fscore['zone'], fscore['label'])}. Piotroski found that cheap stocks scoring 8-9 went on to beat "
+             "those scoring 0-1 by a wide margin.</p>"
+             f"<table class='scoretbl'><thead><tr><th>Test</th><th>Result</th></tr></thead><tbody>{rows}</tbody></table>")
+    else:
+        show("<div class='note'>Not shown: needs at least two years of profit, cash flow, assets and revenue.</div>")
+
+    st.markdown("#### Filing record with the SEC")
+    if frec:
+        for f in fflags:
+            show(f"<p>{_pill(f.level, {'green': 'Clean', 'amber': 'Watch', 'red': 'Red flag'}[f.level])} "
+                 f"<b>{html.escape(f.title)}</b><br><span class='muted'>{html.escape(f.detail)}</span></p>")
+        if frec["events"]:
+            items = "".join(f"<li>{e['date']}: <a href='{e['url']}' target='_blank' rel='noopener'>{e['form']}</a> · "
+                            f"{fx.FILING_EVENT_TEXT[e['kind']]}</li>" for e in frec["events"][:12])
+            show(f"<ul class='events'>{items}</ul>")
+        if not frec.get("files_8k", True):
+            show("<div class='note'>Foreign companies file 6-Ks instead of 8-Ks, so auditor changes and restatement "
+                 "notices aren't tagged the same way; only late filings and amended annual reports are checked.</div>")
+    else:
+        show("<div class='note'>Not shown: this company doesn't file with the SEC (or the SEC didn't answer).</div>")
+
+    if insiders:
+        st.markdown("#### Insider buying and selling (last 6 months)")
+        cells = [("Bought", fx.fmt_count(insiders.get("bought")), insiders.get("buys")),
+                 ("Sold", fx.fmt_count(insiders.get("sold")), insiders.get("sells"))]
+        rows = "".join(f"<tr><td>{a}</td><td class='num'>{b} shares</td>"
+                       f"<td class='num'>{'' if pd.isna(c) else f'{int(c)} trades'}</td></tr>" for a, b, c in cells)
+        _np = insiders.get("net_pct")
+        show(f"<table class='scoretbl'><tbody>{rows}</tbody></table>"
+             + (f"<p>Net change in insider holdings: <b>{_np:+.1%}</b>.</p>" if pd.notna(_np) else "")
+             + "<div class='note'>From Form 4 filings via Yahoo Finance. Selling is common (taxes, planned sales); "
+               "several insiders buying at once is rarer and more telling.</div>")
 
 # ---------------------------------------------------------------------------
 # Module C: 10-K cross-examiner
@@ -1104,6 +1349,8 @@ with tab_d:
     memo_state = exp if exp.get("ticker") == ticker else {}
     report = fx.build_report(ticker, company, m, flags, memo_state.get("text"), memo_state.get("note"),
                              cur, thresholds, data["source"], val, financial)
+    report = report.replace("\n## 10-K cross-examination",
+                            fx.scores_markdown(mscore, zscore, fscore, fflags) + "\n## 10-K cross-examination", 1)
     with st.container(horizontal=True, gap="small"):
         st.download_button("Download report (.md)", report, file_name=f"{ticker}_forensic_audit.md",
                            mime="text/markdown", type="primary", icon=":material/download:")

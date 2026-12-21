@@ -13,9 +13,10 @@ This app answers that in two passes. First it runs hard accounting tests on up t
 | Module | What you get |
 |---|---|
 | Plain-English summary | A jargon-free paragraph that says what the numbers mean, generated from the data (no AI call needed) |
-| Verdict + valuation | One-line verdict (cash-backed / mixed / concerns), live share price, market cap, owner-earnings yield vs the 10-year Treasury, and price / owner earnings |
+| Verdict + valuation | One-line verdict (cash-backed / mixed / concerns), live share price, market cap, owner-earnings yield vs the 10-year Treasury, price / owner earnings, and a reverse DCF that says what growth the price assumes, with a worst / your / best fair-value range |
+| Second opinion | The Beneish M-Score (earnings manipulation), Altman Z-Score (distress) and Piotroski F-Score (financial strength) with every input shown, the company's SEC filing record (restatements, late filings, auditor changes, amended 10-Ks) and six months of insider buying and selling |
 | A · Owner Earnings | Buffett's owner earnings vs GAAP net income for 4 fiscal years, or up to 10 with one click (the SEC's as-filed data), a waterfall bridging the two for the latest year, and operating cash flow overlaid |
-| B · Red-Flag Dashboard | Automated pass / watch / red-flag badges for accruals, cash divergence, receivables and inventory bloat, CapEx intensity and owner-earnings conversion, with charts for each |
+| B · Red-Flag Dashboard | Automated pass / watch / red-flag badges for accruals, cash divergence, receivables and inventory bloat, CapEx intensity, stock comp, share-count dilution and owner-earnings conversion, with charts for each |
 | C · 10-K Cross-Examiner | Pulls the latest 10-K, or the 20-F a foreign company files, from SEC EDGAR (or takes a PDF upload or pasted text), isolates the risk factors and MD&A, and writes a four-part memo **for free, with no API key**: numbers vs narrative, footnote risks, a moat verdict and a 1–10 management candor score, all backed by verbatim quotes. Claude can optionally write the memo instead if you have a key |
 | D · Export | One-click `.md` / `.txt` research memo with the numbers, flags and filing review, plus a `.csv` of every yearly number for Excel or Google Sheets |
 
@@ -93,6 +94,22 @@ Owner earnings, accruals and cash divergence answer the main question: is report
 
 The summary under the verdict names the tests that failed, so it never contradicts the cards below it.
 
+### Second opinion: three classic scores and the filing record
+
+Sites like GuruFocus, Stockopedia and Stock Rover show these three models side by side. They come from published research, so the app computes them from the same statements and shows every input. They don't change the verdict.
+
+| Score | What it asks | Zones |
+|---|---|---|
+| Beneish M-Score (1999) | Do eight ratios (receivables vs sales, margins, asset quality, sales growth, depreciation, SG&A, accruals, leverage) look like the companies later caught manipulating earnings? | Above −1.78 likely manipulator, −2.22 to −1.78 grey, below −2.22 unlikely. An input with no data is set to 1 (neutral) and listed |
+| Altman Z-Score (1968) | How close is the company to financial distress? 1.2 WC/TA + 1.4 RE/TA + 3.3 EBIT/TA + 0.6 market value/liabilities + 1.0 sales/TA | Below 1.81 distress, 1.81-2.99 grey, above 2.99 safe. Not shown for banks |
+| Piotroski F-Score (2000) | Is the business getting stronger? Nine pass/fail tests: profitability, cash flow, accruals, leverage, liquidity, dilution, margin and asset turnover | 7-9 strong, 4-6 average, 0-3 weak; tests without data are skipped and the score says out of how many |
+
+The **filing record** reads the SEC's free submissions feed for the last five years, the way Audit Analytics' paid red-flag feed does: non-reliance notices (8-K Item 4.02, a restatement) and recent late-filing notices (Form NT) are red, auditor changes (8-K Item 4.01) amber, and a single amended 10-K counts as routine. **Insider activity** is Yahoo's six-month summary of Form 4 buying and selling.
+
+### What's priced in (reverse DCF)
+
+Instead of guessing a fair value, the app first asks what growth today's market value already assumes: a two-stage DCF on owner earnings (10 years of growth, then 2.5% forever) solved for the growth rate. You pick the required return and your own growth guess (it starts at past revenue growth), and it shows a worst / your / best range 5 points either side, per share and against today's price.
+
 ### Owner-earnings yield
 
 ```
@@ -145,7 +162,7 @@ streamlit run app.py
 Three suites, none of which need network access or keys. Each exits with code 1 if any check fails.
 
 - `python tests/regress.py` clicks through the whole app with fake Yahoo and SEC data: landing page, search, every chip and card, the report for a normal company, a bank, a loss-maker, an ETF and an unknown ticker, both filing-analysis paths and the export.
-- `python tests/quality_test.py` covers the verdict, flag severity, 20-F sections, the HTML-to-text converter and the MD&A evidence filter.
+- `python tests/quality_test.py` covers the verdict, flag severity, the Beneish / Altman / Piotroski scores (checked against hand calculations), the reverse DCF, the filing record, 20-F sections, the HTML-to-text converter and the MD&A evidence filter.
 - `python tests/search_test.py` checks the company list keeps every SEC ticker and runs the search box's own JavaScript in Node.
 
 ## Deploy free on Streamlit Community Cloud

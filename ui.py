@@ -267,25 +267,38 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
   100% {box-shadow:0 0 0 0 rgba(22,199,132,0);}}
 @media (prefers-reduced-motion: reduce) {.livebadge.on .dot {animation:none;}}
 .st-key-kpis_fin [data-testid="stMetric"] {background:#F8FAFC; border-style:dashed;}
+/* Reverse-DCF scenario table and the score breakdown tables */
+.muted {color:#667085; font-size:.86rem;}
+ul.events {margin:4px 0 10px 18px; padding:0; font-size:.9rem;} ul.events li {margin:3px 0;}
+table.dcf, table.scoretbl {width:100%; border-collapse:collapse; margin:10px 0 6px; font-size:.92rem;}
+table.dcf th, table.scoretbl th {text-align:left; font-weight:650; color:#475467; border-bottom:1px solid #E4E7EC;
+  padding:8px 10px; font-size:.82rem; text-transform:uppercase; letter-spacing:.02em;}
+table.dcf td, table.scoretbl td {padding:9px 10px; border-bottom:1px solid #F2F4F7; vertical-align:top;}
+table.scoretbl td.num {font-variant-numeric:tabular-nums; white-space:nowrap;}
+.pill {display:inline-block; padding:2px 9px; border-radius:999px; font-size:.78rem; font-weight:650;}
+.pill.green {background:#E7F6EC; color:#0B7A3E;} .pill.amber {background:#FFF4E0; color:#A15C00;}
+.pill.red {background:#FDECEC; color:#B42318;} .pill.gray {background:#F2F4F7; color:#475467;}
+@media (max-width: 640px) {table.dcf, table.scoretbl {font-size:.82rem;} table.dcf th, table.dcf td,
+  table.scoretbl th, table.scoretbl td {padding:7px 6px;}}
 /* Phones: two metric cards per row instead of one, so the key numbers fit on one screen */
 @media (max-width: 640px) {
   .st-key-kpis [data-testid="stHorizontalBlock"], .st-key-kpis_fin [data-testid="stHorizontalBlock"],
-  .st-key-vals [data-testid="stHorizontalBlock"] {flex-flow: row wrap !important; gap: 10px !important;}
-  .st-key-kpis [data-testid="stColumn"], .st-key-kpis_fin [data-testid="stColumn"], .st-key-vals [data-testid="stColumn"] {
+  .st-key-vals [data-testid="stHorizontalBlock"], .st-key-scores [data-testid="stHorizontalBlock"] {flex-flow: row wrap !important; gap: 10px !important;}
+  .st-key-kpis [data-testid="stColumn"], .st-key-kpis_fin [data-testid="stColumn"], .st-key-vals [data-testid="stColumn"], .st-key-scores [data-testid="stColumn"] {
     flex: 1 1 calc(50% - 5px) !important; width: calc(50% - 5px) !important; min-width: calc(50% - 5px) !important;}
-  .st-key-kpis [data-testid="stMetric"], .st-key-kpis_fin [data-testid="stMetric"], .st-key-vals [data-testid="stMetric"] {
+  .st-key-kpis [data-testid="stMetric"], .st-key-kpis_fin [data-testid="stMetric"], .st-key-vals [data-testid="stMetric"], .st-key-scores [data-testid="stMetric"] {
     padding: 12px 12px 10px; height: 100%;}
   .st-key-kpis [data-testid="stMetricValue"], .st-key-kpis_fin [data-testid="stMetricValue"],
-  .st-key-vals [data-testid="stMetricValue"] {font-size: 1.5rem !important;}
+  .st-key-vals [data-testid="stMetricValue"], .st-key-scores [data-testid="stMetricValue"] {font-size: 1.5rem !important;}
   /* half-width cards: let labels and the small grey line wrap instead of cutting off with "…" */
   .st-key-kpis [data-testid="stMetricLabel"] *, .st-key-kpis_fin [data-testid="stMetricLabel"] *,
-  .st-key-vals [data-testid="stMetricLabel"] *, .st-key-kpis [data-testid="stMetricDelta"] *,
-  .st-key-kpis_fin [data-testid="stMetricDelta"] *, .st-key-vals [data-testid="stMetricDelta"] * {
+  .st-key-vals [data-testid="stMetricLabel"] *, .st-key-scores [data-testid="stMetricLabel"] *, .st-key-kpis [data-testid="stMetricDelta"] *,
+  .st-key-kpis_fin [data-testid="stMetricDelta"] *, .st-key-vals [data-testid="stMetricDelta"] *, .st-key-scores [data-testid="stMetricDelta"] * {
     white-space: normal !important; overflow: visible !important; text-overflow: clip !important;}
   .st-key-kpis [data-testid="stMetricLabel"] p, .st-key-kpis_fin [data-testid="stMetricLabel"] p,
-  .st-key-vals [data-testid="stMetricLabel"] p {font-size: .76rem !important; line-height: 1.25;}
+  .st-key-vals [data-testid="stMetricLabel"] p, .st-key-scores [data-testid="stMetricLabel"] p {font-size: .76rem !important; line-height: 1.25;}
   .st-key-kpis [data-testid="stMetricDelta"], .st-key-kpis_fin [data-testid="stMetricDelta"],
-  .st-key-vals [data-testid="stMetricDelta"] {height: auto !important; font-size: .74rem;}
+  .st-key-vals [data-testid="stMetricDelta"], .st-key-scores [data-testid="stMetricDelta"] {height: auto !important; font-size: .74rem;}
   /* Report pages: search box, arrow button and Settings on one row */
   .st-key-searchbar_compact [data-testid="stHorizontalBlock"] {flex-flow: row nowrap !important; gap: 8px !important;}
   .st-key-searchbar_compact [data-testid="stColumn"]:first-child {flex: 1 1 auto !important; width: auto !important;
@@ -473,10 +486,16 @@ def product_cards() -> str:
 
 def research_band() -> str:
     items = [
+        ("1968", "Altman Z-Score", "Edward Altman combined five balance-sheet ratios into a score that separated "
+                                   "companies heading for bankruptcy from healthy ones two years ahead."),
         ("1986", "Owner earnings", "Warren Buffett's Berkshire Hathaway letter defines the cash an owner can take out: "
                                    "net income plus depreciation, minus the spending needed to stay in place."),
         ("1996", "The accruals anomaly", "Richard Sloan showed in The Accounting Review that profits running ahead of "
                                          "cash tend to be followed by weaker earnings and returns."),
+        ("1999", "Beneish M-Score", "Messod Beneish found eight ratios that ran higher at companies later caught "
+                                    "manipulating earnings, years before the frauds came out."),
+        ("2000", "Piotroski F-Score", "Joseph Piotroski's nine pass/fail tests sorted cheap stocks into the ones "
+                                      "getting stronger and the ones getting weaker."),
         ("2001", "Maintenance CapEx", "Bruce Greenwald's Value Investing separates spending to grow from spending to "
                                       "stand still, which is fairer to fast-growing companies."),
     ]
@@ -495,8 +514,8 @@ def how_it_works() -> str:
     steps = [
         ("Search a company", "Type a ticker like NVDA or a name like Costco. Statements load live from Yahoo Finance, "
                              "with the SEC's own XBRL filings as backup."),
-        ("Read the verdict", "Owner earnings, accruals and working-capital tests roll up into one verdict, a score "
-                             "ring and a plain-English summary of what matters."),
+        ("Read the verdict", "Owner earnings, accruals and working-capital tests roll up into one verdict and a "
+                             "plain-English summary, with the Beneish, Altman and Piotroski scores as a second opinion."),
         ("Cross-examine the 10-K", "One click pulls the latest annual report. See whether management explains the red "
                                    "flags, what the footnotes hide, and how candid the writing is."),
     ]
@@ -530,6 +549,7 @@ def methodology() -> str:
             f'<div class="grid5">{body}</div><p class="note" style="margin-top:14px"><b>The verdict:</b> owner earnings, '
             'accruals and cash divergence decide whether profit is real cash; working capital, CapEx and stock comp are '
             'warnings around it, and only turn the verdict red when a cash test agrees or three fire at once. '
+            'The Beneish, Altman and Piotroski scores and the SEC filing record sit alongside as a second opinion. '
             f'Thresholds are adjustable under Settings. Full write-up in the '
             f'<a href="{GITHUB_URL}#readme" target="_blank" rel="noopener">README</a>.</p>')
 

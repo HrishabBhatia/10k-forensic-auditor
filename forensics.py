@@ -52,6 +52,15 @@ LABELS: dict[str, list[str]] = {
     "cash": ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"],
     "current_liabilities": ["Current Liabilities"],
     "current_debt": ["Current Debt", "Current Debt And Capital Lease Obligation"],
+    # For the classic scores (Beneish M, Altman Z, Piotroski F) and the dilution check
+    "sga": ["Selling General And Administration", "Selling General And Administrative Expense"],
+    "ebit": ["EBIT", "Operating Income"],
+    "retained_earnings": ["Retained Earnings"],
+    "total_liabilities": ["Total Liabilities Net Minority Interest", "Total Liabilities"],
+    "equity": ["Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"],
+    "long_term_debt": ["Long Term Debt", "Long Term Debt And Capital Lease Obligation"],
+    "lt_investments": ["Long Term Equity Investment", "Investments And Advances", "Investmentin Financial Assets"],
+    "shares": ["Diluted Average Shares", "Ordinary Shares Number", "Share Issued", "Basic Average Shares"],
 }
 
 # Which statement(s) to search for each metric, in priority order.
@@ -72,6 +81,14 @@ SOURCES: dict[str, tuple[str, ...]] = {
     "cash": ("balance",),
     "current_liabilities": ("balance",),
     "current_debt": ("balance",),
+    "sga": ("income",),
+    "ebit": ("income",),
+    "retained_earnings": ("balance",),
+    "total_liabilities": ("balance",),
+    "equity": ("balance",),
+    "long_term_debt": ("balance",),
+    "lt_investments": ("balance",),
+    "shares": ("income", "balance"),
 }
 
 
@@ -120,6 +137,7 @@ def build_financials(income: pd.DataFrame, balance: pd.DataFrame, cashflow: pd.D
         fin.attrs["wc_source"] = "derived from the balance sheet (no cash-flow line available)"
     else:
         fin.attrs["wc_source"] = "taken from the cash flow statement"
+    fin["total_liabilities"] = fin["total_liabilities"].fillna(fin["total_assets"] - fin["equity"])
     return fin
 
 
@@ -391,6 +409,27 @@ def detect_flags(
             flags.append(Flag("green", "Stock-based comp", f"Stock comp only {latest:.0%} of operating cash flow",
                               detail))
 
+    # --- Share count: is each owner's slice shrinking? -----------------------
+    sh = m["shares"].dropna() if "shares" in m.columns else pd.Series(dtype=float)
+    sh = sh[sh > 0]
+    if len(sh) >= 3:
+        years = max((sh.index[-1] - sh.index[0]).days / 365.25, 1)
+        cagr = (sh.iloc[-1] / sh.iloc[0]) ** (1 / years) - 1
+        detail = (f"Diluted share count went from {fmt_count(sh.iloc[0])} ({fy_label(sh.index[0])}) to "
+                  f"{fmt_count(sh.iloc[-1])} ({fy_label(sh.index[-1])}), {cagr:+.1%} a year. ")
+        if cagr > 0.05:
+            flags.append(Flag("red", "Share count", f"Heavy dilution: shares up {cagr:.1%} a year",
+                              detail + "Each share owns a shrinking slice, so per-share value can fall even "
+                                       "while the business grows."))
+        elif cagr > 0.02:
+            flags.append(Flag("amber", "Share count", f"Shares up {cagr:.1%} a year",
+                              detail + "New shares (usually stock comp or acquisitions) dilute existing owners."))
+        else:
+            flags.append(Flag("green", "Share count",
+                              "Share count shrinking (buybacks)" if cagr < -0.005 else "No meaningful dilution",
+                              detail + ("Buybacks are giving each remaining share a bigger slice." if cagr < -0.005
+                                        else "Existing owners aren't being diluted.")))
+
     # --- Owner earnings vs GAAP ---------------------------------------------
     oe, ni = m["owner_earnings"].dropna(), m["net_income"][m["owner_earnings"].notna()]
     neg = oe[oe < 0]
@@ -453,6 +492,17 @@ def fmt_pct(v, signed: bool = False) -> str:
     if v is None or pd.isna(v):
         return "n/a"
     return f"{v:+.1%}" if signed else f"{v:.1%}"
+
+
+def fmt_count(v) -> str:
+    """Share counts: 15.4B, 812.3M."""
+    if v is None or pd.isna(v):
+        return "n/a"
+    a = abs(v)
+    for div, suf in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if a >= div:
+            return f"{v / div:.2f}".rstrip("0").rstrip(".") + suf
+    return f"{v:,.0f}"
 
 
 def fmt_x(v) -> str:
@@ -595,6 +645,86 @@ def sec_cik(ticker: str, user_agent: str | None = None) -> int:
     return int(cik)
 
 
+FILING_EVENT_TEXT = {
+    "restate": "Said past financial statements can no longer be relied on (8-K Item 4.02, a restatement)",
+    "late": "Couldn't file a periodic report on time (Form NT)",
+    "auditor": "Changed auditor (8-K Item 4.01)",
+    "amend": "Amended an annual report",
+}
+
+
+def sec_filing_events(ticker: str, user_agent: str | None = None, years: int = 5) -> dict:
+    """Filing-history red flags of the kind Audit Analytics tracks, from the SEC's free submissions feed:
+    restatements (8-K Item 4.02), late-filing notices (Form NT), auditor changes (8-K Item 4.01) and amended
+    annual reports. One request, plus older-filing pages only if the recent list doesn't reach back `years`."""
+    cik = sec_cik(ticker, user_agent)
+    sub = _sec_get(f"https://data.sec.gov/submissions/CIK{cik:010d}.json", user_agent).json()
+    cutoff = (pd.Timestamp.today() - pd.DateOffset(years=years)).strftime("%Y-%m-%d")
+    blocks = [sub["filings"]["recent"]]
+    if blocks[0]["filingDate"] and min(blocks[0]["filingDate"]) > cutoff:
+        for f in sub["filings"].get("files", [])[:3]:
+            if f.get("filingTo", "") >= cutoff:
+                try:
+                    blocks.append(_sec_get(f"https://data.sec.gov/submissions/{f['name']}", user_agent).json())
+                except Exception:
+                    pass
+    events, annual = [], set()
+    for b in blocks:
+        n = len(b["form"])
+        items = b.get("items") or [""] * n
+        for i in range(n):
+            d, form = b["filingDate"][i], b["form"][i]
+            if d < cutoff:
+                continue
+            if form in ("10-K", "20-F", "40-F"):
+                annual.add(form)
+            it = str(items[i] or "")
+            kind = ("late" if form.startswith("NT ") else
+                    "amend" if form in ("10-K/A", "20-F/A", "40-F/A", "10-KT/A") else
+                    "restate" if form in ("8-K", "8-K/A") and "4.02" in it else
+                    "auditor" if form in ("8-K", "8-K/A") and "4.01" in it else None)
+            if kind:
+                acc = b["accessionNumber"][i].replace("-", "")
+                events.append({"kind": kind, "form": form, "date": d,
+                               "url": f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/{b['primaryDocument'][i]}"})
+    events.sort(key=lambda e: e["date"], reverse=True)
+    return {"events": events, "since": cutoff, "files_8k": "10-K" in annual or not annual}
+
+
+def filing_record_flags(rec: dict) -> list[Flag]:
+    """Turn filing events into flags. A single amended 10-K is usually routine (adding the proxy section later),
+    so it's shown but not counted as a warning; restatements and late filings are."""
+    ev = rec.get("events", [])
+    since = rec.get("since", "")[:4]
+    by = {k: [e for e in ev if e["kind"] == k] for k in FILING_EVENT_TEXT}
+    recent_cut = (pd.Timestamp.today() - pd.DateOffset(years=2)).strftime("%Y-%m-%d")
+    out = []
+    if by["restate"]:
+        out.append(Flag("red", "Filing record", f"Restated its financials ({len(by['restate'])}× since {since})",
+                        "Non-reliance notices (8-K Item 4.02) say earlier financial statements were wrong. "
+                        "About 3% of companies a year restate; it's the clearest sign that reported numbers failed."))
+    if by["late"]:
+        lvl = "red" if any(e["date"] >= recent_cut for e in by["late"]) else "amber"
+        out.append(Flag(lvl, "Filing record", f"Filed late {len(by['late'])}× since {since}",
+                        "A Form NT means the company couldn't finish a 10-K or 10-Q on time, often because the "
+                        "books or the audit weren't ready. Recurring reports are routine, so missing one is a red flag."))
+    if by["auditor"]:
+        out.append(Flag("red" if len(by["auditor"]) >= 2 else "amber", "Filing record",
+                        f"Changed auditor {len(by['auditor'])}× since {since}",
+                        "Auditor changes (8-K Item 4.01) are often routine, but roughly 3 in 10 restating companies "
+                        "changed auditor the year before. Read the 8-K for disagreements."))
+    if len(by["amend"]) >= 2:
+        out.append(Flag("amber", "Filing record", f"Amended its annual report {len(by['amend'])}× since {since}",
+                        "One amendment is usually routine (adding Part III later). Several deserve a look: "
+                        "amendments sometimes carry restated numbers or a new audit opinion."))
+    if not out:
+        extra = (f" (one routine-looking amended annual report)" if by["amend"] else "")
+        scope = "late filings, restatements or auditor changes" if rec.get("files_8k", True) else "late filings"
+        out.append(Flag("green", "Filing record", f"Clean filing record since {since}",
+                        f"No {scope} in the SEC's records{extra}."))
+    return out
+
+
 # Revenue concepts that 10-K and 20-F filers tag; each answer carries the currency it was reported in.
 _REVENUE_CONCEPTS = ("us-gaap/RevenueFromContractWithCustomerExcludingAssessedTax", "us-gaap/Revenues",
                      "ifrs-full/Revenue", "ifrs-full/RevenueFromContractsWithCustomers")
@@ -724,10 +854,19 @@ XBRL_TAGS: dict[str, list[str]] = {
              "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"],
     "current_liabilities": ["LiabilitiesCurrent"],
     "current_debt": ["DebtCurrent", "LongTermDebtCurrent", "ShortTermBorrowings"],
+    "sga": ["SellingGeneralAndAdministrativeExpense"],
+    "ebit": ["OperatingIncomeLoss"],
+    "retained_earnings": ["RetainedEarningsAccumulatedDeficit"],
+    "total_liabilities": ["Liabilities"],
+    "equity": ["StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"],
+    "long_term_debt": ["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations"],
+    "lt_investments": ["LongTermInvestments", "MarketableSecuritiesNoncurrent"],
+    "shares": ["WeightedAverageNumberOfDilutedSharesOutstanding", "WeightedAverageNumberOfSharesOutstandingBasic"],
 }
-XBRL_DURATION = {"revenue", "gross_profit", "net_income", "da", "capex", "ocf", "sbc"}
+XBRL_DURATION = {"revenue", "gross_profit", "net_income", "da", "capex", "ocf", "sbc", "sga", "ebit", "shares"}
 XBRL_STATEMENT = {"revenue": "income", "gross_profit": "income", "net_income": "income", "da": "cashflow", "capex": "cashflow",
-                  "ocf": "cashflow", "sbc": "cashflow"}  # everything else lives on the balance sheet
+                  "ocf": "cashflow", "sbc": "cashflow", "sga": "income", "ebit": "income",
+                  "shares": "income"}  # everything else lives on the balance sheet
 
 
 def _xbrl_annual(fact: dict, duration: bool) -> pd.Series | None:
@@ -805,6 +944,174 @@ def valuation(m: pd.DataFrame, market_cap: float | None, treasury_10y: float | N
     }
 
 
+# --- Classic scores: Beneish M, Altman Z, Piotroski F ------------------------
+# The three models GuruFocus, Stockopedia and Stock Rover show next to each other. They don't change the verdict
+# above; they're a second opinion from published research.
+
+def _r(a, b):
+    return a / b if a is not None and b is not None and pd.notna(a) and pd.notna(b) and b != 0 else np.nan
+
+
+def _nz(v):
+    return 0.0 if v is None or pd.isna(v) else v
+
+
+BENEISH_W = {"DSRI": 0.920, "GMI": 0.528, "AQI": 0.404, "SGI": 0.892, "DEPI": 0.115, "SGAI": -0.172, "TATA": 4.679,
+             "LVGI": -0.327}
+BENEISH_LABEL = {
+    "DSRI": ("Days sales in receivables", "Receivables growing faster than sales can mean revenue booked early"),
+    "GMI": ("Gross margin index", "Above 1 means margins got worse, which adds pressure to flatter results"),
+    "AQI": ("Asset quality index", "More assets that aren't cash, receivables or PP&E (costs being capitalised)"),
+    "SGI": ("Sales growth index", "Fast growth itself raises the pressure and the chance to manipulate"),
+    "DEPI": ("Depreciation index", "Above 1 means depreciation slowed, which flatters profit"),
+    "SGAI": ("SG&A index", "Overheads growing faster than sales"),
+    "TATA": ("Total accruals to assets", "Profit not backed by operating cash flow (the strongest input)"),
+    "LVGI": ("Leverage index", "More debt relative to assets"),
+}
+
+
+def beneish_m(m: pd.DataFrame, i: int = -1) -> dict | None:
+    """Beneish (1999) eight-variable M-Score for year i against the year before. Above -1.78 = likely
+    manipulator in Beneish's sample. Indices that can't be computed (no inventory-style margins, no SG&A line)
+    are set to 1, the neutral value, and listed so the reader knows."""
+    if len(m) < 2:
+        return None
+    t, p = m.iloc[i], m.iloc[i - 1]
+    g = lambda row, k: row[k] if k in row.index else np.nan  # noqa: E731
+    v = {
+        "DSRI": _r(_r(g(t, "receivables"), g(t, "revenue")), _r(g(p, "receivables"), g(p, "revenue"))),
+        "GMI": _r(_r(g(p, "gross_profit"), g(p, "revenue")), _r(g(t, "gross_profit"), g(t, "revenue"))),
+        "AQI": _r(1 - _r(_nz(g(t, "current_assets")) + _nz(g(t, "ppe")) + _nz(g(t, "lt_investments")), g(t, "total_assets")),
+                  1 - _r(_nz(g(p, "current_assets")) + _nz(g(p, "ppe")) + _nz(g(p, "lt_investments")), g(p, "total_assets")))
+        if pd.notna(g(t, "current_assets")) and pd.notna(g(p, "current_assets")) else np.nan,
+        "SGI": _r(g(t, "revenue"), g(p, "revenue")),
+        "DEPI": _r(_r(g(p, "da"), _nz(g(p, "da")) + _nz(g(p, "ppe"))), _r(g(t, "da"), _nz(g(t, "da")) + _nz(g(t, "ppe"))))
+        if pd.notna(g(t, "ppe")) and pd.notna(g(p, "ppe")) else np.nan,
+        "SGAI": _r(_r(g(t, "sga"), g(t, "revenue")), _r(g(p, "sga"), g(p, "revenue"))),
+        "TATA": _r(g(t, "net_income") - g(t, "ocf"), g(t, "total_assets")),
+        "LVGI": _r(_r(_nz(g(t, "current_liabilities")) + _nz(g(t, "long_term_debt")), g(t, "total_assets")),
+                   _r(_nz(g(p, "current_liabilities")) + _nz(g(p, "long_term_debt")), g(p, "total_assets")))
+        if pd.notna(g(t, "current_liabilities")) and pd.notna(g(p, "current_liabilities")) else np.nan,
+    }
+    if any(pd.isna(v[k]) for k in ("DSRI", "SGI", "TATA")):
+        return None  # the core inputs are missing: no honest score
+    imputed = [k for k, x in v.items() if pd.isna(x) or not np.isfinite(x)]
+    for k in imputed:
+        v[k] = 1.0
+    score = -4.84 + sum(BENEISH_W[k] * v[k] for k in BENEISH_W)
+    zone = "red" if score > -1.78 else "amber" if score > -2.22 else "green"
+    return {"score": score, "zone": zone, "parts": v, "imputed": imputed, "year": m.index[i],
+            "label": {"red": "Likely manipulator zone", "amber": "Grey zone", "green": "Unlikely manipulator"}[zone]}
+
+
+def altman_z(m: pd.DataFrame, market_cap: float | None) -> dict | None:
+    """Altman (1968) Z-Score for the latest year: 1.2 WC/TA + 1.4 RE/TA + 3.3 EBIT/TA + 0.6 MVE/TL + 1.0 S/TA.
+    Below 1.81 = distress zone, above 2.99 = safe. Built on manufacturers; needs the market cap."""
+    if not market_cap or pd.isna(market_cap) or market_cap <= 0 or m.empty:
+        return None
+    t = m.iloc[-1]
+    ta = t.get("total_assets")
+    tl = t.get("total_liabilities")
+    if pd.isna(ta) or not ta or pd.isna(tl) or tl <= 0:
+        return None
+    x = {
+        "X1": _r(_nz(t.get("current_assets")) - _nz(t.get("current_liabilities")), ta)
+        if pd.notna(t.get("current_assets")) and pd.notna(t.get("current_liabilities")) else np.nan,
+        "X2": _r(t.get("retained_earnings"), ta),
+        "X3": _r(t.get("ebit"), ta),
+        "X4": _r(market_cap, tl),
+        "X5": _r(t.get("revenue"), ta),
+    }
+    missing = [k for k, val in x.items() if pd.isna(val)]
+    if len(missing) > 1 or "X3" in missing:
+        return None
+    for k in missing:
+        x[k] = 0.0
+    score = 1.2 * x["X1"] + 1.4 * x["X2"] + 3.3 * x["X3"] + 0.6 * x["X4"] + 1.0 * x["X5"]
+    zone = "green" if score > 2.99 else "amber" if score >= 1.81 else "red"
+    return {"score": score, "zone": zone, "parts": x, "missing": missing, "year": m.index[-1],
+            "label": {"green": "Safe zone", "amber": "Grey zone", "red": "Distress zone"}[zone]}
+
+
+def piotroski_f(m: pd.DataFrame) -> dict | None:
+    """Piotroski (2000) F-Score: nine pass/fail tests on profitability, funding and efficiency, latest year vs
+    the year before. Tests without data are skipped and the score says out of how many."""
+    if len(m) < 2:
+        return None
+    t, p = m.iloc[-1], m.iloc[-2]
+    pp = m.iloc[-3] if len(m) >= 3 else None
+    g = lambda row, k: row.get(k, np.nan) if row is not None else np.nan  # noqa: E731
+    roa_t = _r(g(t, "net_income"), g(p, "total_assets"))
+    roa_p = _r(g(p, "net_income"), g(pp, "total_assets") if pp is not None else g(p, "total_assets"))
+    lev = lambda row: _r(_nz(g(row, "long_term_debt")), g(row, "total_assets"))  # noqa: E731
+    cr = lambda row: _r(g(row, "current_assets"), g(row, "current_liabilities"))  # noqa: E731
+    gm = lambda row: _r(g(row, "gross_profit"), g(row, "revenue"))  # noqa: E731
+    at = lambda row: _r(g(row, "revenue"), g(row, "total_assets"))  # noqa: E731
+
+    def test(a, b, op):
+        return None if pd.isna(a) or pd.isna(b) else bool(op(a, b))
+    tests = [
+        ("Profitable (return on assets above 0)", test(roa_t, 0, lambda a, b: a > b)),
+        ("Operating cash flow above 0", test(g(t, "ocf"), 0, lambda a, b: a > b)),
+        ("Return on assets improved", test(roa_t, roa_p, lambda a, b: a > b)),
+        ("Cash flow beat net income (low accruals)", test(g(t, "ocf"), g(t, "net_income"), lambda a, b: a > b)),
+        ("Long-term debt fell relative to assets", test(lev(t), lev(p), lambda a, b: a <= b)),
+        ("Current ratio improved", test(cr(t), cr(p), lambda a, b: a > b)),
+        ("No new shares issued", test(g(t, "shares"), g(p, "shares"), lambda a, b: a <= b * 1.001)),
+        ("Gross margin improved", test(gm(t), gm(p), lambda a, b: a > b)),
+        ("Asset turnover improved", test(at(t), at(p), lambda a, b: a > b)),
+    ]
+    done = [x for x in tests if x[1] is not None]
+    if len(done) < 6:
+        return None
+    score = sum(1 for _, ok in done if ok)
+    scaled = score * 9 / len(done)
+    zone = "green" if scaled >= 7 else "amber" if scaled >= 4 else "red"
+    return {"score": score, "out_of": len(done), "zone": zone, "tests": tests, "year": m.index[-1],
+            "label": {"green": "Strong", "amber": "Average", "red": "Weak"}[zone]}
+
+
+# --- Reverse DCF: what growth does today's price assume? ---------------------
+
+def dcf_value(oe: float, growth: float, discount: float, terminal: float = 0.025, years: int = 10) -> float:
+    """Present value of owner earnings growing at `growth` for `years`, then `terminal` forever."""
+    if discount <= terminal:
+        return np.inf
+    pv, cash = 0.0, oe
+    for y in range(1, years + 1):
+        cash *= 1 + growth
+        pv += cash / (1 + discount) ** y
+    tv = cash * (1 + terminal) / (discount - terminal)
+    return pv + tv / (1 + discount) ** years
+
+
+def implied_growth(oe: float, market_cap: float, discount: float, terminal: float = 0.025,
+                   years: int = 10) -> float | None:
+    """The yearly owner-earnings growth for the next `years` that makes the DCF equal today's market cap.
+    Bisection between -50% and +100%; None when owner earnings are negative or the answer is off the scale."""
+    if not oe or oe <= 0 or not market_cap or market_cap <= 0 or discount <= terminal:
+        return None
+    lo, hi = -0.5, 1.0
+    if dcf_value(oe, lo, discount, terminal, years) > market_cap or dcf_value(oe, hi, discount, terminal, years) < market_cap:
+        return None
+    for _ in range(80):
+        mid = (lo + hi) / 2
+        if dcf_value(oe, mid, discount, terminal, years) < market_cap:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def cagr(series: pd.Series) -> float | None:
+    s = series.dropna()
+    s = s[s > 0]
+    if len(s) < 2:
+        return None
+    yrs = max((s.index[-1] - s.index[0]).days / 365.25, 1)
+    return (s.iloc[-1] / s.iloc[0]) ** (1 / yrs) - 1
+
+
 CORE_CHECKS = ("Owner earnings", "Accruals ratio", "Cash divergence")  # the tests that ask "is profit cash?"
 
 
@@ -812,7 +1119,8 @@ def _area(f: Flag) -> str:
     if f.check == "Working capital bloat":
         return "receivables" if "Receivable" in f.title else "inventory"
     return {"Accruals ratio": "accruals", "Cash divergence": "operating cash flow", "CapEx intensity": "CapEx",
-            "Stock-based comp": "stock comp", "Owner earnings": "owner earnings"}.get(f.check, f.check.lower())
+            "Stock-based comp": "stock comp", "Owner earnings": "owner earnings",
+            "Share count": "dilution"}.get(f.check, f.check.lower())
 
 
 def _join(items: list[str]) -> str:
@@ -1148,6 +1456,26 @@ Keep it under 900 words."""
     return SYSTEM_PROMPT, user
 
 
+def scores_markdown(mscore: dict | None, zscore: dict | None, fscore: dict | None, fflags: list[Flag]) -> str:
+    """The second-opinion scores and filing record, for the downloadable report."""
+    lines = []
+    if mscore:
+        lines.append(f"- Beneish M-Score ({fy_label(mscore['year'])}): {mscore['score']:.2f}, "
+                     f"{mscore['label'].lower()} (likely-manipulator cut-off: −1.78)"
+                     + (f"; set to neutral for missing data: {', '.join(mscore['imputed'])}" if mscore["imputed"] else ""))
+    if zscore:
+        lines.append(f"- Altman Z-Score ({fy_label(zscore['year'])}): {zscore['score']:.2f}, {zscore['label'].lower()} "
+                     "(distress below 1.81, safe above 2.99)")
+    if fscore:
+        failed = [n for n, ok in fscore["tests"] if ok is False]
+        lines.append(f"- Piotroski F-Score ({fy_label(fscore['year'])}): {fscore['score']} of {fscore['out_of']}, "
+                     f"{fscore['label'].lower()}" + (f"; failed: {'; '.join(failed).lower()}" if failed else ""))
+    lines += [f"- Filing record: {f.title}. {f.detail}" for f in fflags]
+    if not lines:
+        return ""
+    return "\n## Second opinion: classic forensic scores\n\n" + "\n".join(lines) + "\n"
+
+
 def build_report(ticker: str, company: str, m: pd.DataFrame, flags: list[Flag],
                  memo: str | None, filing_note: str | None, cur: str = "$",
                  thresholds: dict | None = None, source: str = "Yahoo Finance",
@@ -1222,7 +1550,7 @@ def build_report(ticker: str, company: str, m: pd.DataFrame, flags: list[Flag],
         "(Buffett, 1986 Berkshire letter). Total CapEx stands in for maintenance CapEx, which "
         "companies don't disclose, so owner earnings are conservative for fast-growing businesses. "
         f"Working-capital change is {m.attrs.get('wc_source', 'taken from the cash flow statement')}. "
-        "Accruals ratio = (net income − operating cash flow) / year-end total assets.",
+        "Accruals ratio = (net income − operating cash flow) / average total assets.",
         "",
         "Educational research tool. Not investment advice.",
     ]
