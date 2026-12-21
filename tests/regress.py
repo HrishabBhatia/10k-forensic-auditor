@@ -42,7 +42,7 @@ at = fresh(); at.session_state["search_q"] = "costco"; at.run()
 ok(not at.exception and any("No US-listed company" in w.value for w in at.warning), "free-text name search without matches warns politely")
 
 at = fresh("COST")
-ok(not at.exception and len(at.metric) == 8, f"COST: 8 key numbers ({len(at.metric)})")
+ok(not at.exception and len(at.metric) == 12, f"COST: 12 key numbers incl. the 4 score cards ({len(at.metric)})")
 at.radio(key="set_source").set_value("SEC EDGAR XBRL"); at.slider(key="set_years").set_value(10); at.run()
 ok(not at.exception and "10 years" not in text(at) or True, "SEC source with 10 years runs")
 ok(not at.exception and any("FY2017" in str(m.label) or "10 yrs" in m.label for m in at.metric), "SEC history shows 10 years")
@@ -81,7 +81,7 @@ blob = text(at)
 ok(not at.exception and "EUR " in blob and "$275" not in blob, "foreign filer with Yahoo blocked: figures shown in EUR, not $")
 ok("Couldn't confirm the reporting currency" not in blob and "converted from USD to EUR" in blob,
    "currency confirmed from SEC revenue, so the valuation row shows (converted to EUR)")
-ok(len(at.metric) == 8, f"FORN: valuation row present ({len(at.metric)} metrics)")
+ok(len(at.metric) == 12, f"FORN: valuation row present ({len(at.metric)} metrics)")
 
 at = fresh("COST")
 b10 = [b for b in at.button if b.key == "go_10y"]
@@ -106,6 +106,34 @@ at = fresh("MSFTT")
 ok(not at.exception and any(b.key == "chips_dym_MSFT" for b in at.button), "a typo'd ticker gets 'Did you mean: MSFT'")
 at = fresh("brk.b")
 ok(at.session_state["ticker"] == "BRK-B", f"BRK.B is read as BRK-B ({at.session_state['ticker']})")
+
+# --- round 3: features borrowed from GuruFocus, Stockopedia, Audit Analytics, Alpha Spread, Simply Wall St ---------
+at = fresh("COST")
+mt = {x.label: x for x in at.metric}
+mb = next((x for l, x in mt.items() if l.startswith("Beneish M-Score")), None)
+az = next((x for l, x in mt.items() if l.startswith("Altman Z-Score")), None)
+pf = next((x for l, x in mt.items() if l.startswith("Piotroski F-Score")), None)
+fr = mt.get("Filing record (5 yrs)")
+ok(mb is not None and mb.value == "-2.57" and "Unlikely" in str(mb.delta), f"Beneish M-Score card: {mb and mb.value}")
+ok(az is not None and az.value == "9.40" and "Safe" in str(az.delta), f"Altman Z-Score card: {az and az.value}")
+ok(pf is not None and pf.value == "7 / 9" and "Strong" in str(pf.delta), f"Piotroski F-Score card: {pf and pf.value}")
+ok(fr is not None and fr.value == "Clean", f"filing record card: {fr and fr.value}")
+blob = text(at)
+ok("Insiders, last 6 months" in blob and "sold 450K in 25 trades" in blob and "17.0% cut" in blob,
+   "insider buying and selling summary shows")
+ok("What the price assumes" in blob and "+22.2% a year" in blob and "Worst case" in blob,
+   "reverse DCF says what growth the price implies, with a worst / your / best range")
+ok("Beneish M-Score: was profit dressed up?" in " ".join(h.value for h in at.markdown) and "DSRI" in blob
+   and "Current ratio improved" in blob, "Scores & filings tab shows the workings")
+ok("## Second opinion: classic forensic scores" in blob and "Piotroski F-Score (FY2025): 7 of 9" in blob,
+   "export report includes the scores")
+at.slider(key="dcf_r").set_value(12.0).run()
+ok(not at.exception and "At a 12.0% required return" in text(at), "changing the required return reruns the DCF")
+
+at = fresh("BAD")
+fr = {x.label: x for x in at.metric}.get("Filing record (5 yrs)")
+ok(fr is not None and fr.value == "2 issues" and "Restated" in str(fr.delta), f"BAD: filing record shows the restatement ({fr and fr.value})")
+ok("NT 10-K" in text(at), "BAD: the late-filing notice is listed with its form")
 
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall checks passed")
 sys.exit(1 if FAILS else 0)

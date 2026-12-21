@@ -3,10 +3,18 @@ cols = pd.to_datetime(["2025-08-31","2024-09-01","2023-09-03","2022-08-28","2021
 def frame(rows): return pd.DataFrame(rows, index=cols).T
 # yfinance layout: rows = line items, columns = period ends (newest first), CapEx negative
 inc = frame({"Total Revenue":[275e9,254e9,242e9,227e9,np.nan],"Net Income":[8.1e9,7.4e9,6.3e9,5.8e9,np.nan],
-             "Reconciled Depreciation":[2.4e9,2.2e9,2.1e9,1.9e9,np.nan]})
+             "Reconciled Depreciation":[2.4e9,2.2e9,2.1e9,1.9e9,np.nan],
+             # for the Beneish / Altman / Piotroski scores and the dilution check
+             "Gross Profit":[34.6e9,31.2e9,29.2e9,27.3e9,np.nan],
+             "Selling General And Administration":[24.0e9,22.4e9,21.0e9,19.8e9,np.nan],
+             "EBIT":[10.6e9,9.3e9,8.1e9,7.8e9,np.nan],
+             "Diluted Average Shares":[444e6,445e6,446e6,447e6,np.nan]})
 bal = frame({"Total Assets":[77e9,69e9,68e9,64e9,59e9],"Receivables":[3.2e9,2.7e9,2.3e9,2.2e9,1.8e9],
              "Inventory":[18.6e9,18.6e9,16.7e9,17.9e9,14.2e9],"Current Assets":[38e9,34e9,35e9,32e9,29e9],
-             "Net PPE":[31e9,29e9,26.7e9,24.6e9,23.5e9]})
+             "Net PPE":[31e9,29e9,26.7e9,24.6e9,23.5e9],
+             "Current Liabilities":[35e9,31e9,33e9,32e9,29e9],"Retained Earnings":[20e9,17e9,15e9,12e9,10e9],
+             "Total Liabilities Net Minority Interest":[52e9,47e9,43e9,43e9,41e9],
+             "Stockholders Equity":[25e9,22e9,25e9,21e9,18e9],"Long Term Debt":[5.8e9,5.8e9,6.5e9,6.6e9,6.7e9]})
 cf  = frame({"Operating Cash Flow":[13.3e9,11.3e9,11.1e9,7.4e9,np.nan],"Depreciation And Amortization":[2.4e9,2.2e9,2.1e9,1.9e9,np.nan],
              "Capital Expenditure":[-5.5e9,-4.7e9,-4.3e9,-3.9e9,np.nan],"Change In Working Capital":[1.2e9,0.5e9,1.5e9,-1.9e9,np.nan],
              "Net Income From Continuing Operations":[8.1e9,7.4e9,6.3e9,5.8e9,np.nan],

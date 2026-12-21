@@ -22,6 +22,13 @@ class T:
         if s.t == "BANK": return {"longName": "Big Bank Corp", "financialCurrency": "USD", "sector": "Financial Services", "industry": "Banks - Diversified"}
         return {"longName": "Test Wholesale Corp", "financialCurrency": "USD", "sector": "Consumer Defensive", "industry": "Discount Stores"}
     @property
+    def insider_purchases(s):
+        import pandas as pd
+        if s.t != "COST": raise RuntimeError("no insider data")
+        return pd.DataFrame({"Insider Purchases Last 6m": ["Purchases", "Sales", "Net Shares Purchased (Sold)",
+                                                           "Total Insider Shares Held", "% Net Shares Purchased (Sold)"],
+                             "Shares": [12000, 450000, -438000, 2.1e6, -0.17], "Trans": [3, 25, 28, None, None]})
+    @property
     def funds_data(s):
         import pandas as pd
         if s.t != "SPY": raise RuntimeError("not a fund")
@@ -60,6 +67,16 @@ forensics.sec_statements = _fake_sec
 _FORN = {"form": "20-F", "name": "FOREIGN CO NV", "industry": "Semiconductors", "sic": 3674, "financial": False}
 forensics.sec_profile = lambda t, ua=None: dict(_FORN) if t == "FORN" else {}
 # SEC revenue for FORN: EUR matches the statements in three years; USD (a convenience translation) is 9% off in one
+# Filing record: BAD restated and filed late; everyone else is clean
+def _fake_events(t, ua=None):
+    if t == "BAD":
+        return {"since": "2021-12-21", "files_8k": True, "events": [
+            {"kind": "restate", "form": "8-K", "date": "2026-03-02", "url": "https://www.sec.gov/x"},
+            {"kind": "late", "form": "NT 10-K", "date": "2026-02-27", "url": "https://www.sec.gov/y"}]}
+    if t in EMPTY or t == "SPY":
+        raise RuntimeError("not an SEC filer")
+    return {"since": "2021-12-21", "files_8k": True, "events": []}
+forensics.sec_filing_events = _fake_events
 forensics.sec_revenue_by_currency = lambda t, ua=None: (
     {"EUR": {"2025-08-31": 275e9, "2024-09-01": 254e9, "2023-09-03": 242e9}, "USD": {"2025-08-31": 300e9}}
     if t == "FORN" else {})

@@ -270,5 +270,59 @@ csv = fx.metrics_csv(csv_m, "EUR")
 ok(csv.startswith("Metric,FY2025,FY2026") and "Revenue (EUR),100,110" in csv and "Accruals ratio (fraction),0.02,-0.01" in csv,
    "CSV has plain numbers, currency in the row name, one column per year")
 
+# --- round 3: classic scores, dilution, reverse DCF, filing record ------------------------------------------------------
+import fixtures as FX  # noqa: E402
+fm = fx.compute_metrics(fx.build_financials(FX.inc, FX.bal, FX.cf))
+ms = fx.beneish_m(fm)
+hand = (-4.84 + 0.920 * (3.2 / 275) / (2.7 / 254) + 0.528 * (31.2 / 254) / (34.6 / 275)
+        + 0.404 * (1 - (38 + 31) / 77) / (1 - (34 + 29) / 69) + 0.892 * 275 / 254
+        + 0.115 * (2.2 / (2.2 + 29)) / (2.4 / (2.4 + 31)) - 0.172 * (24.0 / 275) / (22.4 / 254)
+        + 4.679 * (8.1 - 13.3) / 77 - 0.327 * ((35 + 5.8) / 77) / ((31 + 5.8) / 69))
+ok(ms is not None and abs(ms["score"] - hand) < 1e-9 and ms["zone"] == "green" and not ms["imputed"],
+   f"Beneish M-Score matches the hand calculation ({ms and round(ms['score'], 4)} vs {hand:.4f})")
+nosga = fm.drop(columns=["sga"])
+ms2 = fx.beneish_m(nosga)
+ok(ms2 is not None and ms2["imputed"] == ["SGAI"] and ms2["parts"]["SGAI"] == 1.0, "missing SG&A is set to neutral and listed")
+ok(fx.beneish_m(fm.drop(columns=["receivables"])) is None, "no receivables -> no M-Score (a core input)")
+zs = fx.altman_z(fm, 430e9)
+hand_z = 1.2 * (38 - 35) / 77 + 1.4 * 20 / 77 + 3.3 * 10.6 / 77 + 0.6 * 430 / 52 + 1.0 * 275 / 77
+ok(zs is not None and abs(zs["score"] - hand_z) < 1e-9 and zs["zone"] == "green", f"Altman Z matches by hand ({hand_z:.3f})")
+ok(fx.altman_z(fm, None) is None, "no market cap -> no Z-Score")
+ok(fx.altman_z(fm, 1e9)["score"] < zs["score"] - 4.9, "a lower market value lowers the Z-Score (X4 = market value / liabilities)")
+fs = fx.piotroski_f(fm)
+ok(fs["score"] == 7 and fs["out_of"] == 9 and dict(fs["tests"])["Current ratio improved"] is False,
+   "Piotroski: 7 of 9, current ratio test fails as it should (38/35 < 34/31)")
+
+dil = fm.copy()
+dil["shares"] = [100e6, 107e6, 114e6, 122e6, 130e6][-len(dil):]
+f_dil = next(f for f in fx.detect_flags(dil) if f.check == "Share count")
+ok(f_dil.level == "red" and "Heavy dilution" in f_dil.title, f"7%-a-year dilution -> red: {f_dil.title}")
+buy = fm.copy()
+buy["shares"] = [130e6, 125e6, 120e6, 115e6, 110e6][-len(buy):]
+f_buy = next(f for f in fx.detect_flags(buy) if f.check == "Share count")
+ok(f_buy.level == "green" and "buybacks" in f_buy.title, "falling share count -> green, credited to buybacks")
+ok(fx.fmt_count(15.43e9) == "15.43B" and fx.fmt_count(450000) == "450K" and fx.fmt_count(812.3e6) == "812.3M",
+   "share counts format as 15.43B / 812.3M / 450K")
+
+g = fx.implied_growth(6.2e9, 430e9, 0.09)
+ok(g is not None and abs(fx.dcf_value(6.2e9, g, 0.09) / 430e9 - 1) < 1e-9, f"reverse DCF round-trips ({g:.4f})")
+ok(fx.implied_growth(-1e9, 430e9, 0.09) is None and fx.implied_growth(1e9, 1e15, 0.09) is None,
+   "negative owner earnings or an absurd price -> no implied growth")
+ok(abs(fx.dcf_value(100, 0.0, 0.10, 0.0, 10) - 1000) < 1e-6, "zero growth, no terminal growth = perpetuity (100 / 10%)")
+
+ev = lambda k, d: {"kind": k, "form": "x", "date": d, "url": ""}  # noqa: E731
+old_d, new_d = "2022-05-01", pd.Timestamp.today().strftime("%Y-%m-%d")
+lv = {f.title.split(" ")[0]: f.level for f in fx.filing_record_flags(
+    {"since": "2021-12-21", "events": [ev("restate", old_d), ev("late", new_d), ev("auditor", old_d)]})}
+ok(lv == {"Restated": "red", "Filed": "red", "Changed": "amber"}, f"restatement red, recent late filing red, one auditor change amber: {lv}")
+ok([f.level for f in fx.filing_record_flags({"since": "2021-12-21", "events": [ev("late", old_d)]})] == ["amber"],
+   "a late filing more than two years ago is amber")
+one_amend = fx.filing_record_flags({"since": "2021-12-21", "events": [ev("amend", old_d)]})
+ok(len(one_amend) == 1 and one_amend[0].level == "green" and "routine" in one_amend[0].detail,
+   "a single amended 10-K counts as routine")
+md = fx.scores_markdown(ms, zs, fs, one_amend)
+ok(md.startswith("\n## Second opinion") and "Beneish M-Score (FY2025): -2.57" in md and "failed: current ratio improved; "
+   "asset turnover improved" in md, "report section lists each score and the failed Piotroski tests")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
