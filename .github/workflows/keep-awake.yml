@@ -1,0 +1,98 @@
+# Keeps both Streamlit apps awake around the clock, for free.
+#
+# Streamlit Community Cloud puts an app to sleep after 12 hours without a visitor, and a plain HTTP ping doesn't
+# count (it gets a static page back and the app never starts). So every 3 hours this opens each site in a real
+# headless browser, clicks "Yes, get this app back up!" if it has fallen asleep, and waits until the app has drawn.
+#
+# GitHub switches off scheduled workflows in public repos after 60 days with no activity; the last step re-enables
+# this one on every run, which resets that clock. GitHub Actions is free for public repositories.
+name: Keep apps awake
+
+on:
+  schedule:
+    - cron: "41 */3 * * *"   # every 3 hours, at minute 41 (UTC)
+  workflow_dispatch:          # "Run workflow" button for a manual check
+
+permissions:
+  actions: write              # only to re-enable this workflow
+  contents: read
+
+concurrency:
+  group: keep-awake
+  cancel-in-progress: true
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install a headless browser
+        run: |
+          pip install --quiet playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Visit both apps and wake any that are asleep
+        run: |
+          python - <<'PY'
+          import re, sys
+          from playwright.sync_api import sync_playwright
+
+          SITES = [
+              "https://10k-forensic-auditor.streamlit.app/",
+              "https://trade-risk-lab.streamlit.app/",
+          ]
+          WAKE = re.compile(r"get this app back up", re.I)
+
+          def app_drawn(page):
+              # the app runs in an iframe on *.streamlit.app, so look in every frame
+              for f in page.frames:
+                  try:
+                      if f.locator("[data-testid=stMainBlockContainer], [data-testid=stApp]").count():
+                          return True
+                  except Exception:
+                      pass
+              return False
+
+          failed = []
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              for url in SITES:
+                  page = browser.new_page()
+                  try:
+                      page.goto(url, wait_until="domcontentloaded", timeout=120_000)
+                      page.wait_for_timeout(8_000)
+                      for f in page.frames:
+                          btn = f.get_by_role("button", name=WAKE)
+                          if btn.count():
+                              print(f"{url} was asleep: clicking the wake button")
+                              btn.first.click()
+                              break
+                      awake = False
+                      for _ in range(40):            # up to ~4 minutes for a cold start
+                          if app_drawn(page):
+                              awake = True
+                              break
+                          page.wait_for_timeout(6_000)
+                      if awake:
+                          page.wait_for_timeout(20_000)  # stay connected so the visit counts as traffic
+                      print(f"{url}: {'awake' if awake else 'NOT confirmed awake'}")
+                      if not awake:
+                          failed.append(url)
+                  except Exception as e:
+                      print(f"{url}: error {e}")
+                      failed.append(url)
+                  finally:
+                      page.close()
+              browser.close()
+          sys.exit(1 if failed else 0)   # a failed run makes GitHub email the repo owner
+          PY
+
+      - name: Keep this schedule from being switched off after 60 quiet days
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keep-awake.yml/enable"
