@@ -1228,7 +1228,7 @@ def data_check_summary(rep: dict, years: list[pd.Timestamp] | None = None) -> tu
     if diffs:
         what = sorted({label[m] for _, m, _ in diffs})
         line = (f"{len(diffs)} of {len(compared)} key figures differ from the SEC filings by more than 2% "
-                f"({_join([w.lower() for w in what])}). Often a restatement or a different line definition; see the table.")
+                f"({_join([w.lower() for w in what])}). Often a restatement or a different line definition; the year-by-year table is under Scores & filings.")
         lvl = "amber"
     else:
         line = (f"All {len(compared)} key figures (revenue, net income, operating cash flow, CapEx, total assets) "
