@@ -998,6 +998,10 @@ data_check = m.attrs.get("data_check") if data["source"].startswith("Yahoo") els
 if data_check is not None:
     _dc_level, _dc_line = fx.data_check_summary(data_check, list(m.index))
     show(ui.data_check_line(_dc_level, _dc_line))
+elif data["source"].startswith("Yahoo") and currency == "USD":
+    show(ui.data_check_line("gray", "Not checked against the SEC filings this time: the SEC's XBRL data for this "
+                                    "ticker didn't load or has no annual statements yet (a new holding company, "
+                                    "for example). The numbers below are Yahoo's alone."))
 
 if financial:
     v_level, v_head, v_sub = ("gray", "Not a fit for this framework",
