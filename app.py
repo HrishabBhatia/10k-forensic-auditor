@@ -18,6 +18,12 @@ import pandas as pd
 import plotly.graph_objects as go
 import requests
 import streamlit as st
+import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+try:
+    from streamlit.runtime.scriptrunner_utils.script_run_context import add_script_run_ctx, get_script_run_ctx
+except ImportError:  # older Streamlit
+    from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
 import yfinance as yf
 
 import filing_analyzer as fa
@@ -123,6 +129,52 @@ show(ui.CSS)
 # Data loaders (cached)
 # ---------------------------------------------------------------------------
 
+@st.cache_resource
+def _pool() -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(max_workers=10, thread_name_prefix="prefetch")
+
+
+def _bg(fn, *args):
+    """Start a cached loader in the background. The report then calls the same loader normally: Streamlit's
+    cache holds a per-key lock, so it waits for the running fetch instead of starting a second one. Independent
+    Yahoo and SEC requests overlap instead of queuing one after another."""
+    ctx = get_script_run_ctx(suppress_warning=True)
+
+    def run():
+        if ctx is not None:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        try:
+            return fn(*args)
+        except Exception as e:  # the foreground call reports it
+            return e
+    return _pool().submit(run)
+
+
+_TNX: dict = {"at": 0.0, "v": None}
+_TNX_LOCK = threading.Lock()
+
+
+def treasury_10y() -> float | None:
+    """The 10-year Treasury yield, fetched once every 15 minutes for all companies (not once per company)."""
+    with _TNX_LOCK:
+        if _TNX["v"] is not None and time.time() - _TNX["at"] < 900:
+            return _TNX["v"]
+    try:
+        v = yf.Ticker("^TNX").fast_info.last_price / 100
+    except Exception:
+        v = None
+    with _TNX_LOCK:
+        if v:
+            _TNX.update(v=v, at=time.time())
+        return v or _TNX["v"]
+
+
+@st.cache_resource
+def _yahoo_profile_state() -> dict:
+    """When Yahoo's company-profile call last failed. It is often blocked on shared cloud servers; while it is,
+    skipping it saves a slow failed request on every report (the SEC supplies the name, industry and currency)."""
+    return {"fail_until": 0.0, "fails": 0}
+
 def _yahoo_statements(ticker: str):
     """Yahoo rate-limits shared cloud IPs in bursts, so retry with backoff."""
     last_err: Exception = ValueError("no data")
@@ -154,12 +206,18 @@ def load_financials(ticker: str, source: str, ua: str) -> dict:
             if source == "Yahoo Finance":
                 raise RuntimeError(errors[0]) from e
     try:
-        inc, bal, cf, name = fx.sec_statements(ticker, ua)
-        return {"inc": inc, "bal": bal, "cf": cf, "name": name.title() if name.isupper() else name,
-                "source": "SEC EDGAR XBRL (as filed)"}
+        return {**load_sec_frames(ticker, ua), "source": "SEC EDGAR XBRL (as filed)"}
     except Exception as e:
         errors.append(f"SEC EDGAR: {e}")
         raise RuntimeError(" · ".join(errors)) from e
+
+
+@st.cache_data(ttl=21600, max_entries=200, show_spinner=False)
+def load_sec_frames(ticker: str, ua: str) -> dict:
+    """The statements as filed with the SEC (XBRL company facts). Used as the data source when picked, and
+    otherwise as the cross-check on Yahoo's numbers. Only the small frames are cached, not the multi-MB JSON."""
+    inc, bal, cf, name = fx.sec_statements(ticker, ua)
+    return {"inc": inc, "bal": bal, "cf": cf, "name": name.title() if name.isupper() else name}
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -171,23 +229,27 @@ def load_market(ticker: str) -> dict:
                    prev_close=getattr(fi, "previous_close", None))
     except Exception:
         pass
-    try:
-        info = yf.Ticker(ticker).get_info()
-        out.update(name=info.get("longName") or info.get("shortName"), sector=info.get("sector"),
-                   industry=info.get("industry"), fin_currency=info.get("financialCurrency"),
-                   industry_key=info.get("industryKey"))
-    except Exception:
-        pass
+    yp = _yahoo_profile_state()
+    if time.time() >= yp["fail_until"]:
+        try:
+            info = yf.Ticker(ticker).get_info()
+            if not (info.get("financialCurrency") or info.get("industry")):
+                raise LookupError("empty profile")
+            out.update(name=info.get("longName") or info.get("shortName"), sector=info.get("sector"),
+                       industry=info.get("industry"), fin_currency=info.get("financialCurrency"),
+                       industry_key=info.get("industryKey"))
+            yp["fails"] = 0
+        except Exception:
+            yp["fails"] += 1
+            if yp["fails"] >= 3:  # three in a row: Yahoo is blocking us, not just missing this company
+                yp["fail_until"], yp["fails"] = time.time() + 900, 0
     if not out.get("name"):
         try:
             meta = yf.Ticker(ticker).get_history_metadata()
             out["name"] = meta.get("longName") or meta.get("shortName")
         except Exception:
             pass
-    try:
-        out["treasury_10y"] = yf.Ticker("^TNX").fast_info.last_price / 100
-    except Exception:
-        pass
+    out["treasury_10y"] = treasury_10y()
     pc, fc = out.get("price_currency"), out.get("fin_currency")
     if pc and fc and pc != fc:
         try:
@@ -437,6 +499,26 @@ def industry_peers(industry_key: str, exclude: str) -> list[tuple[str, str]]:
     return out[:8]
 
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def sec_peers(ticker: str, ua: str, revenue: float | None) -> list[tuple[str, str]]:
+    """Rivals from the SEC: same industry (SIC) code, closest in revenue. Used when Yahoo's industry is unknown."""
+    try:
+        return fx.sec_sic_peers(ticker, ua, n=8, subject_revenue=revenue)
+    except Exception:
+        return []
+
+
+def resolve_currency(t: str, mk: dict, ua: str) -> tuple[str | None, dict]:
+    """Reporting currency for a company: Yahoo's if it answered, else USD for 10-K filers (the SEC's word)."""
+    fc = mk.get("fin_currency")
+    prof = {}
+    if not fc or not mk.get("industry"):
+        prof = load_profile(t, ua)
+        if not fc and prof.get("form") == "10-K":
+            fc = "USD"
+    return fc, prof
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple) -> dict:
     """The headline numbers for one company, run through the same pipeline as the main report."""
@@ -446,9 +528,11 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple) -
     except Exception as e:
         return {"ticker": t, "error": str(e)[:160]}
     mk = load_market(t)
-    fc, pc = mk.get("fin_currency"), mk.get("price_currency")
+    fc, prof = resolve_currency(t, mk, ua)
+    pc = mk.get("price_currency")
     fl = fx.detect_flags(pm, **dict(th))
-    fin_co = fx.is_financial(pm, mk.get("sector"), mk.get("industry"))
+    fin_co = (fx.is_financial(pm, mk.get("sector"), mk.get("industry") or prof.get("industry"))
+              or bool(prof.get("financial")))
     lvl, head, _ = fx.verdict(fl, pm)
     if fin_co:
         lvl, head = "gray", "Not a fit (financial)"
@@ -460,7 +544,8 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple) -
     zs = None if fin_co else fx.altman_z(pm, mcap_f)
     fs = None if fin_co else fx.piotroski_f(pm)
     return {
-        "ticker": t, "name": mk.get("name") or d.get("name") or t, "level": lvl, "head": head,
+        "ticker": t, "name": mk.get("name") or d.get("name") or (prof.get("name") or t).title(), "level": lvl,
+        "head": head,
         "years": f"{fx.fy_labels(pm)[0]}–{fx.fy_labels(pm)[-1]}",
         "oe_ni": fx.cumulative_oe_ratio(pm), "accruals": pm["accruals_ratio"].iloc[-1],
         "red": sum(f.level == "red" for f in fl), "amber": sum(f.level == "amber" for f in fl), "checks": len(fl),
@@ -755,10 +840,24 @@ accrual_limit, capex_limit = thresholds["accrual_limit"], thresholds["capex_limi
 
 loading = st.empty()
 loading.markdown(ui.skeleton(ticker), unsafe_allow_html=True)
+# Fire every independent request at once; the code below picks the answers up from the cache as it needs them.
+_f_sec = _bg(load_sec_frames, ticker, sec_ua) if cfg["src_key"] != "SEC" else None
+for _fn, _args in ((load_financials, (ticker, cfg["src_key"], sec_ua)), (load_market, (ticker,)),
+                   (load_filing_events, (ticker, sec_ua)), (load_insiders, (ticker,)), (load_profile, (ticker, sec_ua)),
+                   (logo_url, (ticker,)), (live_quote, (ticker, refresh_key()))):
+    _bg(_fn, *_args)
 load_error = None
 try:
     data = load_financials(ticker, cfg["src_key"], sec_ua)
-    m = fx.audit(data["inc"], data["bal"], data["cf"], years=years, capex_basis=capex_basis)
+    _backup = None
+    if _f_sec is not None and data["source"].startswith("Yahoo"):
+        try:
+            _sd = _f_sec.result(timeout=8)
+            if isinstance(_sd, dict):
+                _backup = (_sd["inc"], _sd["bal"], _sd["cf"])
+        except FutureTimeout:
+            pass
+    m = fx.audit(data["inc"], data["bal"], data["cf"], years=years, capex_basis=capex_basis, backup=_backup)
     mkt = load_market(ticker)
 except Exception as e:
     load_error = e
@@ -883,6 +982,11 @@ def price_header():
 
 with band:
     price_header()
+
+data_check = m.attrs.get("data_check") if data["source"].startswith("Yahoo") else None
+if data_check is not None:
+    _dc_level, _dc_line = fx.data_check_summary(data_check, list(m.index))
+    show(ui.data_check_line(_dc_level, _dc_line))
 
 if financial:
     v_level, v_head, v_sub = ("gray", "Not a fit for this framework",
@@ -1291,6 +1395,41 @@ with tab_s:
                "option exercises, not just open-market buys. Selling is common (taxes, planned sales); several "
                "insiders buying on the open market at once is rarer and more telling.</div>")
 
+    if data_check and data_check.get("checked"):
+        st.markdown("#### Data check: Yahoo's numbers against the SEC filings")
+        _yrs = [d for d in m.index if d in data_check["years"]]
+        _diff = {(x["date"], x["item"]): x for x in data_check["diffs"]}
+        _cellmap = {"match": "<span class='pill green'>✓</span>", "filled": "<span class='pill gray'>filled</span>",
+                    "no_sec": "<span class='muted'>not in filing</span>", "missing": "<span class='muted'>missing</span>"}
+        _rows = ""
+        for _k, _lab in fx.CHECK_ITEMS:
+            _cells = ""
+            for _d in _yrs:
+                _st = data_check["years"][_d].get(_k)
+                if _st == "differs":
+                    _x = _diff[(_d, _k)]
+                    _cells += (f"<td class='num'><span class='pill amber'>{_x['gap']:+.1%}</span><br><span class='muted'>"
+                               f"Yahoo {fx.fmt_money(_x['main'], cur)} · SEC {fx.fmt_money(_x['sec'], cur)}</span></td>")
+                else:
+                    _cells += f"<td class='num'>{_cellmap.get(_st, '–')}</td>"
+            _rows += f"<tr><td>{_lab}</td>{_cells}</tr>"
+        _hd = "".join(f"<th>{fx.fy_label(_d)}</th>" for _d in _yrs)
+        show(f"<div class='tblwrap'><table class='scoretbl'><thead><tr><th>Item</th>{_hd}</tr></thead>"
+             f"<tbody>{_rows}</tbody></table></div>")
+        _nf = [f for f in data_check["filled"] if f["date"] in m.index]
+        _notes = ("Each figure is compared with the company's own XBRL filing for the same year (the latest filing "
+                  "wins, so restated numbers count). A gap over 2% often means a restatement, a reclassification or a "
+                  "line Yahoo defines differently.")
+        if _nf:
+            _notes += (" Filled from the filings because Yahoo left them blank: "
+                       + ", ".join(f"{fx.ITEM_NAMES.get(f['item'], f['item'].replace('_', ' '))} "
+                                   f"{fx.fy_label(f['date'])}" for f in _nf[:8])
+                       + (f" and {len(_nf) - 8} more" if len(_nf) > 8 else "") + ".")
+        if data_check.get("sec_newer") is not None:
+            _notes += (f" The SEC already has {fx.fy_label(data_check['sec_newer'])}, which Yahoo hasn't added yet: "
+                       "use 'See up to 10 years from the SEC filings' to include it.")
+        show(f"<div class='note'>{_notes}</div>")
+
 # ---------------------------------------------------------------------------
 # Compare: the same audit for up to four rivals, side by side (Simply Wall St / GuruFocus-style peer view)
 # ---------------------------------------------------------------------------
@@ -1313,17 +1452,25 @@ def compare_panel():
             st.rerun(scope="fragment")
         return
     sugg = industry_peers(mkt["industry_key"], ticker) if mkt.get("industry_key") else []
+    sugg_help = "Suggestions are the biggest companies in the same Yahoo industry."
+    if not sugg:
+        _rv = last.get("revenue")
+        sugg = sec_peers(ticker, sec_ua, round(float(_rv), -6) if pd.notna(_rv) else None)
+        sugg_help = "Suggestions are listed companies with the same SEC industry code, closest in revenue first."
     names = dict(sugg)
     picked = st.multiselect(
         "Companies to compare (type any ticker)", [s for s, _ in sugg], default=[s for s, _ in sugg][:3],
         max_selections=4, accept_new_options=True, key=f"cmp_peers_{ticker}",
         format_func=lambda s: f"{s} · {names[s]}" if s in names else s,
-        help="Suggestions are the biggest companies in the same Yahoo industry.")
+        help=sugg_help)
     picked = [clean_ticker(p) for p in picked if clean_ticker(p) and clean_ticker(p) != ticker][:4]
     th = tuple(sorted(thresholds.items()))
     rows = [peer_summary(ticker, cfg["src_key"], sec_ua, years, capex_basis, th)]
     with st.spinner("Auditing the rivals…"):
-        rows += [peer_summary(p, cfg["src_key"], sec_ua, years, capex_basis, th) for p in picked]
+        futs = [_bg(peer_summary, p, cfg["src_key"], sec_ua, years, capex_basis, th) for p in picked]
+        for p, f in zip(picked, futs):
+            r = f.result()
+            rows.append(r if isinstance(r, dict) else {"ticker": p, "error": str(r)[:160]})
     head = ("<tr><th>Company</th><th>Verdict</th><th>Owner earnings / NI</th><th>Accruals</th><th>Red / amber</th>"
             "<th>Beneish M</th><th>Altman Z</th><th>Piotroski F</th><th>Owner-earnings yield</th>"
             "<th>Price implies</th><th>Revenue growth</th></tr>")
@@ -1474,7 +1621,10 @@ with tab_d:
     report = fx.build_report(ticker, company, m, flags, memo_state.get("text"), memo_state.get("note"),
                              cur, thresholds, data["source"], val, financial)
     report = report.replace("\n## 10-K cross-examination",
-                            fx.scores_markdown(mscore, zscore, fscore, fflags) + "\n## 10-K cross-examination", 1)
+                            fx.scores_markdown(mscore, zscore, fscore, fflags)
+                            + (f"\n**Data check:** {fx.data_check_summary(data_check, list(m.index))[1]}\n"
+                               if data_check is not None else "")
+                            + "\n## 10-K cross-examination", 1)
     with st.container(horizontal=True, gap="small"):
         st.download_button("Download report (.md)", report, file_name=f"{ticker}_forensic_audit.md",
                            mime="text/markdown", type="primary", icon=":material/download:")

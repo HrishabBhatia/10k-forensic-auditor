@@ -278,6 +278,10 @@ table.dcf th, table.scoretbl th {text-align:left; font-weight:650; color:#475467
 table.dcf td, table.scoretbl td {padding:9px 10px; border-bottom:1px solid #F2F4F7; vertical-align:top;}
 table.scoretbl td.num {font-variant-numeric:tabular-nums; white-space:nowrap;}
 .pill {display:inline-block; padding:2px 9px; border-radius:999px; font-size:.78rem; font-weight:650;}
+.datacheck {display:flex; gap:9px; align-items:baseline; font-size:.86rem; color:var(--soft); line-height:1.5;
+  background:var(--card); border:1px solid var(--line); border-radius:10px; padding:9px 13px; margin:2px 0 14px;}
+.datacheck .dot {flex:none; width:9px; height:9px; border-radius:50%; background:#98A2B3; transform:translateY(-1px);}
+.datacheck.green .dot {background:#12B76A;} .datacheck.amber .dot {background:#F79009;}
 .pill.green {background:#E7F6EC; color:#0B7A3E;} .pill.amber {background:#FFF4E0; color:#A15C00;}
 .pill.red {background:#FDECEC; color:#B42318;} .pill.gray {background:#F2F4F7; color:#475467;}
 @media (max-width: 640px) {table.dcf, table.scoretbl {font-size:.82rem;} table.dcf th, table.dcf td,
@@ -584,6 +588,12 @@ def skeleton(ticker: str) -> str:
 def live_badge(live: bool, text: str) -> str:
     """Green pulsing dot while the market is open, grey once it has closed."""
     return f'<div class="livebadge{" on" if live else ""}"><span class="dot" aria-hidden="true"></span>{e(text)}</div>'
+
+
+def data_check_line(level: str, text: str) -> str:
+    """One line under the header saying whether Yahoo's numbers match the company's SEC filings."""
+    return (f'<div class="datacheck {e(level)}"><span class="dot"></span>'
+            f'<span><b>Data check.</b> {e(text)}</span></div>')
 
 
 def company_header(company: str, ticker: str, tags: list[str], source: str, logo: str | None,

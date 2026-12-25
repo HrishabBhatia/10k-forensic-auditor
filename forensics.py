@@ -14,9 +14,15 @@ import os as _os
 # When this file was loaded; app.py reloads the module if the file on disk is newer.
 _FILE_MTIME = _os.path.getmtime(__file__)
 
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # ---------------------------------------------------------------------------
 # 1. Pulling line items out of yfinance statements
@@ -232,10 +238,18 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
     return m
 
 
-def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total") -> pd.DataFrame:
+def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total", backup=None) -> pd.DataFrame:
     """Full pipeline. Growth rates are computed before trimming, so an older
-    partial year in the yfinance data still feeds the first displayed year."""
+    partial year in the yfinance data still feeds the first displayed year.
+    backup: (income, balance, cashflow) from the SEC filings, used to check the numbers and fill gaps."""
     fin = build_financials(income, balance, cashflow)
+    rep = None
+    if backup is not None:
+        try:
+            fin, rep = reconcile(fin, build_financials(*backup))
+        except Exception:
+            rep = None
+        fin.attrs["data_check"] = rep
     m = compute_metrics(fin, capex_basis)
     attrs = dict(m.attrs)
     m = m.dropna(subset=["net_income", "ocf"]).tail(years)
@@ -650,8 +664,38 @@ class SECAccessError(RuntimeError):
     pass
 
 
+_SESSION: dict = {"s": None}
+_SESSION_LOCK = threading.Lock()
+_PACE = {"last": 0.0}
+_PACE_LOCK = threading.Lock()
+SEC_MIN_GAP = 0.11  # the SEC asks for at most 10 requests a second from one client
+
+
+def _session() -> requests.Session:
+    """One pooled session: reuses TCP/TLS connections (much faster than a new connection per request) and
+    retries the SEC's occasional 429/5xx answers with backoff, honouring Retry-After."""
+    with _SESSION_LOCK:
+        if _SESSION["s"] is None:
+            sess = requests.Session()
+            retry = Retry(total=3, connect=2, read=2, backoff_factor=0.7, status_forcelist=(429, 500, 502, 503, 504),
+                          allowed_methods=frozenset({"GET"}), respect_retry_after_header=True)
+            ad = HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=10)
+            sess.mount("https://", ad)
+            _SESSION["s"] = sess
+        return _SESSION["s"]
+
+
+def _pace():
+    with _PACE_LOCK:
+        wait = _PACE["last"] + SEC_MIN_GAP - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _PACE["last"] = time.monotonic()
+
+
 def _sec_get(url: str, user_agent: str | None, timeout: int = 30) -> requests.Response:
-    r = requests.get(url, headers=sec_headers(user_agent), timeout=timeout)
+    _pace()
+    r = _session().get(url, headers=sec_headers(user_agent), timeout=timeout)
     if r.status_code == 403:
         raise SECAccessError(
             "The SEC refused the request. It requires a real contact email in every request: set "
@@ -667,14 +711,59 @@ _TICKER_MAP: dict = {"at": 0.0, "map": None}  # module-level, so it survives Str
 
 def sec_ticker_map(user_agent: str | None = None) -> dict[str, int]:
     """Ticker -> CIK from the SEC's ~1 MB ticker file, downloaded at most once a day instead of on every lookup."""
-    import time
     if _TICKER_MAP["map"] is None or time.time() - _TICKER_MAP["at"] > 86400:
         rows = _sec_get("https://www.sec.gov/files/company_tickers.json", user_agent).json().values()
         mp: dict[str, int] = {}
-        for row in rows:
-            mp.setdefault(str(row["ticker"]).upper(), int(row["cik_str"]))
-        _TICKER_MAP.update(map=mp, at=time.time())
+        rev: dict[int, tuple[str, str]] = {}
+        for row in rows:  # the file is in market-cap order, so a company's first ticker is its main one
+            t, c = str(row["ticker"]).upper(), int(row["cik_str"])
+            mp.setdefault(t, c)
+            rev.setdefault(c, (t, str(row.get("title") or t)))
+        _TICKER_MAP.update(map=mp, rev=rev, at=time.time())
     return _TICKER_MAP["map"]
+
+
+def sec_cik_tickers(user_agent: str | None = None) -> dict[int, tuple[str, str]]:
+    """CIK -> (main ticker, company name), for companies listed today."""
+    sec_ticker_map(user_agent)
+    return _TICKER_MAP.get("rev") or {}
+
+
+_TTL_CACHE: dict = {}
+_TTL_LOCK = threading.Lock()
+
+
+_KEY_LOCKS: dict = {}
+
+
+def _ttl_cached(key, ttl: float, fn):
+    """A tiny shared cache for SEC answers several features need (the submissions feed is read for the filing
+    record, the profile and the 10-K fetch), so one report makes one request instead of three. Callers asking
+    for the same key at the same moment wait for one download instead of each starting their own."""
+    with _TTL_LOCK:
+        hit = _TTL_CACHE.get(key)
+        if hit and time.time() - hit[0] < ttl:
+            return hit[1]
+        lock = _KEY_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        with _TTL_LOCK:
+            hit = _TTL_CACHE.get(key)
+            if hit and time.time() - hit[0] < ttl:
+                return hit[1]
+        val = fn()
+    with _TTL_LOCK:
+        if len(_KEY_LOCKS) > 1000:
+            _KEY_LOCKS.clear()
+        _TTL_CACHE[key] = (time.time(), val)
+        if len(_TTL_CACHE) > 400:  # keep memory bounded on a small server
+            for k in sorted(_TTL_CACHE, key=lambda k: _TTL_CACHE[k][0])[:100]:
+                _TTL_CACHE.pop(k, None)
+    return val
+
+
+def sec_submissions(cik: int, user_agent: str | None = None) -> dict:
+    return _ttl_cached(("sub", int(cik)), 3600, lambda: _sec_get(
+        f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", user_agent).json())
 
 
 def sec_cik(ticker: str, user_agent: str | None = None) -> int:
@@ -697,7 +786,7 @@ def sec_filing_events(ticker: str, user_agent: str | None = None, years: int = 5
     restatements (8-K Item 4.02), late-filing notices (Form NT), auditor changes (8-K Item 4.01) and amended
     annual reports. One request, plus older-filing pages only if the recent list doesn't reach back `years`."""
     cik = sec_cik(ticker, user_agent)
-    sub = _sec_get(f"https://data.sec.gov/submissions/CIK{cik:010d}.json", user_agent).json()
+    sub = sec_submissions(cik, user_agent)
     cutoff = (pd.Timestamp.today() - pd.DateOffset(years=years)).strftime("%Y-%m-%d")
     blocks = [sub["filings"]["recent"]]
     if blocks[0]["filingDate"] and min(blocks[0]["filingDate"]) > cutoff:
@@ -822,7 +911,7 @@ def sec_profile(ticker: str, user_agent: str | None = None) -> dict:
     Used when Yahoo's profile endpoint is blocked (common on shared cloud IPs)."""
     try:
         cik = sec_cik(ticker, user_agent)
-        sub = _sec_get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", user_agent).json()
+        sub = sec_submissions(cik, user_agent)
     except Exception:
         return {}
     form = next((f for f in sub.get("filings", {}).get("recent", {}).get("form", [])
@@ -846,8 +935,7 @@ def edgar_latest_annual(ticker: str, user_agent: str | None = None) -> dict:
     """Latest annual report from SEC EDGAR (no API key needed): a 10-K for US companies, a 20-F for most
     foreign ones. Canadian 40-F filers keep the annual report and MD&A in exhibits, so they get a clear message."""
     cik = sec_cik(ticker, user_agent)
-    r = _sec_get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", user_agent)
-    sub = r.json()
+    sub = sec_submissions(cik, user_agent)
     recent = sub["filings"]["recent"]
     for i, form in enumerate(recent["form"]):
         if form not in ANNUAL_FORMS:
@@ -965,6 +1053,190 @@ def sec_statements(ticker: str, user_agent: str | None = None):
     facts = r.json()
     inc, bal, cf = statements_from_companyfacts(facts)
     return inc, bal, cf, facts.get("entityName", ticker)
+
+
+# --- Peers by SEC industry code -------------------------------------------------
+
+_REV_FRAME_CONCEPTS = ("Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "SalesRevenueNet")
+
+
+def sec_revenue_frame(year: int, user_agent: str | None = None) -> dict[int, float]:
+    """Calendar-year revenue for every US filer that tagged it, from the SEC's XBRL frames (about 0.4 MB each)."""
+    def fetch():
+        out: dict[int, float] = {}
+        for concept in _REV_FRAME_CONCEPTS:
+            try:
+                j = _sec_get(f"https://data.sec.gov/api/xbrl/frames/us-gaap/{concept}/USD/CY{year}.json",
+                             user_agent, timeout=30).json()
+            except Exception:
+                continue
+            for row in j.get("data", []):
+                c, v = int(row.get("cik", 0)), row.get("val")
+                if c and isinstance(v, (int, float)) and v > 0:
+                    out[c] = max(out.get(c, 0.0), float(v))
+        return out
+    return _ttl_cached(("frame", year), 86400, fetch)
+
+
+def sec_sic_ciks(sic: int, user_agent: str | None = None, max_pages: int = 10) -> list[int]:
+    """Every company EDGAR files under one SIC industry code (100 per page, fetched a few at a time)."""
+    def page(start: int) -> list[int]:
+        url = (f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&SIC={int(sic):04d}&type=10-K"
+               f"&dateb=&owner=include&start={start}&count=100")
+        return [int(c) for c in re.findall(r"CIK=(\d{10})", _sec_get(url, user_agent, timeout=20).text)]
+
+    def fetch():
+        found: list[int] = list(page(0))
+        start, more = 100, len(set(found)) >= 100
+        with ThreadPoolExecutor(3) as ex:
+            while more and start < 100 * max_pages:  # three pages at a time, stopping at the first short one
+                chunks = list(ex.map(page, range(start, min(start + 300, 100 * max_pages), 100)))
+                for chunk in chunks:
+                    found += chunk
+                more = all(len(set(c)) >= 100 for c in chunks)
+                start += 300
+        return list(dict.fromkeys(found))
+    return _ttl_cached(("sic", int(sic)), 86400, fetch)
+
+
+def sec_sic_peers(ticker: str, user_agent: str | None = None, n: int = 8,
+                  subject_revenue: float | None = None) -> list[tuple[str, str]]:
+    """Listed companies with the same SEC industry code, closest in revenue first. Used for the Compare tab's
+    suggestions when Yahoo's industry lookup is unavailable (it is often blocked on shared cloud servers)."""
+    cik = sec_cik(ticker, user_agent)
+    sic = str(sec_submissions(cik, user_agent).get("sic") or "")
+    if not sic.isdigit():
+        return []
+    listed = sec_cik_tickers(user_agent)
+    cands = [c for c in sec_sic_ciks(int(sic), user_agent) if c in listed and c != cik]
+    if not cands:
+        return []
+    year = dt.date.today().year - 1
+    rev = sec_revenue_frame(year, user_agent)
+    if sum(c in rev for c in cands) < 3:
+        rev = {**sec_revenue_frame(year - 1, user_agent), **rev}
+    base = rev.get(cik) or subject_revenue
+    sized = [(c, rev[c]) for c in cands if c in rev]
+    if base and base > 0:
+        sized.sort(key=lambda cv: abs(np.log(cv[1] / base)))
+    else:
+        sized.sort(key=lambda cv: -cv[1])
+    out = []
+    for c, _ in sized:
+        t, name = listed[c]
+        if re.fullmatch(r"[A-Z]{1,5}(-[A-Z])?", t):
+            out.append((t, name.title() if name.isupper() else name))
+        if len(out) >= n:
+            break
+    return out
+
+
+# --- Cross-checking Yahoo's numbers against the SEC filings ---------------------
+
+ITEM_NAMES = {"revenue": "revenue", "gross_profit": "gross profit", "net_income": "net income", "da": "D&A",
+              "capex": "CapEx", "change_wc": "working-capital change", "ocf": "operating cash flow",
+              "total_assets": "total assets", "receivables": "receivables", "inventory": "inventory",
+              "sbc": "stock comp", "ppe": "net PP&E", "current_assets": "current assets", "cash": "cash",
+              "current_liabilities": "current liabilities", "current_debt": "short-term debt", "sga": "SG&A",
+              "ebit": "operating income", "retained_earnings": "retained earnings",
+              "total_liabilities": "total liabilities", "equity": "equity", "long_term_debt": "long-term debt",
+              "lt_investments": "long-term investments", "shares": "share count"}
+CHECK_ITEMS = [("revenue", "Revenue"), ("net_income", "Net income"), ("ocf", "Operating cash flow"),
+               ("capex", "CapEx"), ("total_assets", "Total assets")]
+_ABS_METRICS = {"capex", "da", "sbc"}           # sign conventions differ between sources; compare sizes
+_NO_FILL = {"change_wc"}                       # Yahoo's line and the SEC's balance-sheet version aren't the same thing
+SAME_TOL = 0.02
+
+
+def _align_years(primary: pd.DatetimeIndex, other: pd.DatetimeIndex) -> dict:
+    """Map each primary fiscal year-end to the other source's year-end within 10 days."""
+    out = {}
+    for d in primary:
+        near = [o for o in other if abs((o - d).days) <= 10]
+        if near:
+            out[d] = min(near, key=lambda o: abs((o - d).days))
+    return out
+
+
+def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL) -> tuple[pd.DataFrame, dict]:
+    """Check the main data against the SEC's XBRL filings, and fill gaps from them.
+
+    - For the headline items, each year is marked as matching (within 2%), differing, or filled.
+    - Any line item missing from the main data is taken from the SEC filing for that year, but only if the two
+      sources agree (within 2%) in the years where both have it, so a differently defined line never sneaks in.
+    Returns the filled frame and a report: {"years": {date: {item: status}}, "filled": [...], "diffs": [...],
+    "sec_newer": date or None}."""
+    rep = {"years": {}, "filled": [], "diffs": [], "sec_newer": None, "checked": False}
+    if sec is None or sec.empty or fin.empty:
+        return fin, rep
+    out = fin.copy()
+    amap = _align_years(fin.index, sec.index)
+    if not amap:
+        return fin, rep
+    rep["checked"] = True
+
+    def val(frame, d, m):
+        v = frame.at[d, m] if m in frame.columns and d in frame.index else np.nan
+        if pd.notna(v) and m in _ABS_METRICS:
+            v = abs(v)
+        return v
+
+    for m in [c for c in fin.columns if c in sec.columns and c not in _NO_FILL]:
+        pairs = [(val(fin, d, m), val(sec, s, m)) for d, s in amap.items()]
+        both = [(a, b) for a, b in pairs if pd.notna(a) and pd.notna(b)]
+        rel = [abs(a - b) / max(abs(b), 1.0) for a, b in both]
+        agrees = bool(rel) and float(np.median(rel)) <= tol
+        for d, s in amap.items():
+            a, b = val(fin, d, m), val(sec, s, m)
+            if pd.isna(a) and pd.notna(b) and agrees:
+                out.at[d, m] = -b if m == "capex" else b  # keep the main source's sign convention
+                rep["filled"].append({"date": d, "item": m, "value": b})
+    for m, _label in CHECK_ITEMS:
+        for d, s in amap.items():
+            a, b = val(fin, d, m), val(sec, s, m)
+            filled = any(f["date"] == d and f["item"] == m for f in rep["filled"])
+            if filled:
+                st = "filled"
+            elif pd.isna(b):
+                st = "no_sec"
+            elif pd.isna(a):
+                st = "missing"
+            elif abs(a - b) / max(abs(b), 1.0) <= tol:
+                st = "match"
+            else:
+                st = "differs"
+                rep["diffs"].append({"date": d, "item": m, "main": a, "sec": b, "gap": a / b - 1 if b else np.nan})
+            rep["years"].setdefault(d, {})[m] = st
+    newer = [s for s in sec.index if s > fin.index.max() + pd.Timedelta(days=10)
+             and pd.notna(sec.at[s, "net_income"]) and pd.notna(sec.at[s, "ocf"])]
+    rep["sec_newer"] = max(newer) if newer else None
+    return out, rep
+
+
+def data_check_summary(rep: dict, years: list[pd.Timestamp] | None = None) -> tuple[str, str]:
+    """('green'|'amber'|'gray', one plain-English line) for the report header."""
+    if not rep or not rep.get("checked"):
+        return "gray", "Not checked against SEC filings (this company's filings use a different format)."
+    ys = [d for d in rep["years"] if years is None or d in years]
+    cells = [(d, m, rep["years"][d].get(m)) for d in ys for m, _ in CHECK_ITEMS]
+    compared = [c for c in cells if c[2] in ("match", "differs")]
+    if not compared:
+        return "gray", "Couldn't compare with the SEC filings for these years."
+    diffs = [c for c in cells if c[2] == "differs"]
+    filled = [f for f in rep["filled"] if years is None or f["date"] in years]
+    label = dict(CHECK_ITEMS)
+    if diffs:
+        what = sorted({label[m] for _, m, _ in diffs})
+        line = (f"{len(diffs)} of {len(compared)} key figures differ from the SEC filings by more than 2% "
+                f"({_join([w.lower() for w in what])}). Often a restatement or a different line definition; see the table.")
+        lvl = "amber"
+    else:
+        line = (f"All {len(compared)} key figures (revenue, net income, operating cash flow, CapEx, total assets) "
+                f"match the SEC filings within 2%.")
+        lvl = "green"
+    if filled:
+        line += f" {len(filled)} gap{'s' if len(filled) != 1 else ''} in Yahoo's data filled from the filings."
+    return lvl, line
 
 
 # --- Valuation + overall verdict ---------------------------------------------
