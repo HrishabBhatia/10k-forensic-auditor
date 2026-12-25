@@ -68,7 +68,7 @@ CAPTURE = {}
 anthropic.Anthropic = FakeClient
 import forensics, sec_fixture
 def _fake_sec(t, ua=None):
-    if t in EMPTY:
+    if t in EMPTY or t == "NOSEC":
         raise RuntimeError(f"No SEC filer found for ticker {t}")
     if t == "SPY":
         raise RuntimeError("404 Client Error: Not Found for url: https://data.sec.gov/api/xbrl/companyfacts/CIK0000884394.json")
