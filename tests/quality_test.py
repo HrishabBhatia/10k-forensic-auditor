@@ -165,9 +165,9 @@ fx.sec_cik = lambda t, ua=None: 1046179
 try:
     fx._sec_get = fake_edgar(["6-K", "20-F", "10-Q"])
     ok(fx.edgar_latest_annual("TSM")["form"] == "20-F", "a foreign filer's latest 20-F is fetched")
-    fx._sec_get = fake_edgar(["10-Q", "10-K"])
+    fx._sec_get = fake_edgar(["10-Q", "10-K"]); fx._TTL_CACHE.clear()  # same fake CIK: drop the cached feed
     ok(fx.edgar_latest_10k("AAPL")["form"] == "10-K", "US 10-K still fetched (old function name kept)")
-    fx._sec_get = fake_edgar(["6-K", "40-F"])
+    fx._sec_get = fake_edgar(["6-K", "40-F"]); fx._TTL_CACHE.clear()
     try:
         fx.edgar_latest_annual("RY")
         ok(False, "40-F should explain itself")
@@ -175,6 +175,7 @@ try:
         ok("40-F" in str(e) and "Upload PDF" in str(e), "a 40-F filer gets a clear 'upload or paste' message")
 finally:
     fx._sec_get, fx.sec_cik = orig_get, orig_cik
+    fx._TTL_CACHE.clear()
 
 # --- MD&A evidence filter --------------------------------------------------------------------------------------------
 ok(bool(fa._NOISE.search("ASU 2024-03 will require the Company to disclose the amounts of purchases of inventory.")),
@@ -359,6 +360,64 @@ odd.loc["Total Revenue", odd.columns[0]] = np.nan
 ok(pd.isna(fx.build_financials(odd, FX.bal, FX.cf)["revenue"].iloc[-1]),
    "a fallback label that disagrees by more than 2% is never used to fill the gap")
 ok(fx.build_financials(FX.inc, FX.bal, FX.cf)["shares"].iloc[-1] == 444e6, "complete data still uses diluted average shares")
+
+# --- round 5: cross-check against the SEC filings ------------------------------------------------------------------
+idx = pd.DatetimeIndex(["2023-12-31", "2024-12-31", "2025-12-31"])
+y = pd.DataFrame({"revenue": [100e9, 110e9, np.nan], "net_income": [10e9, 11e9, 12e9], "ocf": [14e9, 15e9, 16e9],
+                  "capex": [-5e9, -5.5e9, -6e9], "total_assets": [200e9, 210e9, 220e9],
+                  "gross_profit": [40e9, 44e9, np.nan], "change_wc": [1e9, np.nan, 2e9]}, index=idx)
+sidx = pd.DatetimeIndex(["2023-12-30", "2024-12-28", "2025-12-27", "2026-12-26"])  # 52/53-week dates, a newer year
+sec = pd.DataFrame({"revenue": [100.5e9, 110e9, 121e9, 130e9], "net_income": [10e9, 11e9, 12.6e9, 13e9],
+                    "ocf": [14e9, 15e9, 16e9, 17e9], "capex": [5e9, 5.5e9, 6e9, 6.5e9],
+                    "total_assets": [200e9, 210e9, 220e9, 230e9], "gross_profit": [30e9, 33e9, 36e9, 39e9],
+                    "change_wc": [9e9, 9e9, 9e9, 9e9]}, index=sidx)
+filled, rp = fx.reconcile(y, sec)
+ok(filled.at[idx[2], "revenue"] == 121e9 and rp["years"][idx[2]]["revenue"] == "filled",
+   "a revenue gap is filled from the SEC filing when the two sources agree in the other years")
+ok(pd.isna(filled.at[idx[2], "gross_profit"]), "a line the sources define differently (25% apart) is never used to fill")
+ok(pd.isna(filled.at[idx[1], "change_wc"]), "working-capital change is never filled from the SEC (different concept)")
+ok(rp["years"][idx[2]]["net_income"] == "differs" and abs(rp["diffs"][0]["gap"] + 0.0476) < 1e-3,
+   "a 5% difference in net income is reported, with its size")
+ok(rp["years"][idx[0]]["capex"] == "match" and rp["years"][idx[0]]["revenue"] == "match",
+   "CapEx signs (negative at Yahoo, positive at the SEC) and a 0.5% gap still count as a match")
+ok(rp["sec_newer"] == sidx[3], "a fiscal year the SEC has and Yahoo doesn't is noticed")
+lvl, line = fx.data_check_summary(rp, list(idx))
+ok(lvl == "amber" and "1 of 14 key figures differ" in line and "net income" in line and "1 gap" in line,
+   f"summary line counts differences and fills: {line}")
+lvl2, line2 = fx.data_check_summary(fx.reconcile(y.iloc[:2], sec)[1], list(idx[:2]))
+ok(lvl2 == "green" and line2.startswith("All 10 key figures"), f"clean years read as all matching: {line2}")
+ok(fx.data_check_summary({}, None)[0] == "gray", "no SEC data: the line says it wasn't checked")
+m5 = fx.audit(FX.inc, FX.bal, FX.cf, backup=(FX.inc, FX.bal, FX.cf))
+ok(m5.attrs.get("data_check", {}).get("checked") and not m5.attrs["data_check"]["diffs"],
+   "audit() runs the check when given the SEC statements and keeps the report on the result")
+
+# --- round 5: peers by SEC industry code ---------------------------------------------------------------------------
+fx._TTL_CACHE.clear()
+_tick = {"0": {"cik_str": 1, "ticker": "AAA", "title": "AAA CORP"}, "1": {"cik_str": 2, "ticker": "BBB", "title": "BBB INC"},
+         "2": {"cik_str": 3, "ticker": "CCC", "title": "CCC CO"}, "3": {"cik_str": 4, "ticker": "DDD", "title": "DDD"},
+         "4": {"cik_str": 5, "ticker": "EEE-WT", "title": "EEE WARRANTS"}}
+def fake_sic_get(url, ua=None, timeout=30):
+    class R:
+        def __init__(s, j=None, t=""): s._j, s.text = j, t
+        def json(s): return s._j
+    if "company_tickers" in url: return R(_tick)
+    if "submissions" in url: return R({"sic": "5331"})
+    if "browse-edgar" in url:
+        return R(t="".join(f"<a href='/cgi-bin/browse-edgar?action=getcompany&CIK={c:010d}'>x</a>" for c in (1, 2, 3, 4, 5, 99)))
+    if "frames" in url and "/Revenues/" in url:
+        return R({"data": [{"cik": 1, "val": 100e9}, {"cik": 2, "val": 90e9}, {"cik": 3, "val": 5e9},
+                           {"cik": 4, "val": 300e9}, {"cik": 5, "val": 95e9}]})
+    return R({"data": []})
+orig_get = fx._sec_get
+fx._sec_get = fake_sic_get; fx._TICKER_MAP.update(map=None, at=0.0)
+try:
+    peers = fx.sec_sic_peers("AAA", n=3)
+    ok([t for t, _ in peers] == ["BBB", "DDD", "CCC"],
+       f"SEC peers: same industry code, closest revenue first, warrants and unlisted CIKs skipped ({peers})")
+    ok(peers[0][1] == "Bbb Inc", "peer names are tidied from the SEC's capitals")
+finally:
+    fx._sec_get = orig_get; fx._TICKER_MAP.update(map=None, at=0.0); fx._TTL_CACHE.clear()
+ok(fx._session() is fx._session(), "one pooled HTTP session is reused for SEC requests")
 
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)

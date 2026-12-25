@@ -157,5 +157,25 @@ at = fresh("BANK")
 pf = next((x for x in at.metric if x.label.startswith("Piotroski")), None)
 ok(pf is not None and pf.value == "n/a" and "banks" in str(pf.delta), "banks: Piotroski shown as not meaningful")
 
+# --- round 5: SEC cross-check, Compare when Yahoo can't profile the company ----------------------------------------
+at = fresh("COST")
+blob = text(at)
+ok("<b>Data check.</b> All 20 key figures" in blob, "the header says Yahoo's numbers match the SEC filings")
+ok("Data check: Yahoo's numbers against the SEC filings" in blob and "FY2026, which Yahoo hasn't added yet" in blob,
+   "Scores tab shows the year-by-year check and notices a year the SEC has first")
+ok("**Data check:** All 20 key figures" in blob, "export report carries the data-check line")
+at = fresh("USCO")
+go = [b for b in at.button if b.key == "cmp_go_USCO"]
+go[0].click().run()
+msel = [x for x in at.multiselect if x.key == "cmp_peers_USCO"]
+ok(not at.exception and bool(msel) and msel[0].value == ["WMT", "TGT", "BJ"],
+   f"no Yahoo industry: Compare suggests rivals by SEC industry code ({msel and msel[0].value})")
+ok("same SEC industry code" in msel[0].proto.help, "the suggestion source is explained")
+blob = text(at)
+row = blob[blob.find("?ticker=USCO"):]
+row = row[:row.find("</tr>")]
+ok("this report" in row and row.count("n/a") == 0,
+   "a company Yahoo can't profile still gets its valuation and Altman Z in Compare (currency from the SEC)")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall checks passed")
 sys.exit(1 if FAILS else 0)

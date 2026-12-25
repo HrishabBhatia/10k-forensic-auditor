@@ -18,7 +18,7 @@ class T:
     def get_history_metadata(s): return {"instrumentType": {"SPY": "ETF", "BTC-USD": "CRYPTOCURRENCY"}.get(s.t, "EQUITY"), "longName": "X",
                                           "regularMarketTime": __import__("pandas").to_datetime(1797454800, unit="s", utc=True).tz_convert("America/New_York")}
     def get_info(s):
-        if s.t == "FORN": raise RuntimeError("Yahoo profile blocked")  # foreign filer, currency unknown to Yahoo
+        if s.t in ("FORN", "USCO"): raise RuntimeError("Yahoo profile blocked")  # currency/industry unknown to Yahoo
         if s.t == "BANK": return {"longName": "Big Bank Corp", "financialCurrency": "USD", "sector": "Financial Services", "industry": "Banks - Diversified"}
         return {"longName": "Test Wholesale Corp", "financialCurrency": "USD", "sector": "Consumer Defensive", "industry": "Discount Stores",
                 "industryKey": "discount-stores"}
@@ -75,7 +75,12 @@ def _fake_sec(t, ua=None):
     return (*forensics.statements_from_companyfacts(sec_fixture.load()), "COSTCO WHOLESALE CORP /NEW")
 forensics.sec_statements = _fake_sec
 _FORN = {"form": "20-F", "name": "FOREIGN CO NV", "industry": "Semiconductors", "sic": 3674, "financial": False}
-forensics.sec_profile = lambda t, ua=None: dict(_FORN) if t == "FORN" else {}
+_USCO = {"form": "10-K", "name": "US WHOLESALE CO", "industry": "Retail-Variety Stores", "sic": 5331, "financial": False}
+forensics.sec_profile = lambda t, ua=None: dict(_FORN) if t == "FORN" else dict(_USCO) if t == "USCO" else {}
+# Peers by SEC industry code, for companies Yahoo can't place in an industry
+forensics.sec_sic_peers = lambda t, ua=None, n=8, subject_revenue=None: (
+    [("WMT", "Walmart Inc."), ("TGT", "Target Corp"), ("BJ", "BJ's Wholesale Club"), ("USCO", "US Wholesale")]
+    if t in ("USCO", "FORN") else [])
 # SEC revenue for FORN: EUR matches the statements in three years; USD (a convenience translation) is 9% off in one
 # Filing record: BAD restated and filed late; everyone else is clean
 def _fake_events(t, ua=None):
