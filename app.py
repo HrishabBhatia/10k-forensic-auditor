@@ -508,14 +508,17 @@ def sec_peers(ticker: str, ua: str, revenue: float | None) -> list[tuple[str, st
         return []
 
 
-def resolve_currency(t: str, mk: dict, ua: str) -> tuple[str | None, dict]:
-    """Reporting currency for a company: Yahoo's if it answered, else USD for 10-K filers (the SEC's word)."""
+def resolve_currency(t: str, mk: dict, ua: str, revenue: pd.Series | None = None) -> tuple[str | None, dict]:
+    """Reporting currency for a company: Yahoo's if it answered, else USD for 10-K filers (the SEC's word), else
+    for foreign filers the currency whose SEC-reported revenue matches the statements."""
     fc = mk.get("fin_currency")
     prof = {}
     if not fc or not mk.get("industry"):
         prof = load_profile(t, ua)
         if not fc and prof.get("form") == "10-K":
             fc = "USD"
+        elif not fc and prof.get("form") and revenue is not None:
+            fc = fx.match_currency(load_sec_revenue(t, ua), revenue)
     return fc, prof
 
 
@@ -528,8 +531,12 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple) -
     except Exception as e:
         return {"ticker": t, "error": str(e)[:160]}
     mk = load_market(t)
-    fc, prof = resolve_currency(t, mk, ua)
+    fc, prof = resolve_currency(t, mk, ua, pm["revenue"] if "revenue" in pm.columns else None)
     pc = mk.get("price_currency")
+    if fc and pc and fc != pc and not mk.get("fx_to_fin"):
+        _rate = load_fx(pc, fc)
+        if _rate:
+            mk = {**mk, "fx_to_fin": _rate}
     fl = fx.detect_flags(pm, **dict(th))
     fin_co = (fx.is_financial(pm, mk.get("sector"), mk.get("industry") or prof.get("industry"))
               or bool(prof.get("financial")))
@@ -982,6 +989,10 @@ def price_header():
 
 with band:
     price_header()
+
+if not mkt.get("industry_key") and not financial:
+    _rv0 = last.get("revenue")
+    _bg(sec_peers, ticker, sec_ua, round(float(_rv0), -6) if pd.notna(_rv0) else None)
 
 data_check = m.attrs.get("data_check") if data["source"].startswith("Yahoo") else None
 if data_check is not None:
