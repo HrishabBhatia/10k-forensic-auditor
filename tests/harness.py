@@ -37,8 +37,15 @@ class T:
             {"Name": ["NVIDIA Corp", "Microsoft Corp", "Apple Inc", "Berkshire Hathaway Inc Class B"],
              "Holding Percent": [0.07, 0.065, 0.06, 0.02]}, index=["NVDA", "MSFT", "AAPL", "BRK.B"]))
     @property
-    def fast_info(s): return types.SimpleNamespace(last_price=4.2 if s.t=="^TNX" else 0.92 if s.t.endswith("=X") else 970.5, market_cap=430e9, currency="USD",
-                                                       regular_market_previous_close=955.0, previous_close=900.0)
+    def fast_info(s):
+        if s.t == "NOCAP":  # Yahoo returns a price but its share-count lookup fails
+            class _FI:
+                last_price, currency, regular_market_previous_close, previous_close = 970.5, "USD", 955.0, 900.0
+                @property
+                def market_cap(self): raise KeyError("shares")
+            return _FI()
+        return types.SimpleNamespace(last_price=4.2 if s.t=="^TNX" else 0.92 if s.t.endswith("=X") else 970.5, market_cap=430e9, currency="USD",
+                                     regular_market_previous_close=955.0, previous_close=900.0)
 fake_yf.Ticker = T
 class Industry:  # Yahoo's top companies per industry, for the Compare tab's suggestions
     def __init__(s, key): s.key = key

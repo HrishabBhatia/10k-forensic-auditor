@@ -164,6 +164,11 @@ ok("<b>Data check.</b> All 20 key figures" in blob, "the header says Yahoo's num
 ok("Data check: Yahoo's numbers against the SEC filings" in blob and "FY2026, which Yahoo hasn't added yet" in blob,
    "Scores tab shows the year-by-year check and notices a year the SEC has first")
 ok("**Data check:** All 20 key figures" in blob, "export report carries the data-check line")
+at = fresh("NOCAP")
+mc = next((x for x in at.metric if x.label.startswith("Market cap")), None)
+ok(not at.exception and mc is not None and mc.label == "Market cap (est.)" and mc.value.startswith("$"),
+   f"no market cap from Yahoo: it's estimated from the price and diluted shares, and labelled ({mc and mc.label} {mc and mc.value})")
+ok(any(x.label.startswith("Altman Z") and x.value != "n/a" for x in at.metric), "so the Altman Z-Score still works")
 at = fresh("NOSEC")
 ok(not at.exception and "Not checked against the SEC filings this time" in text(at)
    and "datacheck gray" in text(at), "when the SEC data doesn't load, the report says the numbers are Yahoo's alone")
