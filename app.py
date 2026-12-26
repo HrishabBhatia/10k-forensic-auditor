@@ -13,7 +13,6 @@ from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
 from zoneinfo import ZoneInfo
 
-import anthropic
 import pandas as pd
 import plotly.graph_objects as go
 import requests
@@ -223,12 +222,18 @@ def load_sec_frames(ticker: str, ua: str) -> dict:
 @st.cache_data(ttl=900, show_spinner=False)
 def load_market(ticker: str) -> dict:
     out: dict = {}
-    try:
-        fi = yf.Ticker(ticker).fast_info
-        out.update(price=fi.last_price, market_cap=fi.market_cap, price_currency=fi.currency,
-                   prev_close=getattr(fi, "previous_close", None))
-    except Exception:
-        pass
+    for attempt in range(2):  # Yahoo's chart endpoint blips under load: one quick retry
+        try:
+            fi = yf.Ticker(ticker).fast_info
+            out.update(price=fi.last_price, price_currency=fi.currency, prev_close=getattr(fi, "previous_close", None))
+            try:  # market cap needs a separate share-count lookup; keep the price even if that part fails
+                out["market_cap"] = fi.market_cap
+            except Exception:
+                pass
+            break
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.6)
     yp = _yahoo_profile_state()
     if time.time() >= yp["fail_until"]:
         try:
@@ -278,12 +283,17 @@ def refresh_key() -> str:
 def live_quote(ticker: str, bucket: str) -> dict:
     """Last price and the change against the last regular-session close, the way Yahoo's quote page shows it.
     fast_info.previous_close counts after-hours trades, so regular_market_previous_close is used instead."""
-    try:
-        tk = yf.Ticker(ticker)
-        fi = tk.fast_info
-        price, prev = fi.last_price, fi.regular_market_previous_close
-    except Exception:
-        return {}
+    tk = None
+    for attempt in range(2):
+        try:
+            tk = yf.Ticker(ticker)
+            fi = tk.fast_info
+            price, prev = fi.last_price, fi.regular_market_previous_close
+            break
+        except Exception:
+            if attempt:
+                return {}
+            time.sleep(0.6)
     out = {"price": float(price) if price else None, "prev_close": float(prev) if prev else None}
     try:  # same request as the prices above: fast_info has already loaded the chart metadata
         ts = (tk.get_history_metadata() or {}).get("regularMarketTime")
@@ -544,6 +554,8 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple) -
     if fin_co:
         lvl, head = "gray", "Not a fit (financial)"
     mcap = mk.get("market_cap")
+    if not mcap and mk.get("price") and fc and pc == fc and "shares" in pm.columns and pd.notna(pm["shares"].iloc[-1]):
+        mcap = float(mk["price"]) * float(pm["shares"].iloc[-1])  # same estimate as the main report
     mcap_f = (mcap if fc and pc == fc else mcap * mk["fx_to_fin"] if mcap and fc and mk.get("fx_to_fin") else None)
     v = fx.valuation(pm, mcap_f, mk.get("treasury_10y")) if mcap_f and not fin_co else {}
     oe = pm["owner_earnings"].dropna()
@@ -594,8 +606,15 @@ def split_sections(text: str, parser_version: str = fx.PARSER_VERSION, form: str
     return fx.extract_sections(text, form)
 
 
+def _anthropic():
+    """Imported on first use: only the optional 'Write the memo with Claude' button needs it, and loading it at
+    startup added about a second to every cold start."""
+    import anthropic
+    return anthropic
+
+
 def stream_memo(api_key: str, model: str, system: str, user: str):
-    client = anthropic.Anthropic(api_key=api_key)
+    client = _anthropic().Anthropic(api_key=api_key)
     with client.messages.stream(
         model=model, max_tokens=4000, system=system,
         messages=[{"role": "user", "content": user}],
@@ -960,6 +979,10 @@ def live_price_and_cap() -> tuple[float | None, float | None, dict]:
 _p_now, _cap_now, _ = live_price_and_cap()
 if _cap_now:
     mkt = {**mkt, "price": _p_now, "market_cap": _cap_now}
+elif _p_now and ccy_verified and price_ccy == currency and pd.notna(last.get("shares")) and last.get("shares") > 0:
+    # Yahoo's share-count lookup failed but the price came back: price x latest diluted shares is close enough
+    # for yields and multiples (not for ADRs, whose shares and listing differ, hence the same-currency check).
+    mkt = {**mkt, "price": _p_now, "market_cap": float(_p_now) * float(last["shares"]), "mcap_est": True}
 mcap_fin = None
 if mkt.get("market_cap") and ccy_verified:
     mcap_fin = mkt["market_cap"] if price_ccy == currency else (
@@ -1139,7 +1162,9 @@ def valuation_row():
     with st.container(key="vals"):
         v1, v2, v3, v4 = st.columns(4)
     v1.metric("Share price", f"{fx.currency_prefix(price_ccy)}{price:,.2f}" if price else "n/a", help=HELP["price"])
-    v2.metric("Market cap", fx.fmt_money(v["market_cap"], cur), help=HELP["mcap"])
+    v2.metric("Market cap" + (" (est.)" if mkt.get("mcap_est") else ""), fx.fmt_money(v["market_cap"], cur),
+              help=HELP["mcap"] + (" Estimated as price × diluted shares, because Yahoo didn't return a market cap "
+                                   "this time." if mkt.get("mcap_est") else ""))
     v3.metric(
         "Owner-earnings yield", fx.fmt_pct(v["oe_yield"]),
         (f"{v['spread'] * 100:+.1f} pts vs 10-yr ({fx.fmt_pct(v['treasury_10y'])})"
@@ -1610,6 +1635,7 @@ with tab_c:
             st.caption("The free analysis above uses transparent rules. Claude reads the same sections and writes a "
                        "narrative memo. Paste a key under **Settings** at the top of the page to enable it.")
             if st.button("Write the memo with Claude", disabled=not api_key):
+                anthropic = _anthropic()
                 system, user = fx.build_memo_prompt(ticker, company, m, flags, sec, filing["note"], cur)
                 try:
                     with st.container(border=True):
