@@ -173,6 +173,9 @@ at = fresh("GONE")
 _w = " ".join(w.value for w in at.warning)
 ok(not at.exception and "hasn't traded since" in _w and "history, not a live quote" in _w,
    "a ticker that stopped trading weeks ago says so instead of passing its last price off as live")
+at = fresh("NOTIME")
+ok(not at.exception and any("hasn't traded in the past month" in w.value for w in at.warning),
+   "a ticker whose quote lost its trade time and has no daily bars is also flagged as no longer trading")
 at = fresh("COST")
 ok(not any("hasn't traded" in w.value for w in at.warning), "a normally trading ticker gets no such notice")
 ok(not any("not meaningful for financials" in str(mm.delta) for mm in at.metric), "no metric says 'banks' any more")

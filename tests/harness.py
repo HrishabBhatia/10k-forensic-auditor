@@ -15,7 +15,13 @@ class T:
             return
         s.income_stmt, s.balance_sheet, s.cashflow = ((F.bad_inc, F.bad_bal, F.bad_cf) if bad else (F.inc, F.bal, F.cf))
         if t in EMPTY: s.income_stmt = s.balance_sheet = s.cashflow = F.inc.iloc[0:0, 0:0]
-    def get_history_metadata(s): return {"instrumentType": {"SPY": "ETF", "BTC-USD": "CRYPTOCURRENCY"}.get(s.t, "EQUITY"), "longName": "X",
+    def history(s, **kw):
+        import pandas as pd
+        if s.t == "NOTIME": return pd.DataFrame({"Close": []})  # no daily bars: stopped trading
+        return pd.DataFrame({"Close": [970.5]}, index=pd.DatetimeIndex([pd.Timestamp.now(tz="America/New_York")]))
+    def get_history_metadata(s):
+        if s.t == "NOTIME": return {"instrumentType": "EQUITY", "longName": "X"}  # Yahoo drops the trade time
+        return {"instrumentType": {"SPY": "ETF", "BTC-USD": "CRYPTOCURRENCY"}.get(s.t, "EQUITY"), "longName": "X",
                                           # GONE stopped trading weeks ago (acquired); everyone else traded an hour ago
                                           "regularMarketTime": (__import__("pandas").Timestamp.now(tz="UTC")
                                                                 - __import__("pandas").Timedelta(days=55 if s.t == "GONE" else 0, hours=1)
