@@ -1163,7 +1163,7 @@ WC_SKIP = re.compile(r"Cash|OperatingCapital$|OperatingAssets$|OperatingLiabilit
                      r"Deposits|Securities|Loans|Investments|FinanceReceivable|Derivative", re.I)
 WC_LIAB = re.compile(r"Liabilit|Payable|Accrued|DeferredRevenue|DeferredIncome|CustomerAdvances|Customer.*Deposit|"
                      r"ContractWithCustomerLiability|DueTo|Provision", re.I)
-SEC_FACTS_VERSION = "2026-12-27d"  # bump when the tags or alternates change, so cached SEC data is rebuilt
+SEC_FACTS_VERSION = "2026-12-27e"  # bump when the tags or alternates change, so cached SEC data is rebuilt
 ANNUAL_XBRL_FORMS = ("10-K", "10-K/A", "10-KT", "10-KT/A", "20-F", "20-F/A", "40-F", "40-F/A")
 XBRL_DURATION = {"revenue", "gross_profit", "net_income", "net_income_cont", "net_income_disc", "da", "impairment",
                  "change_wc", "capex", "ocf", "sbc", "sga", "ebit", "operating_income",
@@ -1284,6 +1284,20 @@ def statements_from_companyfacts(facts: dict):
         for extra in (comp, dep):
             if extra is not None:
                 series["da"] = series["da"].combine_first(extra) if "da" in series else extra.dropna()
+
+    # EBIT for companies whose income statement has no operating-income line (Nike): pre-tax profit plus
+    # interest expense
+    pretax_tags = {"us-gaap": ["IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+                               "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
+                               "IncomeLossFromContinuingOperationsBeforeIncomeTaxesDomestic"],
+                   "ifrs-full": ["ProfitLossBeforeTax"]}[taxonomy]
+    interest_tags = {"us-gaap": ["InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt"],
+                     "ifrs-full": ["FinanceCosts", "InterestExpense"]}[taxonomy]
+    pretax = next((x for t in pretax_tags[:2] if (x := annual(t, "ebit")) is not None), None)
+    if pretax is not None:
+        interest = next((x for t in interest_tags if (x := annual(t, "ebit")) is not None), None)
+        est = pretax + interest.abs().reindex(pretax.index).fillna(0) if interest is not None else pretax
+        series["ebit"] = series["ebit"].combine_first(est) if "ebit" in series else est
 
     # Working capital from the itemised cash-flow lines, in cash terms (a build is negative)
     if taxonomy == "us-gaap":

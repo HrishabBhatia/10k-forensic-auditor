@@ -1293,8 +1293,8 @@ def priced_in():
         body += (f"<tr><td>{name}</td><td class='num'>{g:+.1%} a year</td><td class='num'>{fx.fmt_money(v, cur)}</td>"
                  f"<td class='num'>{per_share}</td><td class='num'><span class='pill {'green' if up >= 0 else 'red'}'>"
                  f"{up:+.0%}</span></td></tr>")
-    show("<table class='dcf'><thead><tr><th>Scenario</th><th>Owner-earnings growth</th><th>Business worth</th>"
-         "<th>Per share</th><th>vs today</th></tr></thead><tbody>" + body + "</tbody></table>"
+    show("<div class='tblwrap'><table class='dcf'><thead><tr><th>Scenario</th><th>Owner-earnings growth</th>"
+         "<th>Business worth</th><th>Per share</th><th>vs today</th></tr></thead><tbody>" + body + "</tbody></table></div>"
          "<div class='note'>A two-stage discounted cash flow on owner earnings, not analyst forecasts. Small changes "
          "to the inputs move the answer a lot, so treat it as a range, not a price target.</div>")
 
@@ -1449,9 +1449,9 @@ with tab_s:
              f"{_pill(mscore['zone'], mscore['label'])}. Beneish's cut-off is −1.78: above it, a company looked more "
              "like the manipulators in his sample than the honest reporters. Most healthy companies sit between "
              "−3 and −2.2.</p>"
-             "<table class='scoretbl'><thead><tr><th>Input</th><th>Value</th><th>Weight</th><th>Adds</th></tr></thead>"
+             "<div class='tblwrap'><table class='scoretbl'><thead><tr><th>Input</th><th>Value</th><th>Weight</th><th>Adds</th></tr></thead>"
              f"<tbody>{rows}<tr><td><b>Constant</b></td><td></td><td></td><td class='num'>−4.840</td></tr></tbody>"
-             "</table>")
+             "</table></div>")
     else:
         show("<div class='note'>Not shown: " + ("Beneish built the model on industrial companies; it doesn't fit a "
              "bank's balance sheet." if financial else "needs at least two years of receivables, sales, total "
@@ -1469,8 +1469,8 @@ with tab_s:
              "Above 2.99 is safe and below 1.81 is the distress zone, where most of Altman's bankrupt companies sat "
              "two years before failing. Asset-light businesses (software, services) score high almost by default, "
              "so the model says most about capital-heavy companies.</p>"
-             "<table class='scoretbl'><thead><tr><th>Ratio</th><th>Value</th><th>Weight</th><th>Adds</th></tr></thead>"
-             f"<tbody>{rows}</tbody></table>")
+             "<div class='tblwrap'><table class='scoretbl'><thead><tr><th>Ratio</th><th>Value</th><th>Weight</th><th>Adds</th></tr></thead>"
+             f"<tbody>{rows}</tbody></table></div>")
     else:
         show("<div class='note'>Not shown: " + ("the model doesn't fit banks, insurers or REITs." if financial else
              "needs a market cap plus total liabilities and operating profit on the balance sheet.") + "</div>")
@@ -1483,7 +1483,7 @@ with tab_s:
         show(f"<p>{fx.fy_label(fscore['year'])} against the year before: <b>{fscore['score']} of {fscore['out_of']}</b> "
              f"{_pill(fscore['zone'], fscore['label'])}. Piotroski found that cheap stocks scoring 8-9 went on to beat "
              "those scoring 0-1 by a wide margin.</p>"
-             f"<table class='scoretbl'><thead><tr><th>Test</th><th>Result</th></tr></thead><tbody>{rows}</tbody></table>")
+             f"<div class='tblwrap'><table class='scoretbl'><thead><tr><th>Test</th><th>Result</th></tr></thead><tbody>{rows}</tbody></table></div>")
     else:
         show("<div class='note'>Not shown: " + ("gross margin, the current ratio and asset turnover don't mean "
              "the same thing for a bank, so the tests don't apply." if financial else "needs at least two years of "
@@ -1511,7 +1511,7 @@ with tab_s:
         rows = "".join(f"<tr><td>{a}</td><td class='num'>{b} shares</td>"
                        f"<td class='num'>{'' if pd.isna(c) else f'{int(c)} trades'}</td></tr>" for a, b, c in cells)
         _np = insiders.get("net_pct")
-        show(f"<table class='scoretbl'><tbody>{rows}</tbody></table>"
+        show(f"<div class='tblwrap'><table class='scoretbl'><tbody>{rows}</tbody></table></div>"
              + (f"<p>Net change in insider holdings: <b>{_np:+.1%}</b>.</p>" if pd.notna(_np) else "")
              + "<div class='note'>From Form 4 filings via Yahoo Finance. Acquisitions include stock awards and "
                "option exercises, not just open-market buys. Selling is common (taxes, planned sales); several "
