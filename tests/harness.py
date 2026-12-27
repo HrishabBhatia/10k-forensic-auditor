@@ -29,6 +29,9 @@ class T:
     def get_info(s):
         if s.t in ("FORN", "USCO"): raise RuntimeError("Yahoo profile blocked")  # currency/industry unknown to Yahoo
         if s.t == "BANK": return {"longName": "Big Bank Corp", "financialCurrency": "USD", "sector": "Financial Services", "industry": "Banks - Diversified"}
+        if s.t == "INFOCAP":  # the profile carries the whole company's market cap (all share classes)
+            return {"longName": "Two Class Corp", "financialCurrency": "USD", "sector": "Consumer Defensive",
+                    "industry": "Discount Stores", "industryKey": "discount-stores", "marketCap": 612e9, "currency": "USD"}
         return {"longName": "Test Wholesale Corp", "financialCurrency": "USD", "sector": "Consumer Defensive", "industry": "Discount Stores",
                 "industryKey": "discount-stores"}
     @property

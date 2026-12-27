@@ -169,6 +169,10 @@ mc = next((x for x in at.metric if x.label.startswith("Market cap")), None)
 ok(not at.exception and mc is not None and mc.label == "Market cap (est.)" and mc.value.startswith("$"),
    f"no market cap from Yahoo: it's estimated from the price and diluted shares, and labelled ({mc and mc.label} {mc and mc.value})")
 ok(any(x.label.startswith("Altman Z") and x.value != "n/a" for x in at.metric), "so the Altman Z-Score still works")
+at = fresh("INFOCAP")
+mc = next((x for x in at.metric if x.label.startswith("Market cap")), None)
+ok(not at.exception and mc is not None and mc.value == "$612.00B" and mc.label == "Market cap",
+   f"the profile's market cap is used when Yahoo gives one, without a separate share-count lookup ({mc and mc.value})")
 at = fresh("COST")
 _md = " ".join(str(x.value) for x in at.markdown)
 ok("Where the owner earnings went" in _md and "returned" in _md and "shareholder yield" in _md,
