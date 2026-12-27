@@ -47,6 +47,12 @@ class T:
              "Holding Percent": [0.07, 0.065, 0.06, 0.02]}, index=["NVDA", "MSFT", "AAPL", "BRK.B"]))
     @property
     def fast_info(s):
+        if s.t == "NOTIME":  # delisted: a last price survives, the previous close doesn't
+            class _Gone:
+                last_price, currency, market_cap, previous_close = 19.31, "USD", 37e9, 19.31
+                @property
+                def regular_market_previous_close(self): raise KeyError("regularMarketPreviousClose")
+            return _Gone()
         if s.t == "NOCAP":  # Yahoo returns a price but its share-count lookup fails
             class _FI:
                 last_price, currency, regular_market_previous_close, previous_close = 970.5, "USD", 955.0, 900.0
