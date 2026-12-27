@@ -217,6 +217,7 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
     """capex_basis: "total" subtracts all CapEx (conservative); "maintenance" subtracts
     only the Greenwald estimate of maintenance CapEx, which is closer to what Buffett meant."""
     m = fin.copy()
+    m.attrs = {}  # pandas deep-copies attrs on every column operation; the data-check report goes back on at the end
     # After gaps were filled from the filing: EBIT falls back to operating income, liabilities to assets - equity
     if "operating_income" in m.columns:
         m["ebit"] = m["ebit"].fillna(m["operating_income"])
@@ -315,7 +316,8 @@ def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total",
     rep = None
     if backup is not None:
         try:
-            fin, rep = reconcile(fin, build_financials(*backup), alts=backup_alts)
+            sec = build_financials(*backup)
+            fin, rep = reconcile(fin, sec, alts=backup_alts)
         except Exception:
             rep = None
         fin.attrs["data_check"] = rep

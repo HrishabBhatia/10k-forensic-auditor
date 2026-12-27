@@ -233,33 +233,51 @@ def load_sec_frames(ticker: str, ua: str, facts_version: str = fx.SEC_FACTS_VERS
 
 @st.cache_data(ttl=900, show_spinner=False)
 def load_market(ticker: str) -> dict:
-    out: dict = {}
-    for attempt in range(2):  # Yahoo's chart endpoint blips under load: one quick retry
-        try:
-            fi = yf.Ticker(ticker).fast_info
-            out.update(price=fi.last_price, price_currency=fi.currency, prev_close=getattr(fi, "previous_close", None))
-            try:  # market cap needs a separate share-count lookup; keep the price even if that part fails
-                out["market_cap"] = fi.market_cap
-            except Exception:
-                pass
-            break
-        except Exception:
-            if attempt == 0:
-                time.sleep(0.6)
+    """Price, market cap and Yahoo's company profile. The price (chart endpoint) and the profile (quoteSummary) are
+    separate requests, so they run side by side; the profile's market cap saves a third, share-count request."""
     yp = _yahoo_profile_state()
-    if time.time() >= yp["fail_until"]:
+
+    def price_part() -> dict:
+        for attempt in range(2):  # Yahoo's chart endpoint blips under load: one quick retry
+            try:
+                fi = yf.Ticker(ticker).fast_info
+                return {"price": fi.last_price, "price_currency": fi.currency,
+                        "prev_close": getattr(fi, "previous_close", None), "_fi": fi}
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.6)
+        return {}
+
+    def profile_part() -> dict:
+        if time.time() < yp["fail_until"]:
+            return {}
         try:
             info = yf.Ticker(ticker).get_info()
             if not (info.get("financialCurrency") or info.get("industry")):
                 raise LookupError("empty profile")
-            out.update(name=info.get("longName") or info.get("shortName"), sector=info.get("sector"),
-                       industry=info.get("industry"), fin_currency=info.get("financialCurrency"),
-                       industry_key=info.get("industryKey"))
             yp["fails"] = 0
+            return {"name": info.get("longName") or info.get("shortName"), "sector": info.get("sector"),
+                    "industry": info.get("industry"), "fin_currency": info.get("financialCurrency"),
+                    "industry_key": info.get("industryKey"), "_cap": info.get("marketCap"),
+                    "_cap_ccy": info.get("currency")}
         except Exception:
             yp["fails"] += 1
             if yp["fails"] >= 3:  # three in a row: Yahoo is blocking us, not just missing this company
                 yp["fail_until"], yp["fails"] = time.time() + 900, 0
+            return {}
+
+    with ThreadPoolExecutor(2) as ex:
+        f_price, f_prof = ex.submit(price_part), ex.submit(profile_part)
+        pr, prof = f_price.result(), f_prof.result()
+    out: dict = {k: v for k, v in {**pr, **prof}.items() if not k.startswith("_")}
+    cap = prof.get("_cap")
+    if cap and cap > 0 and (prof.get("_cap_ccy") in (None, pr.get("price_currency"))):
+        out["market_cap"] = float(cap)
+    elif pr.get("_fi") is not None:
+        try:  # market cap needs a separate share-count lookup; keep the price even if that part fails
+            out["market_cap"] = pr["_fi"].market_cap
+        except Exception:
+            pass
     if not out.get("name"):
         try:
             meta = yf.Ticker(ticker).get_history_metadata()
