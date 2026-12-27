@@ -600,5 +600,31 @@ ok(not fx.is_financial(fx.compute_metrics(cbre), "Real Estate", "Real Estate Ser
    "a property broker (CBRE, Opendoor) isn't treated as a balance-sheet business")
 ok(fx.is_financial(fx.compute_metrics(cbre), "Real Estate", "REIT - Industrial"), "REITs still are")
 
+
+# --- round 7b: half-loaded newest year, EBIT stand-in, liabilities after fills ---------------------------------------
+part = _fin(revenue=[10e9, 11e9, 12e9, 13e9], net_income=[1e9, 1.1e9, 1.2e9, 1.3e9], da=[0.2e9, 0.2e9, 0.2e9, np.nan],
+            capex=[-0.3e9] * 4, change_wc=[-0.1e9, -0.1e9, -0.1e9, np.nan], ocf=[1.2e9, 1.3e9, 1.4e9, 1.5e9],
+            total_assets=[20e9] * 4, equity=[8e9] * 4, ebit=[1.5e9, 1.6e9, np.nan, np.nan],
+            operating_income=[1.4e9, 1.5e9, 1.7e9, 1.8e9])
+pi, pb, pc = (pd.DataFrame(index=[]),) * 3
+mp = fx.compute_metrics(part)
+ok(mp["ebit"].iloc[2] == 1.7e9 and mp["ebit"].iloc[0] == 1.5e9, "a missing EBIT falls back to operating income only")
+ok(mp["total_liabilities"].iloc[-1] == 12e9, "total liabilities come from assets minus equity when not given")
+# audit() works on statements, so trim by hand the way it does
+cut = mp.dropna(subset=["net_income", "ocf"])
+ok(pd.isna(cut["owner_earnings"].iloc[-1]) and cut["owner_earnings"].iloc[:-1].notna().all(),
+   "the fixture's newest year is half-loaded")
+def _stmts(frame):
+    out = {"income": {}, "balance": {}, "cashflow": {}}
+    for col in frame.columns:
+        if frame[col].notna().any():
+            out[fx.XBRL_STATEMENT.get(col, "balance") if col != "change_wc" else "cashflow"][fx.LABELS[col][0]] = frame[col]
+    return [pd.DataFrame(out[k]).T for k in ("income", "balance", "cashflow")]
+ma = fx.audit(*_stmts(part), years=4)
+ok(ma.attrs["partial_year"] == part.index[-1] and len(ma) == 3 and ma["owner_earnings"].notna().all(),
+   "audit() ends the report at the last complete year and records the half-loaded one")
+mfull = fx.audit(*_stmts(part.iloc[:-1]), years=4)
+ok(mfull.attrs["partial_year"] is None and len(mfull) == 3, "complete data drops nothing")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
