@@ -181,8 +181,11 @@ def _yahoo_statements(ticker: str):
         if wait:
             time.sleep(wait)
         try:
-            t = yf.Ticker(ticker)
-            inc, bal, cf = t.income_stmt, t.balance_sheet, t.cashflow
+            # Three separate Yahoo requests: run them side by side rather than one after another. A small pool of
+            # its own, since this itself often runs inside the shared background pool.
+            with ThreadPoolExecutor(3) as ex:
+                inc, bal, cf = ex.map(lambda attr: getattr(yf.Ticker(ticker), attr),
+                                      ("income_stmt", "balance_sheet", "cashflow"))
             if any(df is not None and not df.empty for df in (inc, bal, cf)):
                 return inc, bal, cf
             raise LookupError("Yahoo has no financial statements for this ticker")
@@ -304,6 +307,17 @@ def live_quote(ticker: str, bucket: str) -> dict:
             out["time"] = pd.Timestamp(ts).tz_convert("UTC").to_pydatetime()
     except Exception:
         pass
+    if "time" not in out:  # acquired or delisted tickers (Kenvue) keep a price but lose the trade time
+        try:
+            h = tk.history(period="1mo", interval="1d")
+            if h is not None and len(h):
+                last_bar = pd.Timestamp(h.index[-1])
+                last_bar = last_bar.tz_localize("UTC") if last_bar.tzinfo is None else last_bar.tz_convert("UTC")
+                out["time"] = last_bar.to_pydatetime()
+            else:
+                out["no_trades"] = True  # no daily bar in a month
+        except Exception:
+            pass
     return out
 
 
@@ -1024,29 +1038,33 @@ if not mkt.get("industry_key") and not financial:
     _rv0 = last.get("revenue")
     _bg(sec_peers, ticker, sec_ua, round(float(_rv0), -6) if pd.notna(_rv0) else None)
 
-data_check = m.attrs.get("data_check") if data["source"].startswith("Yahoo") else None
-if data_check is not None:
-    _dc_level, _dc_line = fx.data_check_summary(data_check, list(m.index))
-    show(ui.data_check_line(_dc_level, _dc_line))
-elif data["source"].startswith("Yahoo") and currency == "USD":
-    show(ui.data_check_line("gray", "Not checked against the SEC filings this time: the SEC's XBRL data for this "
-                                    "ticker didn't load or has no annual statements yet (a new holding company, "
-                                    "for example). The numbers below are Yahoo's alone."))
-
 # A ticker whose last trade is weeks old has usually been acquired or delisted (Kenvue, bought by Kimberly-Clark
 # in November 2026). Yahoo keeps serving its old statements and final price, which would otherwise read as live.
 _gone = None
-_qt = live_quote(ticker, refresh_key()).get("time")
-if _qt is not None and datetime.now(timezone.utc) - _qt > timedelta(days=10):
+_q0 = live_quote(ticker, refresh_key())
+_qt = _q0.get("time")
+if _q0.get("no_trades") or (_qt is not None and datetime.now(timezone.utc) - _qt > timedelta(days=10)):
     try:
         _gone = "unlisted" if ticker.upper().replace(".", "-") not in fx.sec_ticker_map(sec_ua) else "stale"
     except Exception:
         _gone = "stale"
-    st.warning(f"**{ticker} hasn't traded since {_qt.astimezone(ET):%-d %B %Y}.** "
+    _since = f"since {_qt.astimezone(ET):%-d %B %Y}" if _qt is not None else "in the past month"
+    st.warning(f"**{ticker} hasn't traded {_since}.** "
                + ("It's no longer in the SEC's list of listed companies, which usually means it was acquired, merged "
                   "or delisted. " if _gone == "unlisted" else "It may have been suspended, delisted or acquired. ")
                + "The figures below are its last reported results and the valuation uses that final price, so read "
                  "this as history, not a live quote.", icon=":material/history:")
+
+data_check = m.attrs.get("data_check") if data["source"].startswith("Yahoo") else None
+if data_check is not None:
+    _dc_level, _dc_line = fx.data_check_summary(data_check, list(m.index))
+    show(ui.data_check_line(_dc_level, _dc_line))
+elif _gone == "unlisted":
+    show(ui.data_check_line("gray", "Not checked against the SEC filings: the ticker is no longer in the SEC's list."))
+elif data["source"].startswith("Yahoo") and currency == "USD":
+    show(ui.data_check_line("gray", "Not checked against the SEC filings this time: the SEC's XBRL data for this "
+                                    "ticker didn't load or has no annual statements yet (a new holding company, "
+                                    "for example). The numbers below are Yahoo's alone."))
 
 if financial:
     v_level, v_head, v_sub = ("gray", "Not a fit for this framework",

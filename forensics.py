@@ -1117,7 +1117,8 @@ CHECK_ALTS: dict[str, dict[str, list[str]]] = {
                   "PurchaseOfPropertyPlantAndEquipment"],
     },
 }
-CAPEX_ADDONS = {"us-gaap": ["PaymentsToDevelopSoftware", "PaymentsForSoftware", "PaymentsToAcquireIntangibleAssets"],
+CAPEX_ADDONS = {"us-gaap": ["PaymentsToDevelopSoftware", "PaymentsForSoftware", "PaymentsToAcquireSoftware",
+                            "PaymentsToAcquireIntangibleAssets"],
                 "ifrs-full": ["PurchaseOfIntangibleAssetsClassifiedAsInvestingActivities"]}
 ANNUAL_XBRL_FORMS = ("10-K", "10-K/A", "10-KT", "10-KT/A", "20-F", "20-F/A", "40-F", "40-F/A")
 XBRL_DURATION = {"revenue", "gross_profit", "net_income", "net_income_cont", "net_income_disc", "da", "capex", "ocf", "sbc", "sga", "ebit",
