@@ -648,6 +648,11 @@ ok("borrowed" in (fx.capital_allocation(borrow) or {}).get("warning", ""),
 dil = mca.copy(); dil["shares"] = [440e6, 445e6, 450e6, 455e6]; dil["dividends"] = 0.0
 ok("didn't shrink" in (fx.capital_allocation(dil) or {}).get("warning", ""),
    "buybacks that only offset stock pay are called out")
+neg = mca.copy(); neg["owner_earnings"] = -3e9
+ok("owner earnings added up to -$12.00B" in fx.capital_allocation(neg)["line"] and "yet it returned" in fx.capital_allocation(neg)["line"],
+   f"negative owner earnings read sensibly: {fx.capital_allocation(neg)['line'][:110]}")
+tiny = dil.copy(); tiny["dividends"] = 5e9; tiny["net_buybacks"] = 0.01e9
+ok(not (fx.capital_allocation(tiny) or {}).get("warning"), "token buybacks next to big dividends (TSMC) don't trigger the warning")
 none = mca.copy(); none[["dividends", "net_buybacks"]] = np.nan
 ok(fx.capital_allocation(none) is None, "no payout data, no section")
 ok(any(r[1] == "net_buybacks" for r in fx.TABLE_ROWS) and "Dividends paid" in fx.metrics_csv(mca),
