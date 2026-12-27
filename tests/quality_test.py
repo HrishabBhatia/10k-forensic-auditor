@@ -633,5 +633,25 @@ nke = {"NetIncomeLoss": _u([_y(2025, 3.2e9), _y(2026, 3.0e9)]),
 ok(fx.build_financials(*fx.statements_from_companyfacts({"facts": {"us-gaap": nke}}))["ebit"].iloc[-1] == 4.05e9,
    "without an operating-income line, EBIT is pre-tax profit plus interest expense (so Altman still works)")
 
+
+# --- round 8: capital allocation ----------------------------------------------------------------------------------
+mca = fx.compute_metrics(fx.build_financials(FX.inc, FX.bal, FX.cf)).dropna(subset=["net_income", "ocf"]).tail(4)
+ca = fx.capital_allocation(mca, 460e9)
+ok(ca is not None and abs(ca["dividends"] - 14.0e9) < 1e6 and abs(ca["net_buybacks"] - 2.72e9) < 1e6,
+   "dividends and net buybacks are summed over the shown years, as positive amounts")
+ok("returned" in ca["line"] and "dividends" in ca["line"] and "shareholder yield" in ca["line"]
+   and "paid down" in ca["line"], f"the summary reads naturally: {ca['line']}")
+ok(abs(ca["yield"] - (2.2e9 + 0.9e9) / 460e9) < 1e-9, "shareholder yield uses the latest year over market cap")
+borrow = mca.copy(); borrow["dividends"] = borrow["owner_earnings"] * 1.5; borrow["debt_net"] = 3e9
+ok("borrowed" in (fx.capital_allocation(borrow) or {}).get("warning", ""),
+   "payouts above owner earnings while debt rises are called out")
+dil = mca.copy(); dil["shares"] = [440e6, 445e6, 450e6, 455e6]; dil["dividends"] = 0.0
+ok("didn't shrink" in (fx.capital_allocation(dil) or {}).get("warning", ""),
+   "buybacks that only offset stock pay are called out")
+none = mca.copy(); none[["dividends", "net_buybacks"]] = np.nan
+ok(fx.capital_allocation(none) is None, "no payout data, no section")
+ok(any(r[1] == "net_buybacks" for r in fx.TABLE_ROWS) and "Dividends paid" in fx.metrics_csv(mca),
+   "the full table and the CSV export carry the payout rows")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)

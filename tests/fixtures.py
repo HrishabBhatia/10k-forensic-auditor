@@ -18,7 +18,11 @@ bal = frame({"Total Assets":[77e9,69e9,68e9,64e9,59e9],"Receivables":[3.2e9,2.7e
 cf  = frame({"Operating Cash Flow":[13.3e9,11.3e9,11.1e9,7.4e9,np.nan],"Depreciation And Amortization":[2.4e9,2.2e9,2.1e9,1.9e9,np.nan],
              "Capital Expenditure":[-5.5e9,-4.7e9,-4.3e9,-3.9e9,np.nan],"Change In Working Capital":[1.2e9,0.5e9,1.5e9,-1.9e9,np.nan],
              "Net Income From Continuing Operations":[8.1e9,7.4e9,6.3e9,5.8e9,np.nan],
-             "Stock Based Compensation":[0.95e9,0.82e9,0.77e9,0.72e9,np.nan]})
+             "Stock Based Compensation":[0.95e9,0.82e9,0.77e9,0.72e9,np.nan],
+             # capital allocation (2024 includes the $15 special dividend)
+             "Cash Dividends Paid":[-2.2e9,-8.6e9,-1.7e9,-1.5e9,np.nan],
+             "Repurchase Of Capital Stock":[-0.9e9,-0.7e9,-0.68e9,-0.44e9,np.nan],
+             "Net Issuance Payments Of Debt":[-0.1e9,-0.1e9,-0.8e9,-0.8e9,np.nan]})
 # A deliberately ugly company: earnings ahead of cash, receivables ballooning, capex heavy
 cols2 = cols[:4]
 def f2(rows): return pd.DataFrame(rows, index=cols2).T
