@@ -1114,6 +1114,10 @@ if capex_basis == "maintenance" and not m.attrs.get("has_ppe"):
 if not ccy_verified:
     notes.append(f"Couldn't confirm the reporting currency, so figures are assumed to be in {currency} and the "
                  "valuation row is hidden.")
+if m.attrs.get("partial_year") is not None:
+    notes.append(f"{fx.fy_label(m.attrs['partial_year'])} is left out: its annual report was filed recently and the "
+                 "cash-flow detail owner earnings need (working capital, D&A) isn't in Yahoo's or the SEC's data yet. "
+                 f"The report runs through {fy[-1]} and will pick the new year up once the data arrives.")
 for _d in m.attrs.get("disc_ops") or []:
     if _d["date"] in m.index:
         notes.append(f"{fx.fy_label(_d['date'])} net income of {fx.fmt_money(_d['reported'], cur)} includes "
@@ -1149,7 +1153,8 @@ with st.container(key="kpis_fin" if financial else "kpis"):
     k1.metric(f"Owner earnings {fy[-1]}", fx.fmt_money(last["owner_earnings"], cur),
               f"{fx.fmt_x(last['oe_to_ni'])} net income" if pd.notna(last["oe_to_ni"]) else
               f"net loss of {fx.fmt_money(-_ni_last, cur)}" if pd.notna(_ni_last) and _ni_last < 0 else
-              "net income not reported", delta_color="off", delta_arrow="off", help=HELP["oe"])
+              "cash-flow detail not reported" if pd.isna(last["owner_earnings"]) else "net income not reported",
+              delta_color="off", delta_arrow="off", help=HELP["oe"])
     k2.metric(f"Owner earnings / NI ({len(m)} yrs)", fx.fmt_pct(cum_ratio), f"{fy[0]}–{fy[-1]} combined",
               delta_color="off", delta_arrow="off", help=HELP["oe_ni"])
     k3.metric(f"Accruals ratio {fy[-1]}", fx.fmt_pct(last["accruals_ratio"]),

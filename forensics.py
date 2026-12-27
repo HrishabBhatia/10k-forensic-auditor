@@ -67,6 +67,7 @@ LABELS: dict[str, list[str]] = {
     # For the classic scores (Beneish M, Altman Z, Piotroski F) and the dilution check
     "sga": ["Selling General And Administration", "Selling General And Administrative Expense"],
     "ebit": ["EBIT", "Operating Income"],
+    "operating_income": ["Operating Income"],  # stands in for EBIT in a year Yahoo hasn't given EBIT
     "retained_earnings": ["Retained Earnings"],
     "total_liabilities": ["Total Liabilities Net Minority Interest", "Total Liabilities"],
     "equity": ["Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"],
@@ -98,6 +99,7 @@ SOURCES: dict[str, tuple[str, ...]] = {
     "current_debt": ("balance",),
     "sga": ("income",),
     "ebit": ("income",),
+    "operating_income": ("income",),
     "retained_earnings": ("balance",),
     "total_liabilities": ("balance",),
     "equity": ("balance",),
@@ -207,6 +209,10 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
     """capex_basis: "total" subtracts all CapEx (conservative); "maintenance" subtracts
     only the Greenwald estimate of maintenance CapEx, which is closer to what Buffett meant."""
     m = fin.copy()
+    # After gaps were filled from the filing: EBIT falls back to operating income, liabilities to assets - equity
+    if "operating_income" in m.columns:
+        m["ebit"] = m["ebit"].fillna(m["operating_income"])
+    m["total_liabilities"] = m["total_liabilities"].fillna(m["total_assets"] - m["equity"])
     m["capex"] = m["capex"].abs()
     m["da"] = m["da"].abs()
     m["sbc"] = m["sbc"].abs()
@@ -301,7 +307,15 @@ def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total",
         fin.attrs["data_check"] = rep
     m = compute_metrics(fin, capex_basis)
     attrs = dict(m.attrs)
-    m = m.dropna(subset=["net_income", "ocf"]).tail(years)
+    m = m.dropna(subset=["net_income", "ocf"])
+    # A fiscal year filed days ago can arrive half-loaded (profit and cash flow, but not the working-capital and D&A
+    # lines owner earnings need, in Yahoo or in the SEC data yet: Deere and Agilent in December 2026). Headlining it
+    # would turn every score to "n/a", so the report ends at the last complete year and says so.
+    attrs["partial_year"] = None
+    if len(m) > 1 and pd.isna(m["owner_earnings"].iloc[-1]) and m["owner_earnings"].iloc[:-1].notna().any():
+        attrs["partial_year"] = m.index[-1]
+        m = m.iloc[:-1]
+    m = m.tail(years)
     if m.empty:
         raise ValueError("No fiscal year had both net income and operating cash flow")
     m.attrs = attrs
@@ -1064,6 +1078,7 @@ XBRL_TAGS: dict[str, list[str]] = {
     "current_debt": ["DebtCurrent", "LongTermDebtCurrent", "ShortTermBorrowings"],
     "sga": ["SellingGeneralAndAdministrativeExpense"],
     "ebit": ["OperatingIncomeLoss"],
+    "operating_income": ["OperatingIncomeLoss"],
     "retained_earnings": ["RetainedEarningsAccumulatedDeficit"],
     "total_liabilities": ["Liabilities"],
     "equity": ["StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"],
@@ -1098,6 +1113,7 @@ IFRS_TAGS: dict[str, list[str]] = {
                      "CurrentPortionOfLongtermBorrowings"],
     "sga": ["SellingGeneralAndAdministrativeExpense"],
     "ebit": ["ProfitLossFromOperatingActivities"],
+    "operating_income": ["ProfitLossFromOperatingActivities"],
     "retained_earnings": ["RetainedEarnings"],
     "total_liabilities": ["Liabilities"],
     "equity": ["EquityAttributableToOwnersOfParent", "Equity"],
@@ -1147,15 +1163,15 @@ WC_SKIP = re.compile(r"Cash|OperatingCapital$|OperatingAssets$|OperatingLiabilit
                      r"Deposits|Securities|Loans|Investments|FinanceReceivable|Derivative", re.I)
 WC_LIAB = re.compile(r"Liabilit|Payable|Accrued|DeferredRevenue|DeferredIncome|CustomerAdvances|Customer.*Deposit|"
                      r"ContractWithCustomerLiability|DueTo|Provision", re.I)
-SEC_FACTS_VERSION = "2026-12-27c"  # bump when the tags or alternates change, so cached SEC data is rebuilt
+SEC_FACTS_VERSION = "2026-12-27d"  # bump when the tags or alternates change, so cached SEC data is rebuilt
 ANNUAL_XBRL_FORMS = ("10-K", "10-K/A", "10-KT", "10-KT/A", "20-F", "20-F/A", "40-F", "40-F/A")
 XBRL_DURATION = {"revenue", "gross_profit", "net_income", "net_income_cont", "net_income_disc", "da", "impairment",
-                 "change_wc", "capex", "ocf", "sbc", "sga", "ebit",
+                 "change_wc", "capex", "ocf", "sbc", "sga", "ebit", "operating_income",
                  "shares"}
 XBRL_STATEMENT = {"revenue": "income", "gross_profit": "income", "net_income": "income", "net_income_cont": "income",
                   "net_income_disc": "income", "impairment": "cashflow", "change_wc": "cashflow",
                   "da": "cashflow", "capex": "cashflow",
-                  "ocf": "cashflow", "sbc": "cashflow", "sga": "income", "ebit": "income",
+                  "ocf": "cashflow", "sbc": "cashflow", "sga": "income", "ebit": "income", "operating_income": "income",
                   "shares": "income"}  # everything else lives on the balance sheet
 
 
@@ -1413,7 +1429,7 @@ ITEM_NAMES = {"revenue": "revenue", "gross_profit": "gross profit", "net_income"
               "total_assets": "total assets", "receivables": "receivables", "inventory": "inventory",
               "sbc": "stock comp", "ppe": "net PP&E", "current_assets": "current assets", "cash": "cash",
               "current_liabilities": "current liabilities", "current_debt": "short-term debt", "sga": "SG&A",
-              "ebit": "operating income", "retained_earnings": "retained earnings",
+              "ebit": "EBIT", "operating_income": "operating income", "retained_earnings": "retained earnings",
               "total_liabilities": "total liabilities", "equity": "equity", "long_term_debt": "long-term debt",
               "lt_investments": "long-term investments", "shares": "share count"}
 CHECK_ITEMS = [("revenue", "Revenue"), ("net_income", "Net income"), ("ocf", "Operating cash flow"),
