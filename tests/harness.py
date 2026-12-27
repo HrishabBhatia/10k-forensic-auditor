@@ -16,7 +16,10 @@ class T:
         s.income_stmt, s.balance_sheet, s.cashflow = ((F.bad_inc, F.bad_bal, F.bad_cf) if bad else (F.inc, F.bal, F.cf))
         if t in EMPTY: s.income_stmt = s.balance_sheet = s.cashflow = F.inc.iloc[0:0, 0:0]
     def get_history_metadata(s): return {"instrumentType": {"SPY": "ETF", "BTC-USD": "CRYPTOCURRENCY"}.get(s.t, "EQUITY"), "longName": "X",
-                                          "regularMarketTime": __import__("pandas").to_datetime(1797454800, unit="s", utc=True).tz_convert("America/New_York")}
+                                          # GONE stopped trading weeks ago (acquired); everyone else traded an hour ago
+                                          "regularMarketTime": (__import__("pandas").Timestamp.now(tz="UTC")
+                                                                - __import__("pandas").Timedelta(days=55 if s.t == "GONE" else 0, hours=1)
+                                                                ).tz_convert("America/New_York")}
     def get_info(s):
         if s.t in ("FORN", "USCO"): raise RuntimeError("Yahoo profile blocked")  # currency/industry unknown to Yahoo
         if s.t == "BANK": return {"longName": "Big Bank Corp", "financialCurrency": "USD", "sector": "Financial Services", "industry": "Banks - Diversified"}

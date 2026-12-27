@@ -155,7 +155,7 @@ ok(not at.exception and "Couldn't audit" in text(at) and "?ticker=ZZZZ" in text(
 
 at = fresh("BANK")
 pf = next((x for x in at.metric if x.label.startswith("Piotroski")), None)
-ok(pf is not None and pf.value == "n/a" and "banks" in str(pf.delta), "banks: Piotroski shown as not meaningful")
+ok(pf is not None and pf.value == "n/a" and "financials" in str(pf.delta), "banks: Piotroski shown as not meaningful")
 
 # --- round 5: SEC cross-check, Compare when Yahoo can't profile the company ----------------------------------------
 at = fresh("COST")
@@ -169,6 +169,16 @@ mc = next((x for x in at.metric if x.label.startswith("Market cap")), None)
 ok(not at.exception and mc is not None and mc.label == "Market cap (est.)" and mc.value.startswith("$"),
    f"no market cap from Yahoo: it's estimated from the price and diluted shares, and labelled ({mc and mc.label} {mc and mc.value})")
 ok(any(x.label.startswith("Altman Z") and x.value != "n/a" for x in at.metric), "so the Altman Z-Score still works")
+at = fresh("GONE")
+_w = " ".join(w.value for w in at.warning)
+ok(not at.exception and "hasn't traded since" in _w and "history, not a live quote" in _w,
+   "a ticker that stopped trading weeks ago says so instead of passing its last price off as live")
+at = fresh("COST")
+ok(not any("hasn't traded" in w.value for w in at.warning), "a normally trading ticker gets no such notice")
+ok(not any("not meaningful for financials" in str(mm.delta) for mm in at.metric), "no metric says 'banks' any more")
+at = fresh("BANK")
+ok(any("not meaningful for financials" in str(mm.delta) for mm in at.metric), "financials' n/a scores say financials")
+
 at = fresh("NOSEC")
 ok(not at.exception and "Not checked against the SEC filings this time" in text(at)
    and "datacheck gray" in text(at), "when the SEC data doesn't load, the report says the numbers are Yahoo's alone")

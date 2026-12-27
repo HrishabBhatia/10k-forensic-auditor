@@ -419,5 +419,102 @@ finally:
     fx._sec_get = orig_get; fx._TICKER_MAP.update(map=None, at=0.0); fx._TTL_CACHE.clear()
 ok(fx._session() is fx._session(), "one pooled HTTP session is reused for SEC requests")
 
+
+# --- round 6: foreign filers, alternate lines, discontinued operations, paired working capital, fee businesses ------
+def _fact(vals, unit="JPY", form="20-F"):
+    return {"units": {unit: [dict(v, form=v.get("form", form)) for v in vals]}}
+def _yr(y, val, filed=None, dur=True):
+    d = {"end": f"{y}-03-31", "val": val, "filed": filed or f"{y}-06-20"}
+    if dur: d["start"] = f"{y - 1}-04-01"
+    return d
+ifrs = {
+    "ProfitLossAttributableToOwnersOfParent": _fact([_yr(2023, 1.0e12), _yr(2024, 0.97e12), _yr(2025, 1.14e12)]),
+    "Revenue": _fact([_yr(2023, 11.5e12), _yr(2024, 13.0e12), _yr(2025, 12.9e12)]),
+    "CashFlowsFromUsedInOperatingActivities": _fact([_yr(2023, 0.3e12), _yr(2024, 1.4e12), _yr(2025, 2.3e12)]),
+    "Assets": _fact([_yr(2023, 33e12, dur=False), _yr(2024, 35e12, dur=False), _yr(2025, 36e12, dur=False)]),
+    "AdjustedWeightedAverageShares": {"units": {"shares": [dict(_yr(2025, 6.1e9), form="20-F")]}},
+}
+ifrs["ProfitLossAttributableToOwnersOfParent"]["units"]["USD"] = [dict(_yr(2025, 7.6e9), form="20-F")]  # convenience
+old_gaap = {"NetIncomeLoss": _fact([_yr(2019, 0.9e12), _yr(2020, 1.1e12)]),
+            "NetCashProvidedByUsedInOperatingActivities": _fact([_yr(2019, 1.3e12), _yr(2020, 1.1e12)])}
+inc6, bal6, cf6 = fx.statements_from_companyfacts({"facts": {"ifrs-full": ifrs, "us-gaap": old_gaap}})
+ok(inc6.attrs["taxonomy"] == "ifrs-full" and inc6.attrs["currency"] == "JPY",
+   f"a 20-F filer under IFRS is read from the IFRS taxonomy in its own currency ({inc6.attrs.get('currency')})")
+ok(list(inc6.columns.year) == [2025, 2024, 2023] and inc6.loc["Net Income"].iloc[0] == 1.14e12,
+   "the newest IFRS years win over the old US-GAAP filings, and a dollar convenience translation is ignored")
+ok(inc6.loc["Diluted Average Shares"].iloc[0] == 6.1e9, "share counts are read in shares, not currency")
+eur = {"NetIncomeLoss": _fact([_yr(2024, 7.6e9), _yr(2025, 7.5e9)], unit="EUR"),
+       "NetCashProvidedByUsedInOperatingActivities": _fact([_yr(2024, 11e9), _yr(2025, 12e9)], unit="EUR")}
+inc7 = fx.statements_from_companyfacts({"facts": {"us-gaap": eur}})[0]
+ok(inc7.attrs["currency"] == "EUR" and inc7.loc["Net Income"].iloc[0] == 7.5e9,
+   "a 20-F under US GAAP in euros (ASML) is read too")
+
+gaap8 = {"Revenues": _fact([_yr(2024, 246e9, dur=True), _yr(2025, 203e9)], unit="USD", form="10-K"),
+         "RevenueFromContractWithCustomerExcludingAssessedTax": _fact([_yr(2024, 235.7e9), _yr(2025, 193.4e9)],
+                                                                      unit="USD", form="10-K"),
+         "NetIncomeLoss": _fact([_yr(2024, 35e9), _yr(2025, 21e9)], unit="USD", form="10-K"),
+         "NetCashProvidedByUsedInOperatingActivities": _fact([_yr(2024, 49e9), _yr(2025, 35e9)], unit="USD", form="10-K"),
+         "PaymentsToAcquirePropertyPlantAndEquipment": _fact([_yr(2024, 25e6), _yr(2025, 35e6)], unit="USD", form="10-K"),
+         "PaymentsToDevelopSoftware": _fact([_yr(2024, 24.8e6), _yr(2025, 63e6)], unit="USD", form="10-K")}
+i8, b8, c8 = fx.statements_from_companyfacts({"facts": {"us-gaap": gaap8}})
+alts8 = i8.attrs["alts"]
+ok(any("contract revenue" in lab for lab, _ in alts8["revenue"]) and any("software" in lab for lab, _ in alts8["capex"]),
+   "alternate lines are collected for revenue and for CapEx including capitalised software")
+sec8 = fx.build_financials(i8, b8, c8)
+y8 = pd.DataFrame({"revenue": [235.7e9, 193.4e9], "net_income": [35e9, 21e9], "ocf": [49e9, 35e9],
+                   "capex": [-49.8e6, -98e6]}, index=pd.DatetimeIndex(["2024-03-31", "2025-03-31"]))
+_, rp8 = fx.reconcile(y8, sec8, alts=alts8)
+ok(rp8["years"][y8.index[0]]["revenue"] == "alt" and not [d for d in rp8["diffs"] if d["item"] == "revenue"],
+   "Yahoo revenue that equals the filing's contract-revenue line counts as the same number, not a difference")
+ok(rp8["years"][y8.index[0]]["capex"] == "alt" and rp8["years"][y8.index[1]]["capex"] == "alt",
+   "CapEx including capitalised software matches the filing's PP&E + software lines")
+lvl8, line8 = fx.data_check_summary(rp8, list(y8.index))
+ok(lvl8 == "green" and "differently named line" in line8, f"alternate matches read as agreement: {line8}")
+_, rp8b = fx.reconcile(y8, sec8)
+ok(rp8b["years"][y8.index[0]]["revenue"] == "differs", "without the alternate lines the same figure is flagged")
+
+
+def _fin(**cols):
+    n = len(next(iter(cols.values())))
+    idx = pd.date_range("2022-12-31", periods=n, freq="YE")
+    base = {k: [np.nan] * n for k in fx.LABELS}
+    base.update(cols)
+    return pd.DataFrame(base, index=idx)
+# Visa-like: big client-incentive payments in working capital, amortised back as a non-cash charge every year
+visa = _fin(revenue=[29e9, 32e9, 36e9, 40e9], net_income=[15e9, 17e9, 19.7e9, 23e9],
+            net_income_cont=[15e9, 17e9, 19.7e9, 23e9], da=[0.9e9, 1.0e9, 1.0e9, 1.1e9], sbc=[0.8e9, 0.85e9, 0.9e9, 0.93e9],
+            capex=[-1.1e9, -1.3e9, -1.5e9, -1.7e9], change_wc=[-10e9, -15.4e9, -15.2e9, -19.9e9],
+            ocf=[20.7e9, 20e9, 23e9, 23.7e9], total_assets=[85e9, 90e9, 94e9, 100e9])
+mv = fx.compute_metrics(visa)
+ok(mv.attrs["wc_netted"] and abs(mv["owner_earnings"].iloc[-1] - (23.7e9 - 0.93e9 - 1.7e9)) < 1e6,
+   f"paired working capital is netted, so Visa-like owner earnings track cash ({mv['owner_earnings'].iloc[-1] / 1e9:.1f}B)")
+one_off = visa.copy(); one_off["ocf"] = [10.7e9, 4.6e9, 7.8e9, 23.7e9]  # only the last year pairs up
+ok(not fx.compute_metrics(one_off).attrs["wc_netted"], "a one-year coincidence is not netted")
+plain = fx.compute_metrics(fx.build_financials(FX.inc, FX.bal, FX.cf))
+ok(not plain.attrs["wc_netted"] and (plain["wc_netted"] == 0).all(), "ordinary companies are untouched")
+# Sony-like: a spin-off loss in discontinued operations
+sony = visa.copy(); sony["net_income"] = [1.0e12, 0.97e12, 1.14e12, -0.327e12]
+sony["net_income_cont"] = [1.0e12, 0.97e12, 1.14e12, 1.03e12]
+sony["net_income_disc"] = [0.0, 0.0, 0.0, -1.357e12]
+ms = fx.compute_metrics(sony)
+ok(ms["net_income"].iloc[-1] == 1.03e12 and ms["net_income_reported"].iloc[-1] == -0.327e12
+   and len(ms.attrs["disc_ops"]) == 1, "a year swamped by discontinued operations uses continuing profit")
+odd = sony.copy(); odd["net_income_disc"] = np.nan
+ok(fx.compute_metrics(odd)["net_income"].iloc[-1] == -0.327e12,
+   "without a discontinued-operations line explaining the gap, reported profit is kept")
+
+ok(not fx.is_financial(visa_m := fx.compute_metrics(visa), "Financial Services", "Credit Services"),
+   "a payment network (assets about 2.5x revenue) is audited like any other business")
+axp = visa.copy(); axp["total_assets"] = [230e9, 260e9, 270e9, 280e9]
+ok(fx.is_financial(fx.compute_metrics(axp), "Financial Services", "Credit Services"), "a card lender stays a financial")
+cme = visa.copy(); cme["total_assets"] = [130e9, 150e9, 160e9, 170e9]; cme["revenue"] = [5e9, 5.5e9, 6e9, 6.1e9]
+ok(fx.is_financial(fx.compute_metrics(cme), "Financial Services", "Financial Data & Stock Exchanges"),
+   "an exchange holding clearing collateral stays a financial")
+spgi = visa.copy(); spgi["total_assets"] = [60e9] * 4; spgi["revenue"] = [11e9, 12.5e9, 13e9, 14e9]
+ok(not fx.is_financial(fx.compute_metrics(spgi), "Financial Services", "Financial Data & Stock Exchanges"),
+   "a ratings and data business (S&P Global) is audited normally")
+ok(fx.is_financial(visa_m, "Financial Services", "Banks - Diversified") and fx.is_financial(visa_m, None, "REIT - Retail"),
+   "banks and REITs are always financials")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
