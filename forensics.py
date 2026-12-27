@@ -362,13 +362,19 @@ def capital_allocation(m: pd.DataFrame, market_cap: float | None = None, cur: st
         parts.append(f"{fmt_money(div, cur)} in dividends")
     if nbb > 0:
         parts.append(f"{fmt_money(nbb, cur)} in net buybacks")
-    head = f"Over {span}, the business produced {fmt_money(oe, cur)} of owner earnings" if pd.notna(oe) else \
-        f"Over {span}"
+    if pd.notna(oe) and oe > 0:
+        head, joiner = f"Over {span}, the business produced {fmt_money(oe, cur)} of owner earnings", "and"
+    elif pd.notna(oe):
+        head = f"Over {span}, owner earnings added up to {fmt_money(oe, cur)} (spending ran ahead of cash profit)"
+        joiner = "yet it" if returned > 0 else "and it"
+    else:
+        head, joiner = f"Over {span}, the business", "" 
     if returned > 0:
         share = f" ({returned / oe:.0%} of it)" if pd.notna(oe) and oe > 0 else ""
-        line = f"{head} and returned {fmt_money(returned, cur)} to shareholders{share}: {_join(parts)}."
+        line = f"{head} {joiner} returned {fmt_money(returned, cur)} to shareholders{share}: {_join(parts)}."
     else:
-        line = f"{head} and returned nothing to shareholders through dividends or buybacks."
+        line = f"{head} {joiner} returned nothing to shareholders through dividends or buybacks."
+    line = re.sub(r"\s+", " ", line)
     if nbb < 0:
         line += f" It issued a net {fmt_money(-nbb, cur)} of new shares."
     if acq > 0.05 * max(abs(oe) if pd.notna(oe) else 0, 1.0):
@@ -384,7 +390,7 @@ def capital_allocation(m: pd.DataFrame, market_cap: float | None = None, cur: st
     if pd.notna(oe) and returned > 1.2 * max(oe, 0) and pd.notna(debt) and debt > 0:
         warn = ("Payouts ran ahead of owner earnings while debt rose: part of the dividends and buybacks was "
                 "borrowed. Fine for a while; a habit of it weakens the balance sheet.")
-    elif nbb > 0 and pd.notna(share_chg) and share_chg > 0:
+    elif nbb > 0.2 * returned and pd.notna(share_chg) and share_chg >= 0.005:  # buybacks a real part of payouts
         warn = ("Buybacks didn't shrink the share count: repurchases mostly offset shares handed to employees, "
                 "so they worked as a cost of stock pay rather than a return to owners.")
     return {"oe": oe, "dividends": div, "net_buybacks": nbb, "acquisitions": acq, "debt_net": debt,
