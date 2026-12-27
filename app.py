@@ -208,14 +208,14 @@ def load_financials(ticker: str, source: str, ua: str) -> dict:
             if source == "Yahoo Finance":
                 raise RuntimeError(errors[0]) from e
     try:
-        return {**load_sec_frames(ticker, ua), "source": "SEC EDGAR XBRL (as filed)"}
+        return {**load_sec_frames(ticker, ua, fx.SEC_FACTS_VERSION), "source": "SEC EDGAR XBRL (as filed)"}
     except Exception as e:
         errors.append(f"SEC EDGAR: {e}")
         raise RuntimeError(" · ".join(errors)) from e
 
 
 @st.cache_data(ttl=21600, max_entries=200, show_spinner=False)
-def load_sec_frames(ticker: str, ua: str) -> dict:
+def load_sec_frames(ticker: str, ua: str, facts_version: str = fx.SEC_FACTS_VERSION) -> dict:
     """The statements as filed with the SEC (XBRL company facts). Used as the data source when picked, and
     otherwise as the cross-check on Yahoo's numbers. Only the small frames are cached, not the multi-MB JSON."""
     inc, bal, cf, name = fx.sec_statements(ticker, ua)
@@ -287,18 +287,22 @@ def refresh_key() -> str:
 def live_quote(ticker: str, bucket: str) -> dict:
     """Last price and the change against the last regular-session close, the way Yahoo's quote page shows it.
     fast_info.previous_close counts after-hours trades, so regular_market_previous_close is used instead."""
-    tk = None
+    tk = yf.Ticker(ticker)
+    out: dict = {}
     for attempt in range(2):
         try:
-            tk = yf.Ticker(ticker)
             fi = tk.fast_info
-            price, prev = fi.last_price, fi.regular_market_previous_close
+            price = fi.last_price
+            out["price"] = float(price) if price else None
+            try:  # delisted tickers (Kenvue) keep a last price but have no previous close
+                prev = fi.regular_market_previous_close
+                out["prev_close"] = float(prev) if prev else None
+            except Exception:
+                out["prev_close"] = None
             break
         except Exception:
-            if attempt:
-                return {}
-            time.sleep(0.6)
-    out = {"price": float(price) if price else None, "prev_close": float(prev) if prev else None}
+            if attempt == 0:
+                time.sleep(0.6)
     try:  # same request as the prices above: fast_info has already loaded the chart metadata
         ts = (tk.get_history_metadata() or {}).get("regularMarketTime")
         if isinstance(ts, (int, float)):  # raw epoch seconds
@@ -883,7 +887,7 @@ loading = st.empty()
 loading.markdown(ui.skeleton(ticker), unsafe_allow_html=True)
 _sd = None
 # Fire every independent request at once; the code below picks the answers up from the cache as it needs them.
-_f_sec = _bg(load_sec_frames, ticker, sec_ua) if cfg["src_key"] != "SEC" else None
+_f_sec = _bg(load_sec_frames, ticker, sec_ua, fx.SEC_FACTS_VERSION) if cfg["src_key"] != "SEC" else None
 for _fn, _args in ((load_financials, (ticker, cfg["src_key"], sec_ua)), (load_market, (ticker,)),
                    (load_filing_events, (ticker, sec_ua)), (load_insiders, (ticker,)), (load_profile, (ticker, sec_ua)),
                    (logo_url, (ticker,)), (live_quote, (ticker, refresh_key()))):
