@@ -29,6 +29,14 @@ import filing_analyzer as fa
 import forensics as fx
 import ui
 
+_T0 = time.perf_counter()
+_MARKS: list[tuple[str, float]] = []
+
+
+def _mark(step: str) -> None:
+    """Seconds since this run started, per step; shown at the bottom with ?timing=1 (for finding slow steps)."""
+    _MARKS.append((step, time.perf_counter() - _T0))
+
 import hashlib
 import importlib
 import os
@@ -196,8 +204,8 @@ def _yahoo_statements(ticker: str):
     raise last_err
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_financials(ticker: str, source: str, ua: str) -> dict:
+@st.cache_data(ttl=21600, max_entries=300, show_spinner=False)  # statements change a few times a year
+def load_financials(ticker: str, source: str, ua: str, facts_version: str = fx.SEC_FACTS_VERSION) -> dict:
     errors = []
     if source in ("Auto", "Yahoo Finance"):
         try:
@@ -555,7 +563,7 @@ def resolve_currency(t: str, mk: dict, ua: str, revenue: pd.Series | None = None
 def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple) -> dict:
     """The headline numbers for one company, run through the same pipeline as the main report."""
     try:
-        d = load_financials(t, src, ua)
+        d = load_financials(t, src, ua, fx.SEC_FACTS_VERSION)
         pm = fx.audit(d["inc"], d["bal"], d["cf"], years=years, capex_basis=basis)
     except Exception as e:
         return {"ticker": t, "error": str(e)[:160]}
@@ -888,14 +896,17 @@ loading.markdown(ui.skeleton(ticker), unsafe_allow_html=True)
 _sd = None
 # Fire every independent request at once; the code below picks the answers up from the cache as it needs them.
 _f_sec = _bg(load_sec_frames, ticker, sec_ua, fx.SEC_FACTS_VERSION) if cfg["src_key"] != "SEC" else None
-for _fn, _args in ((load_financials, (ticker, cfg["src_key"], sec_ua)), (load_market, (ticker,)),
+for _fn, _args in ((load_financials, (ticker, cfg["src_key"], sec_ua, fx.SEC_FACTS_VERSION)), (load_market, (ticker,)),
                    (load_filing_events, (ticker, sec_ua)), (load_insiders, (ticker,)), (load_profile, (ticker, sec_ua)),
                    (logo_url, (ticker,)), (live_quote, (ticker, refresh_key()))):
     _bg(_fn, *_args)
 load_error = None
 try:
-    data = load_financials(ticker, cfg["src_key"], sec_ua)
+    _mark("page set up")
+    data = load_financials(ticker, cfg["src_key"], sec_ua, fx.SEC_FACTS_VERSION)
+    _mark("statements")
     mkt = load_market(ticker)
+    _mark("market data")
     _backup = _alts = None
     if _f_sec is not None and data["source"].startswith("Yahoo"):
         try:
@@ -906,8 +917,10 @@ try:
                 _backup, _alts = (_sd["inc"], _sd["bal"], _sd["cf"]), _sd.get("alts")
         except FutureTimeout:
             pass
+    _mark("SEC filing data")
     m = fx.audit(data["inc"], data["bal"], data["cf"], years=years, capex_basis=capex_basis, backup=_backup,
                  backup_alts=_alts)
+    _mark("audit")
 except Exception as e:
     load_error = e
 loading.empty()
@@ -1080,6 +1093,7 @@ if financial:
                               "below as noise, not warnings.")
 else:
     v_level, v_head, v_sub = fx.verdict(flags, m)
+_mark("header")
 show(ui.sec("01", "Verdict"))
 show(ui.verdict_card(v_level, v_head, v_sub, n_pass, len(flags)))
 if not financial:
@@ -1179,6 +1193,7 @@ frec = load_filing_events(ticker, sec_ua)
 fflags = fx.filing_record_flags(frec) if frec else []
 insiders = load_insiders(ticker)
 
+_mark("verdict + quality")
 show(ui.sec("03", "Second opinion: classic forensic scores"))
 with st.container(key="scores"):
     s1, s2, s3, s4 = st.columns(4)
@@ -1312,6 +1327,7 @@ sh1, sh2 = st.columns([1, 3.2], vertical_alignment="center")
 sh1.markdown("<div class='note' style='font-weight:650'>🔗 Share this audit</div>", unsafe_allow_html=True)
 sh2.code(f"{APP_URL}/?ticker={ticker}", language=None)
 
+_mark("scores + valuation")
 show(ui.sec("05" if val else "04", "Deep dive"))
 
 tab_a, tab_b, tab_s, tab_p, tab_c, tab_d = st.tabs([
@@ -1378,10 +1394,31 @@ with tab_a:
          "it. Operating cash flow adds it back, which is why 'FCF after stock comp' is the fairer cash figure for tech "
          "companies.</div>")
 
+    # Where the owner earnings went: Buffett's second question, after "how much does it really earn"
+    cap_alloc = None if financial else fx.capital_allocation(m, mcap_fin, cur)
+    if cap_alloc:
+        show("<h4 class='subhead'>Where the owner earnings went</h4>")
+        ca = go.Figure()
+        ca.add_bar(name="Dividends", x=fy, y=m["dividends"].fillna(0) / div, marker_color=C["ocf"],
+                   hovertemplate="%{y:,.2f}" + unit)
+        ca.add_bar(name="Net buybacks", x=fy, y=m["net_buybacks"].fillna(0) / div, marker_color=C["inv"],
+                   hovertemplate="%{y:,.2f}" + unit)
+        if (m["acquisitions"].fillna(0) > 0).any():
+            ca.add_bar(name="Acquisitions", x=fy, y=m["acquisitions"].fillna(0) / div, marker_color=C["ar"],
+                       hovertemplate="%{y:,.2f}" + unit)
+        ca.add_scatter(name="Owner earnings", x=fy, y=m["owner_earnings"] / div, mode="lines+markers",
+                       line=dict(color=C["oe"], width=2.5), marker=dict(size=8), hovertemplate="%{y:,.2f}" + unit)
+        ca.update_layout(barmode="relative", bargap=0.3)
+        chart(style(ca, "Payouts and deals against owner earnings", ytitle, h=360))
+        show(f"<div class='note'>{html.escape(cap_alloc['line'])}</div>")
+        if cap_alloc["warning"]:
+            show(f"<div class='note warn'>{html.escape(cap_alloc['warning'])}</div>")
+
 # ---------------------------------------------------------------------------
 # Module B: Red flags
 # ---------------------------------------------------------------------------
 
+_mark("owner earnings tab")
 with tab_b:
     cols = st.columns(2)
     for i, f in enumerate(flags):
@@ -1433,6 +1470,7 @@ def _pill(zone: str, text: str) -> str:
     return f"<span class='pill {zone}'>{html.escape(text)}</span>"
 
 
+_mark("red flags tab")
 with tab_s:
     show("<div class='lead-in'>Three scoring models from academic research that sites like GuruFocus, "
          "Stockopedia and Stock Rover show side by side, plus the company's filing record with the SEC. Each is a "
@@ -1636,6 +1674,7 @@ def compare_panel():
          "Click a ticker to open its full audit.</div>")
 
 
+_mark("scores tab")
 with tab_p:
     compare_panel()
 
@@ -1646,6 +1685,7 @@ with tab_p:
 filing_key, memo_key = f"filing_{ticker}", f"memo_{ticker}"
 api_key, model = cfg["api_key"], cfg["model"]
 
+_mark("compare tab")
 with tab_c:
     show(f"<div class='lead-in'>Pull the company's latest {form_hint} and cross-examine it against the numbers above: "
          "numbers vs narrative, hidden footnote risks, a moat verdict and a management candor score. <b>Free, no "
@@ -1757,6 +1797,7 @@ with tab_d:
                             fx.scores_markdown(mscore, zscore, fscore, fflags)
                             + (f"\n**Data check:** {fx.data_check_summary(data_check, list(m.index))[1]}\n"
                                if data_check is not None else "")
+                            + (f"\n**Capital allocation:** {cap_alloc['line']}\n" if cap_alloc else "")
                             + "\n## 10-K cross-examination", 1)
     with st.container(horizontal=True, gap="small"):
         st.download_button("Download report (.md)", report, file_name=f"{ticker}_forensic_audit.md",
@@ -1771,4 +1812,10 @@ with tab_d:
     with st.container(border=True, key="report"):
         st.markdown(report)
 
+_mark("10-K + export tabs")
 show(ui.how_it_works() + ui.methodology() + ui.footer())
+if st.query_params.get("timing"):
+    _prev = 0.0
+    st.caption("Server timing: " + " · ".join(f"{k} {v - _prev:.2f}s" for (k, v), _prev in
+                                              zip(_MARKS, [0.0] + [v for _, v in _MARKS[:-1]]))
+               + f" · total {time.perf_counter() - _T0:.2f}s")

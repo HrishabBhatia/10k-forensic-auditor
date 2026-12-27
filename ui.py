@@ -190,6 +190,8 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 .up {color:var(--g); font-weight:700; font-size:.86rem;} .down {color:var(--r); font-weight:700; font-size:.86rem;}
 .spark {display:block; width:100%; height:42px; margin:8px 0 4px;}
 .note {font-size:.85rem; color:var(--muted); line-height:1.5; margin:4px 0;}
+.subhead {font-size:1.02rem; font-weight:650; color:#0F172A; margin:26px 0 2px;}
+.note.warn {color:#8A4B00; background:#FFF8EB; border-left:3px solid #D97706; padding:8px 12px; border-radius:6px;}
 
 /* ---------- research band (dark, full bleed) ---------- */
 .research {margin:80px calc(50% - 50vw) 0; padding:64px var(--gutter); color:#fff;

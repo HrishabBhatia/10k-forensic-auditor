@@ -73,6 +73,12 @@ LABELS: dict[str, list[str]] = {
     "equity": ["Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"],
     "long_term_debt": ["Long Term Debt", "Long Term Debt And Capital Lease Obligation"],
     "lt_investments": ["Long Term Equity Investment", "Investments And Advances", "Investmentin Financial Assets"],
+    # Capital allocation: where the cash went (Yahoo shows payments as negative numbers)
+    "dividends": ["Cash Dividends Paid", "Common Stock Dividend Paid"],
+    "buybacks": ["Repurchase Of Capital Stock", "Common Stock Payments"],
+    "issuance": ["Issuance Of Capital Stock", "Common Stock Issuance"],
+    "acquisitions": ["Purchase Of Business", "Net Business Purchase And Sale"],
+    "debt_net": ["Net Issuance Payments Of Debt"],
     "shares": ["Diluted Average Shares", "Ordinary Shares Number", "Share Issued", "Basic Average Shares"],
 }
 
@@ -84,6 +90,8 @@ SOURCES: dict[str, tuple[str, ...]] = {
     "net_income_cont": ("income",),
     "net_income_disc": ("income",),
     "impairment": ("cashflow",),
+    "dividends": ("cashflow",), "buybacks": ("cashflow",), "issuance": ("cashflow",),
+    "acquisitions": ("cashflow",), "debt_net": ("cashflow",),
     "da": ("cashflow", "income"),
     "capex": ("cashflow",),
     "change_wc": ("cashflow",),
@@ -260,6 +268,12 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
 
     # The cash flow statement reports the *cash effect* of working capital
     # (a build-up is negative). Buffett subtracts the *investment*, so flip it.
+    # Capital allocation, as positive amounts paid out (sources disagree on signs)
+    for col in ("dividends", "buybacks", "issuance", "acquisitions"):
+        m[col] = m[col].abs() if col in m.columns else np.nan
+    m["net_buybacks"] = m["buybacks"].fillna(0) - m["issuance"].fillna(0)
+    m.loc[m["buybacks"].isna() & m["issuance"].isna(), "net_buybacks"] = np.nan
+    m["share_change"] = m["shares"].pct_change(fill_method=None) if "shares" in m.columns else np.nan
     m["wc_investment"] = -m["change_wc"] - m["wc_netted"]
     base = m["net_income"] + m["da"].fillna(0) + m["impairment"] - m["wc_investment"]  # missing WC -> missing OE
     m["owner_earnings_total"] = base - m["capex"].fillna(0)
@@ -320,6 +334,59 @@ def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total",
         raise ValueError("No fiscal year had both net income and operating cash flow")
     m.attrs = attrs
     return m
+
+
+def capital_allocation(m: pd.DataFrame, market_cap: float | None = None, cur: str = "$") -> dict | None:
+    """Where the owner earnings went over the displayed years: dividends, net buybacks, acquisitions, borrowing.
+    Buffett's question after "how much does the business earn" is "what does management do with it"."""
+    if m.empty or (m["dividends"].isna().all() and m["net_buybacks"].isna().all()):
+        return None
+    oe = float(m["owner_earnings"].sum(min_count=1)) if m["owner_earnings"].notna().any() else np.nan
+    div = float(m["dividends"].fillna(0).sum())
+    nbb = float(m["net_buybacks"].fillna(0).sum())
+    acq = float(m["acquisitions"].fillna(0).sum())
+    debt = float(m["debt_net"].sum(min_count=1)) if "debt_net" in m.columns and m["debt_net"].notna().any() else np.nan
+    returned = div + max(nbb, 0.0)
+    sh = m["shares"].dropna() if "shares" in m.columns else pd.Series(dtype=float)
+    share_chg = float(sh.iloc[-1] / sh.iloc[0] - 1) if len(sh) >= 2 and sh.iloc[0] > 0 else np.nan
+    last = m.iloc[-1]
+    last_returned = (0 if pd.isna(last["dividends"]) else last["dividends"]) + \
+        (0 if pd.isna(last["net_buybacks"]) else last["net_buybacks"])
+    yld = last_returned / market_cap if market_cap and market_cap > 0 else np.nan
+    span = f"{fy_label(m.index[0])}–{fy_label(m.index[-1])}" if len(m) > 1 else fy_label(m.index[-1])
+
+    parts = []
+    if div:
+        parts.append(f"{fmt_money(div, cur)} in dividends")
+    if nbb > 0:
+        parts.append(f"{fmt_money(nbb, cur)} in net buybacks")
+    head = f"Over {span}, the business produced {fmt_money(oe, cur)} of owner earnings" if pd.notna(oe) else \
+        f"Over {span}"
+    if returned > 0:
+        share = f" ({returned / oe:.0%} of it)" if pd.notna(oe) and oe > 0 else ""
+        line = f"{head} and returned {fmt_money(returned, cur)} to shareholders{share}: {_join(parts)}."
+    else:
+        line = f"{head} and returned nothing to shareholders through dividends or buybacks."
+    if nbb < 0:
+        line += f" It issued a net {fmt_money(-nbb, cur)} of new shares."
+    if acq > 0.05 * max(abs(oe) if pd.notna(oe) else 0, 1.0):
+        line += f" {fmt_money(acq, cur)} went on acquisitions."
+    if pd.notna(debt) and abs(debt) > 0.05 * max(abs(oe) if pd.notna(oe) else 0, 1.0):
+        line += (f" It borrowed a net {fmt_money(debt, cur)}." if debt > 0 else
+                 f" It paid down a net {fmt_money(-debt, cur)} of debt.")
+    if pd.notna(share_chg) and abs(share_chg) >= 0.005:
+        line += f" Share count {'fell' if share_chg < 0 else 'rose'} {abs(share_chg):.1%}."
+    if pd.notna(yld):
+        line += (f" At today's price, last year's dividends and net buybacks are a {yld:.1%} shareholder yield.")
+    warn = None
+    if pd.notna(oe) and returned > 1.2 * max(oe, 0) and pd.notna(debt) and debt > 0:
+        warn = ("Payouts ran ahead of owner earnings while debt rose: part of the dividends and buybacks was "
+                "borrowed. Fine for a while; a habit of it weakens the balance sheet.")
+    elif nbb > 0 and pd.notna(share_chg) and share_chg > 0:
+        warn = ("Buybacks didn't shrink the share count: repurchases mostly offset shares handed to employees, "
+                "so they worked as a cost of stock pay rather than a return to owners.")
+    return {"oe": oe, "dividends": div, "net_buybacks": nbb, "acquisitions": acq, "debt_net": debt,
+            "returned": returned, "share_change": share_chg, "yield": yld, "line": line, "warning": warn}
 
 
 _FIN_ALWAYS = re.compile(r"bank|insurance|capital markets|asset management|mortgage|reit\b|"
@@ -664,6 +731,10 @@ TABLE_ROWS = [
     ("Receivables growth", "ar_growth", "spct"),
     ("Inventory growth", "inv_growth", "spct"),
     ("Days sales outstanding", "dso", "days"),
+    ("Dividends paid", "dividends", "money"),
+    ("Net buybacks (repurchases − shares issued)", "net_buybacks", "money"),
+    ("Acquisitions", "acquisitions", "money"),
+    ("Share count change", "share_change", "spct"),
     ("Total CapEx", "capex", "money"),
     ("Maintenance CapEx (Greenwald est.)", "maint_capex", "money"),
     ("CapEx / operating cash flow", "capex_intensity", "pct"),
@@ -1061,6 +1132,10 @@ XBRL_TAGS: dict[str, list[str]] = {
            "DepreciationAmortizationAndAccretionNet"],  # else depreciation + intangible amortisation (Broadcom)
     "impairment": ["AssetImpairmentCharges", "GoodwillAndIntangibleAssetImpairment", "GoodwillImpairmentLoss",
                    "ImpairmentOfIntangibleAssetsExcludingGoodwill", "ImpairmentOfLongLivedAssetsHeldForUse"],
+    "dividends": ["PaymentsOfDividendsCommonStock", "PaymentsOfDividends"],
+    "buybacks": ["PaymentsForRepurchaseOfCommonStock", "PaymentsForRepurchaseOfEquity"],
+    "issuance": ["ProceedsFromIssuanceOfCommonStock", "ProceedsFromStockOptionsExercised"],
+    "acquisitions": ["PaymentsToAcquireBusinessesNetOfCashAcquired", "PaymentsToAcquireBusinessesGross"],
     "capex": ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"],
     "ocf": ["NetCashProvidedByUsedInOperatingActivities",
             "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"],
@@ -1098,6 +1173,10 @@ IFRS_TAGS: dict[str, list[str]] = {
            "DepreciationAmortisationAndImpairmentLossReversalOfImpairmentLossRecognisedInProfitOrLoss",
            "AdjustmentsForDepreciationExpense", "DepreciationExpense"],
     "impairment": ["AdjustmentsForImpairmentLossReversalOfImpairmentLossRecognisedInProfitOrLoss"],
+    "dividends": ["DividendsPaidClassifiedAsFinancingActivities", "DividendsPaidToEquityHoldersOfParentClassifiedAsFinancingActivities"],
+    "buybacks": ["PaymentsToAcquireOrRedeemEntitysShares"],
+    "issuance": ["ProceedsFromIssuingShares"],
+    "acquisitions": ["CashFlowsUsedInObtainingControlOfSubsidiariesOrOtherBusinessesClassifiedAsInvestingActivities"],
     "capex": ["PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
               "PurchaseOfPropertyPlantAndEquipment"],
     "ocf": ["CashFlowsFromUsedInOperatingActivities", "CashFlowsFromUsedInOperatingActivitiesContinuingOperations"],
@@ -1163,13 +1242,15 @@ WC_SKIP = re.compile(r"Cash|OperatingCapital$|OperatingAssets$|OperatingLiabilit
                      r"Deposits|Securities|Loans|Investments|FinanceReceivable|Derivative", re.I)
 WC_LIAB = re.compile(r"Liabilit|Payable|Accrued|DeferredRevenue|DeferredIncome|CustomerAdvances|Customer.*Deposit|"
                      r"ContractWithCustomerLiability|DueTo|Provision", re.I)
-SEC_FACTS_VERSION = "2026-12-27e"  # bump when the tags or alternates change, so cached SEC data is rebuilt
+SEC_FACTS_VERSION = "2026-12-27f"  # bump when the tags or alternates change, so cached SEC data is rebuilt
 ANNUAL_XBRL_FORMS = ("10-K", "10-K/A", "10-KT", "10-KT/A", "20-F", "20-F/A", "40-F", "40-F/A")
 XBRL_DURATION = {"revenue", "gross_profit", "net_income", "net_income_cont", "net_income_disc", "da", "impairment",
+                 "dividends", "buybacks", "issuance", "acquisitions",
                  "change_wc", "capex", "ocf", "sbc", "sga", "ebit", "operating_income",
                  "shares"}
 XBRL_STATEMENT = {"revenue": "income", "gross_profit": "income", "net_income": "income", "net_income_cont": "income",
                   "net_income_disc": "income", "impairment": "cashflow", "change_wc": "cashflow",
+                  "dividends": "cashflow", "buybacks": "cashflow", "issuance": "cashflow", "acquisitions": "cashflow",
                   "da": "cashflow", "capex": "cashflow",
                   "ocf": "cashflow", "sbc": "cashflow", "sga": "income", "ebit": "income", "operating_income": "income",
                   "shares": "income"}  # everything else lives on the balance sheet
@@ -1439,6 +1520,8 @@ ITEM_NAMES = {"revenue": "revenue", "gross_profit": "gross profit", "net_income"
               "net_income_cont": "profit from continuing operations",
               "net_income_disc": "profit from discontinued operations", "da": "D&A",
               "capex": "CapEx", "change_wc": "working-capital change", "impairment": "write-downs",
+              "dividends": "dividends", "buybacks": "buybacks", "issuance": "shares issued",
+              "acquisitions": "acquisitions", "debt_net": "net borrowing",
               "ocf": "operating cash flow",
               "total_assets": "total assets", "receivables": "receivables", "inventory": "inventory",
               "sbc": "stock comp", "ppe": "net PP&E", "current_assets": "current assets", "cash": "cash",
@@ -1448,7 +1531,7 @@ ITEM_NAMES = {"revenue": "revenue", "gross_profit": "gross profit", "net_income"
               "lt_investments": "long-term investments", "shares": "share count"}
 CHECK_ITEMS = [("revenue", "Revenue"), ("net_income", "Net income"), ("ocf", "Operating cash flow"),
                ("capex", "CapEx"), ("total_assets", "Total assets")]
-_ABS_METRICS = {"capex", "da", "sbc"}           # sign conventions differ between sources; compare sizes
+_ABS_METRICS = {"capex", "da", "sbc", "dividends", "buybacks", "issuance", "acquisitions"}           # sign conventions differ between sources; compare sizes
 _NO_FILL = {"change_wc"}                       # Yahoo's line and the SEC's balance-sheet version aren't the same thing
 _SUM_ITEMS = {"change_wc", "impairment", "da"}
 SAME_TOL = 0.02
