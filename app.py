@@ -216,7 +216,8 @@ def load_sec_frames(ticker: str, ua: str) -> dict:
     """The statements as filed with the SEC (XBRL company facts). Used as the data source when picked, and
     otherwise as the cross-check on Yahoo's numbers. Only the small frames are cached, not the multi-MB JSON."""
     inc, bal, cf, name = fx.sec_statements(ticker, ua)
-    return {"inc": inc, "bal": bal, "cf": cf, "name": name.title() if name.isupper() else name}
+    meta = {k: inc.attrs.pop(k, None) for k in ("currency", "taxonomy", "alts")}
+    return {"inc": inc, "bal": bal, "cf": cf, "name": name.title() if name.isupper() else name, **meta}
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -866,6 +867,7 @@ accrual_limit, capex_limit = thresholds["accrual_limit"], thresholds["capex_limi
 
 loading = st.empty()
 loading.markdown(ui.skeleton(ticker), unsafe_allow_html=True)
+_sd = None
 # Fire every independent request at once; the code below picks the answers up from the cache as it needs them.
 _f_sec = _bg(load_sec_frames, ticker, sec_ua) if cfg["src_key"] != "SEC" else None
 for _fn, _args in ((load_financials, (ticker, cfg["src_key"], sec_ua)), (load_market, (ticker,)),
@@ -875,16 +877,19 @@ for _fn, _args in ((load_financials, (ticker, cfg["src_key"], sec_ua)), (load_ma
 load_error = None
 try:
     data = load_financials(ticker, cfg["src_key"], sec_ua)
-    _backup = None
+    mkt = load_market(ticker)
+    _backup = _alts = None
     if _f_sec is not None and data["source"].startswith("Yahoo"):
         try:
             _sd = _f_sec.result(timeout=8)
-            if isinstance(_sd, dict):
-                _backup = (_sd["inc"], _sd["bal"], _sd["cf"])
+            # Same currency only: Yahoo's Sony figures are in yen, and so are Sony's IFRS filings. Without Yahoo's
+            # profile the currency is unknown, so only dollar filings are compared (as before).
+            if isinstance(_sd, dict) and (_sd.get("currency") or "USD") == (mkt.get("fin_currency") or "USD"):
+                _backup, _alts = (_sd["inc"], _sd["bal"], _sd["cf"]), _sd.get("alts")
         except FutureTimeout:
             pass
-    m = fx.audit(data["inc"], data["bal"], data["cf"], years=years, capex_basis=capex_basis, backup=_backup)
-    mkt = load_market(ticker)
+    m = fx.audit(data["inc"], data["bal"], data["cf"], years=years, capex_basis=capex_basis, backup=_backup,
+                 backup_alts=_alts)
 except Exception as e:
     load_error = e
 loading.empty()
@@ -935,6 +940,8 @@ if not ss["recent"] or ss["recent"][0] != ticker:
 
 profile = load_profile(ticker, sec_ua) if not (mkt.get("fin_currency") and mkt.get("industry")) else {}
 currency, ccy_verified = mkt.get("fin_currency"), True
+if not currency and data.get("currency"):  # statements straight from the SEC filing say their own currency
+    currency = data["currency"]
 if not currency:
     if profile.get("form") == "10-K":
         currency = "USD"
@@ -1026,6 +1033,21 @@ elif data["source"].startswith("Yahoo") and currency == "USD":
                                     "ticker didn't load or has no annual statements yet (a new holding company, "
                                     "for example). The numbers below are Yahoo's alone."))
 
+# A ticker whose last trade is weeks old has usually been acquired or delisted (Kenvue, bought by Kimberly-Clark
+# in November 2026). Yahoo keeps serving its old statements and final price, which would otherwise read as live.
+_gone = None
+_qt = live_quote(ticker, refresh_key()).get("time")
+if _qt is not None and datetime.now(timezone.utc) - _qt > timedelta(days=10):
+    try:
+        _gone = "unlisted" if ticker.upper().replace(".", "-") not in fx.sec_ticker_map(sec_ua) else "stale"
+    except Exception:
+        _gone = "stale"
+    st.warning(f"**{ticker} hasn't traded since {_qt.astimezone(ET):%-d %B %Y}.** "
+               + ("It's no longer in the SEC's list of listed companies, which usually means it was acquired, merged "
+                  "or delisted. " if _gone == "unlisted" else "It may have been suspended, delisted or acquired. ")
+               + "The figures below are its last reported results and the valuation uses that final price, so read "
+                 "this as history, not a live quote.", icon=":material/history:")
+
 if financial:
     v_level, v_head, v_sub = ("gray", "Not a fit for this framework",
                               "Banks, insurers, brokers and REITs earn money on their balance sheet, so operating cash "
@@ -1048,10 +1070,12 @@ if not financial:
              "earnings and the bloat tests look worse than the core business is. Read the flags with that in "
              "mind.</div>")
 
-if cfg["src_key"] != "SEC" and len(m) < 10 and currency == "USD" and profile.get("form") in (None, "10-K"):
+_sec_ccy = _sd.get("currency") if isinstance(_sd, dict) else None
+if cfg["src_key"] != "SEC" and len(m) < 10 and (
+        _sec_ccy == currency or (_sd is None and currency == "USD" and profile.get("form") in (None, "10-K"))):
     st.button("See up to 10 years from the SEC filings", key="go_10y", icon=":material/history:",
               on_click=_ten_years, type="tertiary",
-              help="Yahoo gives 4 years. The SEC's own XBRL data, as filed in each 10-K, goes back further.")
+              help="Yahoo gives 4 years. The SEC's own XBRL data, as filed in each annual report, goes back further.")
 elif cfg["src_key"] == "SEC":
     st.button("Back to live Yahoo data (4 years)", key="go_4y", icon=":material/undo:", on_click=_four_years,
               type="tertiary")
@@ -1065,6 +1089,20 @@ if capex_basis == "maintenance" and not m.attrs.get("has_ppe"):
 if not ccy_verified:
     notes.append(f"Couldn't confirm the reporting currency, so figures are assumed to be in {currency} and the "
                  "valuation row is hidden.")
+for _d in m.attrs.get("disc_ops") or []:
+    if _d["date"] in m.index:
+        notes.append(f"{fx.fy_label(_d['date'])} net income of {fx.fmt_money(_d['reported'], cur)} includes "
+                     f"{fx.fmt_money(_d['reported'] - _d['continuing'], cur)} from discontinued operations (a business "
+                     f"sold or spun off). The audit uses profit from continuing operations, "
+                     f"{fx.fmt_money(_d['continuing'], cur)}, so a one-off gain or loss doesn't swamp the cash "
+                     "comparison.")
+if m.attrs.get("wc_netted") and (m["wc_netted"].abs() > 0).any():
+    _wn = m.loc[m["wc_netted"].abs() > 0, "wc_netted"]
+    notes.append(f"Working capital netted: every year {company}'s cash-flow statement adds back large non-cash charges "
+                 f"(about {fx.fmt_money(_wn.mean(), cur)} a year) that reverse part of its working-capital line, "
+                 "usually money paid upfront and expensed later (Visa's client incentives work this way). Counting "
+                 "the payment but not the add-back would understate owner earnings, so the matching amounts are "
+                 "netted in the '− Increase in working capital' row.")
 if val and price_ccy != currency:
     notes.append(f"Market cap converted from {price_ccy} to {currency} at today's exchange rate so it lines up with "
                  "the financial statements.")
@@ -1076,8 +1114,11 @@ if financial:
 acc_high = last["accruals_ratio"] > accrual_limit and not financial
 with st.container(key="kpis_fin" if financial else "kpis"):
     k1, k2, k3, k4 = st.columns(4)
+    _ni_last = last["net_income"]
     k1.metric(f"Owner earnings {fy[-1]}", fx.fmt_money(last["owner_earnings"], cur),
-              f"{fx.fmt_x(last['oe_to_ni'])} net income", delta_color="off", delta_arrow="off", help=HELP["oe"])
+              f"{fx.fmt_x(last['oe_to_ni'])} net income" if pd.notna(last["oe_to_ni"]) else
+              f"net loss of {fx.fmt_money(-_ni_last, cur)}" if pd.notna(_ni_last) and _ni_last < 0 else
+              "net income not reported", delta_color="off", delta_arrow="off", help=HELP["oe"])
     k2.metric(f"Owner earnings / NI ({len(m)} yrs)", fx.fmt_pct(cum_ratio), f"{fy[0]}–{fy[-1]} combined",
               delta_color="off", delta_arrow="off", help=HELP["oe_ni"])
     k3.metric(f"Accruals ratio {fy[-1]}", fx.fmt_pct(last["accruals_ratio"]),
@@ -1109,19 +1150,19 @@ with st.container(key="scores"):
         s1.metric(f"Beneish M-Score {fx.fy_label(mscore['year'])}", f"{mscore['score']:.2f}", mscore["label"],
                   delta_color=ZONE_COLOR[mscore["zone"]], delta_arrow="off", help=HELP["mscore"])
     else:
-        s1.metric("Beneish M-Score", "n/a", "not meaningful for banks" if financial else "not enough data",
+        s1.metric("Beneish M-Score", "n/a", "not meaningful for financials" if financial else "not enough data",
                   delta_color="off", delta_arrow="off", help=HELP["mscore"])
     if zscore:
         s2.metric(f"Altman Z-Score {fx.fy_label(zscore['year'])}", f"{zscore['score']:.2f}", zscore["label"],
                   delta_color=ZONE_COLOR[zscore["zone"]], delta_arrow="off", help=HELP["zscore"])
     else:
-        s2.metric("Altman Z-Score", "n/a", "not meaningful for banks" if financial else
+        s2.metric("Altman Z-Score", "n/a", "not meaningful for financials" if financial else
                   "needs market cap and balance sheet", delta_color="off", delta_arrow="off", help=HELP["zscore"])
     if fscore:
         s3.metric(f"Piotroski F-Score {fx.fy_label(fscore['year'])}", f"{fscore['score']} / {fscore['out_of']}",
                   fscore["label"], delta_color=ZONE_COLOR[fscore["zone"]], delta_arrow="off", help=HELP["fscore"])
     else:
-        s3.metric("Piotroski F-Score", "n/a", "not meaningful for banks" if financial else "not enough data",
+        s3.metric("Piotroski F-Score", "n/a", "not meaningful for financials" if financial else "not enough data",
                   delta_color="off", delta_arrow="off", help=HELP["fscore"])
     if fflags:
         _worst = min(fflags, key=lambda f: {"red": 0, "amber": 1, "green": 2}[f.level])
@@ -1131,8 +1172,8 @@ with st.container(key="scores"):
                   f"since {frec['since'][:4]}" if not _issues else _worst.title,
                   delta_color=ZONE_COLOR[_worst.level], delta_arrow="off", help=HELP["filing"])
     else:
-        s4.metric("Filing record (5 yrs)", "n/a", "not an SEC filer", delta_color="off", delta_arrow="off",
-                  help=HELP["filing"])
+        s4.metric("Filing record (5 yrs)", "n/a", "no longer listed" if _gone == "unlisted" else "not an SEC filer",
+                  delta_color="off", delta_arrow="off", help=HELP["filing"])
 if insiders:
     _bits = []
     if pd.notna(insiders.get("bought")):
@@ -1440,6 +1481,7 @@ with tab_s:
         _yrs = [d for d in m.index if d in data_check["years"]]
         _diff = {(x["date"], x["item"]): x for x in data_check["diffs"]}
         _cellmap = {"match": "<span class='pill green'>✓</span>", "filled": "<span class='pill gray'>filled</span>",
+                    "alt": "<span class='pill green'>✓</span><br><span class='muted'>other line</span>",
                     "no_sec": "<span class='muted'>not in filing</span>", "missing": "<span class='muted'>missing</span>"}
         _rows = ""
         for _k, _lab in fx.CHECK_ITEMS:
@@ -1460,6 +1502,15 @@ with tab_s:
         _notes = ("Each figure is compared with the company's own XBRL filing for the same year (the latest filing "
                   "wins, so restated numbers count). A gap over 2% often means a restatement, a reclassification or a "
                   "line Yahoo defines differently.")
+        _na = [x for x in data_check.get("alt", []) if x["date"] in m.index]
+        if _na:
+            _seen = []
+            for x in _na:
+                _t = f"{dict(fx.CHECK_ITEMS)[x['item']].lower()} matches the filing's “{x['line']}” line"
+                if _t not in _seen:
+                    _seen.append(_t)
+            _notes += (" 'Other line' means Yahoo's figure is the same number under a different heading in the "
+                       f"filing: {'; '.join(_seen[:4])}.")
         if _nf:
             _notes += (" Filled from the filings because Yahoo left them blank: "
                        + ", ".join(f"{fx.ITEM_NAMES.get(f['item'], f['item'].replace('_', ' '))} "

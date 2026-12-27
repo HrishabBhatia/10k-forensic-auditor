@@ -46,6 +46,9 @@ LABELS: dict[str, list[str]] = {
         "Depreciation",
     ],
     "capex": ["Capital Expenditure", "Purchase Of PPE", "Net PPE Purchase And Sale"],
+    # Profit before discontinued operations (businesses sold or spun off), attributable to shareholders
+    "net_income_cont": ["Net Income From Continuing Operation Net Minority Interest"],
+    "net_income_disc": ["Net Income Discontinuous Operations"],
     "change_wc": ["Change In Working Capital"],
     "ocf": ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"],
     "total_assets": ["Total Assets"],
@@ -74,6 +77,8 @@ SOURCES: dict[str, tuple[str, ...]] = {
     "revenue": ("income",),
     "gross_profit": ("income",),
     "net_income": ("income", "cashflow"),
+    "net_income_cont": ("income",),
+    "net_income_disc": ("income",),
     "da": ("cashflow", "income"),
     "capex": ("cashflow",),
     "change_wc": ("cashflow",),
@@ -190,6 +195,10 @@ def build_financials(income: pd.DataFrame, balance: pd.DataFrame, cashflow: pd.D
 # 2. Owner earnings + earnings-quality math
 # ---------------------------------------------------------------------------
 
+DISC_OPS_SHARE = 0.2   # discontinued operations moving profit by more than 20% switch that year to continuing profit
+WC_PAIR_SHARE = 0.25   # a working-capital line offset by non-cash add-backs worth over 25% of profit
+
+
 def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFrame:
     """capex_basis: "total" subtracts all CapEx (conservative); "maintenance" subtracts
     only the Greenwald estimate of maintenance CapEx, which is closer to what Buffett meant."""
@@ -197,6 +206,35 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
     m["capex"] = m["capex"].abs()
     m["da"] = m["da"].abs()
     m["sbc"] = m["sbc"].abs()
+    m["net_income_reported"] = m["net_income"]
+
+    # A sale or spin-off can swamp a year's profit with a one-off accounting gain or loss in "discontinued
+    # operations" (Sony's FY2026: a ¥1.36T loss on spinning off its financial arm turned ¥1.03T of profit into a
+    # loss). The audit compares profit with cash, so it uses profit from continuing operations in those years.
+    disc = []
+    if "net_income_cont" in m.columns and "net_income_disc" in m.columns:
+        tot, cont, dsc = m["net_income"], m["net_income_cont"], m["net_income_disc"]
+        gap = tot - cont
+        big = (tot.notna() & cont.notna() & (gap.abs() > DISC_OPS_SHARE * cont.abs().clip(lower=1.0))
+               & ((dsc - gap).abs() <= 0.25 * gap.abs()))  # the filing's own discontinued line explains the gap
+        for d in m.index[big]:
+            disc.append({"date": d, "reported": float(tot[d]), "continuing": float(cont[d])})
+        m.loc[big, "net_income"] = cont[big]
+
+    # Some cash-flow statements pair a working-capital outflow with a non-cash add-back of the same size every
+    # year: Visa pays client incentives upfront (working capital) and amortises them later (a non-cash charge).
+    # Owner earnings count the payment but not the add-back, which once put Visa at 0.14x net income. When that
+    # pairing is structural (most years, large against profit), the matching amounts are netted.
+    other = m["ocf"] - (m["net_income_reported"] + m["da"].fillna(0) + m["sbc"].fillna(0) + m["change_wc"])
+    wc_inv = -m["change_wc"]
+    off = pd.Series(np.where((other > 0) & (wc_inv > 0), np.minimum(other, wc_inv),
+                             np.where((other < 0) & (wc_inv < 0), np.maximum(other, wc_inv), 0.0)), index=m.index)
+    material = ((off.abs() > WC_PAIR_SHARE * m["net_income"].abs()) & (off.abs() > 0.5 * wc_inv.abs())
+                & (m["net_income"] > 0) & (m["ocf"] > 0))  # loss years: write-downs pair with stock by accident
+    known = other.notna() & wc_inv.notna()
+    recent = material[known].tail(4)
+    structural = len(recent) >= 2 and recent.sum() >= max(2, len(recent) - 1)
+    m["wc_netted"] = off.where(material & known, 0.0) if structural else 0.0
 
     # Greenwald: growth CapEx = (avg net PP&E / sales) x increase in sales.
     # Maintenance CapEx = total CapEx - growth CapEx, kept between 0 and total.
@@ -208,7 +246,7 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
 
     # The cash flow statement reports the *cash effect* of working capital
     # (a build-up is negative). Buffett subtracts the *investment*, so flip it.
-    m["wc_investment"] = -m["change_wc"]
+    m["wc_investment"] = -m["change_wc"] - m["wc_netted"]
     base = m["net_income"] + m["da"].fillna(0) - m["wc_investment"]  # missing WC -> missing OE
     m["owner_earnings_total"] = base - m["capex"].fillna(0)
     m["owner_earnings_maint"] = base - m["maint_capex"].fillna(0)
@@ -234,11 +272,14 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
     m["capex_intensity"] = m["capex"] / m["ocf"].where(m["ocf"] > 0)
     m.attrs = dict(fin.attrs)
     m.attrs["capex_basis"] = capex_basis
+    m.attrs["disc_ops"] = disc
+    m.attrs["wc_netted"] = bool(structural)
     m.attrs["has_ppe"] = bool(m["ppe"].notna().any())
     return m
 
 
-def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total", backup=None) -> pd.DataFrame:
+def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total", backup=None,
+          backup_alts: dict | None = None) -> pd.DataFrame:
     """Full pipeline. Growth rates are computed before trimming, so an older
     partial year in the yfinance data still feeds the first displayed year.
     backup: (income, balance, cashflow) from the SEC filings, used to check the numbers and fill gaps."""
@@ -246,7 +287,7 @@ def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total",
     rep = None
     if backup is not None:
         try:
-            fin, rep = reconcile(fin, build_financials(*backup))
+            fin, rep = reconcile(fin, build_financials(*backup), alts=backup_alts)
         except Exception:
             rep = None
         fin.attrs["data_check"] = rep
@@ -259,20 +300,38 @@ def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total",
     return m
 
 
-_FIN_WORDS = re.compile(r"bank|insurance|capital markets|credit services|asset management|financial|mortgage|reit\b|"
-                        r"real estate investment trust|savings institution|finance services|security brokers", re.I)
+_FIN_ALWAYS = re.compile(r"bank|insurance|capital markets|asset management|mortgage|reit\b|"
+                         r"real estate investment trust|savings institution|security brokers|shell compan", re.I)
+_FIN_WORDS = re.compile(r"credit services|financial|finance services", re.I)
 
 
 def is_financial(m: pd.DataFrame, sector: str | None = None, industry: str | None = None) -> bool:
     """Banks, insurers, brokers and REITs earn money on their balance sheet, so operating cash flow,
-    CapEx and working capital don't mean what they mean for other companies."""
-    if sector and sector.lower().startswith(("financial", "real estate")):
-        return True
-    if industry and _FIN_WORDS.search(industry):
-        return True
+    CapEx and working capital don't mean what they mean for other companies.
+
+    Yahoo files Visa, Mastercard, S&P Global and Moody's under financial services too, but they are asset-light
+    fee businesses that owner earnings describe well. In "Credit Services" and "Financial Data & Stock Exchanges"
+    the balance sheet decides: lenders (American Express, Capital One) and exchanges holding clearing collateral
+    (CME, ICE) carry assets or loans many times their revenue."""
+    ind = industry or ""
     r = m.iloc[-1]
+    rev, assets, recv = r.get("revenue"), r.get("total_assets"), r.get("receivables")
+
+    def heavy(max_assets: float) -> bool:
+        if pd.isna(rev) or rev <= 0 or pd.isna(assets):
+            return True  # can't tell: keep the cautious answer
+        return bool(assets > max_assets * rev or (pd.notna(recv) and recv > rev))
+
+    if _FIN_ALWAYS.search(ind) or (sector or "").lower().startswith("real estate"):
+        return True
+    if re.search(r"credit services", ind, re.I):
+        return heavy(3)
+    if re.search(r"financial data|exchanges", ind, re.I):
+        return heavy(6)
+    if (sector or "").lower().startswith("financial") or _FIN_WORDS.search(ind):
+        return True
     return bool(pd.isna(r.get("inventory")) and pd.isna(r.get("gross_profit"))
-                and pd.notna(r.get("revenue")) and r["total_assets"] > 6 * r["revenue"])
+                and pd.notna(rev) and r["total_assets"] > 6 * rev)
 
 
 OE_RATIO_MAX = 5.0  # above 500%, profit has nearly netted to zero and the percentage stops meaning anything
@@ -964,10 +1023,15 @@ edgar_latest_10k = edgar_latest_annual  # old name, kept for anything that still
 # --- SEC XBRL "company facts": the same statements, exactly as filed ---------
 
 XBRL_TAGS: dict[str, list[str]] = {
-    "revenue": ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "SalesRevenueNet",
-                "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueGoodsNet"],
+    "revenue": ["Revenues", "RegulatedAndUnregulatedOperatingRevenue",  # the second: utilities (NextEra)
+                "RevenueFromContractWithCustomerExcludingAssessedTax", "SalesRevenueNet",
+                "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueGoodsNet",
+                "RevenuesNetOfInterestExpense"],
     "gross_profit": ["GrossProfit"],
-    "net_income": ["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic"],
+    "net_income": ["NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic", "ProfitLoss"],
+    "net_income_cont": ["IncomeLossFromContinuingOperations"],
+    "net_income_disc": ["IncomeLossFromDiscontinuedOperationsNetOfTaxAttributableToReportingEntity",
+                        "IncomeLossFromDiscontinuedOperationsNetOfTax"],
     "da": ["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
            "DepreciationAmortizationAndAccretionNet", "Depreciation"],
     "capex": ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"],
@@ -994,18 +1058,91 @@ XBRL_TAGS: dict[str, list[str]] = {
     "lt_investments": ["LongTermInvestments", "MarketableSecuritiesNoncurrent"],
     "shares": ["WeightedAverageNumberOfDilutedSharesOutstanding", "WeightedAverageNumberOfSharesOutstandingBasic"],
 }
-XBRL_DURATION = {"revenue", "gross_profit", "net_income", "da", "capex", "ocf", "sbc", "sga", "ebit", "shares"}
-XBRL_STATEMENT = {"revenue": "income", "gross_profit": "income", "net_income": "income", "da": "cashflow", "capex": "cashflow",
+# Foreign companies filing a 20-F under IFRS use the IFRS taxonomy instead (Sony, TSMC, Novo Nordisk, SAP, Shell...)
+IFRS_TAGS: dict[str, list[str]] = {
+    "revenue": ["Revenue", "RevenueFromContractsWithCustomers"],
+    "gross_profit": ["GrossProfit"],
+    "net_income": ["ProfitLossAttributableToOwnersOfParent", "ProfitLoss"],
+    "net_income_cont": ["ProfitLossFromContinuingOperationsAttributableToOwnersOfParent"],
+    "net_income_disc": ["ProfitLossFromDiscontinuedOperationsAttributableToOwnersOfParent",
+                        "ProfitLossFromDiscontinuedOperations"],
+    "da": ["DepreciationAndAmortisationExpense", "AdjustmentsForDepreciationAndAmortisationExpense",
+           "DepreciationAmortisationAndImpairmentLossReversalOfImpairmentLossRecognisedInProfitOrLoss",
+           "AdjustmentsForDepreciationExpense", "DepreciationExpense"],
+    "capex": ["PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
+              "PurchaseOfPropertyPlantAndEquipment"],
+    "ocf": ["CashFlowsFromUsedInOperatingActivities", "CashFlowsFromUsedInOperatingActivitiesContinuingOperations"],
+    "total_assets": ["Assets"],
+    "receivables": ["TradeAndOtherCurrentReceivables", "CurrentTradeReceivables", "TradeReceivables"],
+    "inventory": ["Inventories"],
+    "sbc": ["AdjustmentsForSharebasedPayments", "ExpenseFromSharebasedPaymentTransactionsWithEmployees"],
+    "ppe": ["PropertyPlantAndEquipment"],
+    "current_assets": ["CurrentAssets"],
+    "cash": ["CashAndCashEquivalents"],
+    "current_liabilities": ["CurrentLiabilities"],
+    "current_debt": ["CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings", "ShorttermBorrowings",
+                     "CurrentPortionOfLongtermBorrowings"],
+    "sga": ["SellingGeneralAndAdministrativeExpense"],
+    "ebit": ["ProfitLossFromOperatingActivities"],
+    "retained_earnings": ["RetainedEarnings"],
+    "total_liabilities": ["Liabilities"],
+    "equity": ["EquityAttributableToOwnersOfParent", "Equity"],
+    "long_term_debt": ["NoncurrentPortionOfNoncurrentBorrowings", "LongtermBorrowings"],
+    "shares": ["AdjustedWeightedAverageShares", "WeightedAverageShares"],
+}
+# Other lines in the same filing that can stand for a checked item. Yahoo sometimes takes revenue before "other
+# income" (Chevron), profit before discontinued operations, or CapEx including capitalised software (Snowflake);
+# a figure matching one of these is the same number under a different heading, not a data error.
+CHECK_ALTS: dict[str, dict[str, list[str]]] = {
+    "us-gaap": {
+        "revenue": ["Revenues", "RegulatedAndUnregulatedOperatingRevenue",
+                    "RevenueFromContractWithCustomerExcludingAssessedTax",
+                    "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet", "SalesRevenueGoodsNet",
+                    "RevenuesNetOfInterestExpense"],
+        "net_income": ["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic",
+                       "IncomeLossFromContinuingOperations",
+                       "IncomeLossFromContinuingOperationsIncludingPortionAttributableToNoncontrollingInterest"],
+        "ocf": ["NetCashProvidedByUsedInOperatingActivities",
+                "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"],
+        "capex": ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
+                  "PaymentsForCapitalImprovements", "PaymentsToAcquireOtherPropertyPlantAndEquipment"],
+    },
+    "ifrs-full": {
+        "revenue": ["Revenue", "RevenueFromContractsWithCustomers"],
+        "net_income": ["ProfitLossAttributableToOwnersOfParent", "ProfitLoss",
+                       "ProfitLossFromContinuingOperationsAttributableToOwnersOfParent",
+                       "ProfitLossFromContinuingOperations"],
+        "ocf": ["CashFlowsFromUsedInOperatingActivities", "CashFlowsFromUsedInOperatingActivitiesContinuingOperations"],
+        "capex": ["PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
+                  "PurchaseOfPropertyPlantAndEquipment"],
+    },
+}
+CAPEX_ADDONS = {"us-gaap": ["PaymentsToDevelopSoftware", "PaymentsForSoftware", "PaymentsToAcquireIntangibleAssets"],
+                "ifrs-full": ["PurchaseOfIntangibleAssetsClassifiedAsInvestingActivities"]}
+ANNUAL_XBRL_FORMS = ("10-K", "10-K/A", "10-KT", "10-KT/A", "20-F", "20-F/A", "40-F", "40-F/A")
+XBRL_DURATION = {"revenue", "gross_profit", "net_income", "net_income_cont", "net_income_disc", "da", "capex", "ocf", "sbc", "sga", "ebit",
+                 "shares"}
+XBRL_STATEMENT = {"revenue": "income", "gross_profit": "income", "net_income": "income", "net_income_cont": "income",
+                  "net_income_disc": "income",
+                  "da": "cashflow", "capex": "cashflow",
                   "ocf": "cashflow", "sbc": "cashflow", "sga": "income", "ebit": "income",
                   "shares": "income"}  # everything else lives on the balance sheet
 
 
-def _xbrl_annual(fact: dict, duration: bool) -> pd.Series | None:
+def _xbrl_annual(fact: dict, duration: bool, unit: str | None = None) -> pd.Series | None:
+    """One value per fiscal year from annual reports (10-K, 20-F or 40-F), in `unit` (the reporting currency, or
+    "shares"). A fact only in another unit is skipped: 20-F filers often tag a dollar convenience translation of
+    the latest year, which would otherwise get mixed into a run of yen or euro figures."""
     units = fact.get("units", {})
-    vals = units.get("USD") or (next(iter(units.values())) if units else [])
+    if unit is not None:
+        vals = units.get(unit)
+        if not vals:
+            return None
+    else:
+        vals = units.get("USD") or (next(iter(units.values())) if units else [])
     rows = []
     for v in vals:
-        if v.get("form") not in ("10-K", "10-K/A", "10-KT"):
+        if v.get("form") not in ANNUAL_XBRL_FORMS:
             continue
         end = pd.Timestamp(v["end"])
         if duration:
@@ -1018,22 +1155,80 @@ def _xbrl_annual(fact: dict, duration: bool) -> pd.Series | None:
     return df.groupby("end")["val"].last().astype(float)  # latest filing wins = restated figure
 
 
+def _reporting_currency(tax: dict, tags: dict[str, list[str]]) -> str | None:
+    """The currency most of the company's annual headline facts are in (USD for most, JPY for Sony, TWD for TSMC)."""
+    count: dict[str, int] = {}
+    for metric in ("net_income", "total_assets", "revenue", "ocf"):
+        for tag in tags.get(metric, []):
+            for u, vals in tax.get(tag, {}).get("units", {}).items():
+                if u.isalpha() and len(u) == 3:
+                    count[u] = count.get(u, 0) + sum(1 for v in vals if v.get("form") in ANNUAL_XBRL_FORMS)
+    return max(count, key=count.get) if count and max(count.values()) else None
+
+
+def _latest_annual(tax: dict, tags: list[str]) -> pd.Timestamp | None:
+    ends = [pd.Timestamp(v["end"]) for t in tags for vals in tax.get(t, {}).get("units", {}).values()
+            for v in vals if v.get("form") in ANNUAL_XBRL_FORMS]
+    return max(ends) if ends else None
+
+
+def _pretty_tag(tag: str) -> str:
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", tag).lower()
+    return (words.replace("revenue from contract with customer", "contract revenue")
+            .replace("payments to acquire ", "").replace("purchase of ", "")
+            .replace(" classified as investing activities", "").replace("net cash provided by used in ", "")
+            .replace("cash flows from used in ", "").replace(" excluding assessed tax", "")
+            .replace(" including assessed tax", " incl. taxes collected").strip())
+
+
 def statements_from_companyfacts(facts: dict):
     """Turn SEC company-facts JSON into yfinance-shaped statements so the rest
-    of the pipeline doesn't care where the numbers came from."""
-    gaap = facts.get("facts", {}).get("us-gaap", {})
+    of the pipeline doesn't care where the numbers came from.
+
+    US companies tag their 10-K in the US-GAAP taxonomy; foreign companies filing a 20-F under IFRS use the IFRS
+    one. Whichever reaches the most recent fiscal year is used, in the company's own reporting currency. The income
+    frame's attrs carry the currency, the taxonomy, and other lines of the same filing that can stand for each
+    checked item ("alts", for the cross-check with Yahoo)."""
+    all_facts = facts.get("facts", {})
+    gaap, ifrs = all_facts.get("us-gaap", {}), all_facts.get("ifrs-full", {})
+    g_end = _latest_annual(gaap, XBRL_TAGS["net_income"])
+    i_end = _latest_annual(ifrs, IFRS_TAGS["net_income"])
+    use_ifrs = i_end is not None and (g_end is None or i_end > g_end)
+    taxonomy, tax, tags = ("ifrs-full", ifrs, IFRS_TAGS) if use_ifrs else ("us-gaap", gaap, XBRL_TAGS)
+    currency = _reporting_currency(tax, tags)
+
+    def annual(tag: str, metric: str) -> pd.Series | None:
+        if tag not in tax:
+            return None
+        return _xbrl_annual(tax[tag], metric in XBRL_DURATION, "shares" if metric == "shares" else currency)
+
     series: dict[str, pd.Series] = {}
-    for metric, tags in XBRL_TAGS.items():
+    for metric, mtags in tags.items():
         s = None
-        for tag in tags:
-            if tag in gaap:
-                t = _xbrl_annual(gaap[tag], metric in XBRL_DURATION)
-                if t is not None:
-                    s = t if s is None else s.combine_first(t)
+        for tag in mtags:
+            t = annual(tag, metric)
+            if t is not None:
+                s = t if s is None else s.combine_first(t)
         if s is not None:
             series[metric] = s.sort_index()
     if "net_income" not in series or "ocf" not in series:
         raise ValueError("SEC filings don't tag annual net income and operating cash flow in a standard way")
+
+    alts: dict[str, list] = {}
+    for metric, mtags in CHECK_ALTS[taxonomy].items():
+        found = [(_pretty_tag(t), s) for t in mtags if (s := annual(t, metric)) is not None]
+        if metric == "capex" and "capex" in series:
+            extra = [(t, s) for t in CAPEX_ADDONS[taxonomy] if (s := annual(t, "capex")) is not None]
+            base = series["capex"].abs()
+            for t, s in extra:
+                found.append((f"CapEx + {_pretty_tag(t)}", base.add(s.abs(), fill_value=0).reindex(base.index)))
+            if len(extra) > 1:
+                tot = base.copy()
+                for _, s in extra:
+                    tot = tot.add(s.abs(), fill_value=0).reindex(base.index)
+                found.append(("CapEx + " + " + ".join(_pretty_tag(t) for t, _ in extra), tot))
+        if found:  # plain dicts, not Series: pandas compares attrs when frames are combined
+            alts[metric] = [(lab, {k: float(v) for k, v in ser.dropna().items()}) for lab, ser in found]
 
     ends = series["net_income"].index
     frames: dict[str, dict] = {"income": {}, "balance": {}, "cashflow": {}}
@@ -1044,6 +1239,7 @@ def statements_from_companyfacts(facts: dict):
     for key in ("income", "balance", "cashflow"):
         df = pd.DataFrame(frames[key], index=ends).T
         out.append(df[df.columns[::-1]] if not df.empty else df)
+    out[0].attrs.update(currency=currency, taxonomy=taxonomy, alts=alts)
     return tuple(out)
 
 
@@ -1133,7 +1329,9 @@ def sec_sic_peers(ticker: str, user_agent: str | None = None, n: int = 8,
 
 # --- Cross-checking Yahoo's numbers against the SEC filings ---------------------
 
-ITEM_NAMES = {"revenue": "revenue", "gross_profit": "gross profit", "net_income": "net income", "da": "D&A",
+ITEM_NAMES = {"revenue": "revenue", "gross_profit": "gross profit", "net_income": "net income",
+              "net_income_cont": "profit from continuing operations",
+              "net_income_disc": "profit from discontinued operations", "da": "D&A",
               "capex": "CapEx", "change_wc": "working-capital change", "ocf": "operating cash flow",
               "total_assets": "total assets", "receivables": "receivables", "inventory": "inventory",
               "sbc": "stock comp", "ppe": "net PP&E", "current_assets": "current assets", "cash": "cash",
@@ -1158,15 +1356,30 @@ def _align_years(primary: pd.DatetimeIndex, other: pd.DatetimeIndex) -> dict:
     return out
 
 
-def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL) -> tuple[pd.DataFrame, dict]:
+def _alt_match(alts: dict | None, item: str, s: pd.Timestamp, a: float, tol: float) -> str | None:
+    """Label of another line in the same filing that matches Yahoo's figure for that year, if any."""
+    for lab, vals in (alts or {}).get(item, []):
+        near = [k for k in vals if abs((pd.Timestamp(k) - s).days) <= 10]
+        if near:
+            b = vals[near[0]]
+            b = abs(b) if item in _ABS_METRICS else b
+            if b and abs(a - b) / max(abs(b), 1.0) <= tol:
+                return lab
+    return None
+
+
+def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL,
+              alts: dict | None = None) -> tuple[pd.DataFrame, dict]:
     """Check the main data against the SEC's XBRL filings, and fill gaps from them.
 
     - For the headline items, each year is marked as matching (within 2%), differing, or filled.
     - Any line item missing from the main data is taken from the SEC filing for that year, but only if the two
       sources agree (within 2%) in the years where both have it, so a differently defined line never sneaks in.
+    - alts: other lines of the same filing for each checked item (from statements_from_companyfacts). A figure
+      that matches one of them is marked "alt": the same number under a different heading.
     Returns the filled frame and a report: {"years": {date: {item: status}}, "filled": [...], "diffs": [...],
-    "sec_newer": date or None}."""
-    rep = {"years": {}, "filled": [], "diffs": [], "sec_newer": None, "checked": False}
+    "alt": [...], "sec_newer": date or None}."""
+    rep = {"years": {}, "filled": [], "diffs": [], "alt": [], "sec_newer": None, "checked": False}
     if sec is None or sec.empty or fin.empty:
         return fin, rep
     out = fin.copy()
@@ -1203,6 +1416,9 @@ def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL
                 st = "missing"
             elif abs(a - b) / max(abs(b), 1.0) <= tol:
                 st = "match"
+            elif (lab := _alt_match(alts, m, s, a, tol)) is not None:
+                st = "alt"
+                rep["alt"].append({"date": d, "item": m, "line": lab})
             else:
                 st = "differs"
                 rep["diffs"].append({"date": d, "item": m, "main": a, "sec": b, "gap": a / b - 1 if b else np.nan})
@@ -1219,7 +1435,8 @@ def data_check_summary(rep: dict, years: list[pd.Timestamp] | None = None) -> tu
         return "gray", "Not checked against SEC filings (this company's filings use a different format)."
     ys = [d for d in rep["years"] if years is None or d in years]
     cells = [(d, m, rep["years"][d].get(m)) for d in ys for m, _ in CHECK_ITEMS]
-    compared = [c for c in cells if c[2] in ("match", "differs")]
+    compared = [c for c in cells if c[2] in ("match", "alt", "differs")]
+    n_alt = sum(1 for c in compared if c[2] == "alt")
     if not compared:
         return "gray", "Couldn't compare with the SEC filings for these years."
     diffs = [c for c in cells if c[2] == "differs"]
@@ -1232,7 +1449,8 @@ def data_check_summary(rep: dict, years: list[pd.Timestamp] | None = None) -> tu
         lvl = "amber"
     else:
         line = (f"All {len(compared)} key figures (revenue, net income, operating cash flow, CapEx, total assets) "
-                f"match the SEC filings within 2%.")
+                f"match the SEC filings within 2%"
+                + (f", {n_alt} of them under a differently named line of the filing." if n_alt else "."))
         lvl = "green"
     if filled:
         line += f" {len(filled)} gap{'s' if len(filled) != 1 else ''} in Yahoo's data filled from the filings."
