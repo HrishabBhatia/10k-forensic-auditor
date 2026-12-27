@@ -626,5 +626,12 @@ ok(ma.attrs["partial_year"] == part.index[-1] and len(ma) == 3 and ma["owner_ear
 mfull = fx.audit(*_stmts(part.iloc[:-1]), years=4)
 ok(mfull.attrs["partial_year"] is None and len(mfull) == 3, "complete data drops nothing")
 
+nke = {"NetIncomeLoss": _u([_y(2025, 3.2e9), _y(2026, 3.0e9)]),
+       "NetCashProvidedByUsedInOperatingActivities": _u([_y(2025, 3.7e9), _y(2026, 3.5e9)]),
+       "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest": _u([_y(2025, 4.0e9), _y(2026, 3.8e9)]),
+       "InterestExpense": _u([_y(2025, 0.3e9), _y(2026, 0.25e9)])}
+ok(fx.build_financials(*fx.statements_from_companyfacts({"facts": {"us-gaap": nke}}))["ebit"].iloc[-1] == 4.05e9,
+   "without an operating-income line, EBIT is pre-tax profit plus interest expense (so Altman still works)")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
