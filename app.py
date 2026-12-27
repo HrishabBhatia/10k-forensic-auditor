@@ -1063,6 +1063,9 @@ data_check = m.attrs.get("data_check") if data["source"].startswith("Yahoo") els
 if data_check is not None:
     _dc_level, _dc_line = fx.data_check_summary(data_check, list(m.index))
     show(ui.data_check_line(_dc_level, _dc_line))
+elif isinstance(_sd, dict) and _sd.get("currency") and _sd["currency"] != currency and data["source"].startswith("Yahoo"):
+    show(ui.data_check_line("gray", f"Not checked against the SEC filings: the filing reports in {_sd['currency']}, "
+                                    f"Yahoo's figures are in {currency}."))
 elif _gone == "unlisted":
     show(ui.data_check_line("gray", "Not checked against the SEC filings: the ticker is no longer in the SEC's list."))
 elif data["source"].startswith("Yahoo") and currency == "USD":
@@ -1118,6 +1121,12 @@ for _d in m.attrs.get("disc_ops") or []:
                      f"sold or spun off). The audit uses profit from continuing operations, "
                      f"{fx.fmt_money(_d['continuing'], cur)}, so a one-off gain or loss doesn't swamp the cash "
                      "comparison.")
+_imp = m.loc[m["impairment"] > 0.05 * m["net_income_reported"].abs().clip(lower=1.0), "impairment"]
+if len(_imp):
+    notes.append("Owner earnings add back write-downs (impairments) of goodwill, brands and other long-lived assets: "
+                 + "; ".join(f"{fx.fy_label(d)} {fx.fmt_money(v, cur)}" for d, v in _imp.items())
+                 + ". Like depreciation they cut reported profit without using cash that year; the cash went out "
+                   "earlier, when the asset was bought.")
 if m.attrs.get("wc_netted") and (m["wc_netted"].abs() > 0).any():
     _wn = m.loc[m["wc_netted"].abs() > 0, "wc_netted"]
     notes.append(f"Working capital netted: every year {company}'s cash-flow statement adds back large non-cash charges "
@@ -1336,10 +1345,14 @@ with tab_a:
         chart(style(fig, "Reported profit vs cash owners could actually take out", ytitle))
     with right:
         steps = [last["net_income"], last["da"], -last["capex_used"], -last["wc_investment"]]
+        names = ["Net income", "+ D&A", "− CapEx", "− ΔWC"]
+        if last["impairment"]:
+            steps.insert(2, last["impairment"])
+            names.insert(2, "+ Write-<br>downs")
         steps = [0 if v != v else v for v in steps]
         wf = go.Figure(go.Waterfall(
-            x=["Net income", "+ D&A", "− CapEx", "− ΔWC", "Owner<br>earnings"],
-            measure=["absolute", "relative", "relative", "relative", "total"],
+            x=names + ["Owner<br>earnings"],
+            measure=["absolute"] + ["relative"] * (len(steps) - 1) + ["total"],
             y=[v / div for v in steps] + [0],
             text=[fx.fmt_money(v, cur) for v in steps] + [fx.fmt_money(sum(steps), cur)],
             textposition="outside", cliponaxis=False,
@@ -1351,9 +1364,10 @@ with tab_a:
         wf_fig.update_layout(margin=dict(l=16, r=30, t=52, b=10))
         chart(wf_fig)
 
+    _imp_shown = bool((m["impairment"].abs() > 0).any())
     a_rows = [r for r in fx.TABLE_ROWS if r[1] in
               ("net_income", "da", "capex_used", "wc_investment", "owner_earnings", "ocf", "fcf", "sbc",
-               "fcf_after_sbc", "oe_to_ni")]
+               "fcf_after_sbc", "oe_to_ni") or (r[1] == "impairment" and _imp_shown)]
     st.dataframe(fx.metrics_table(m, cur, a_rows), width="stretch")
     show("<div class='note'>Stock-based compensation is already deducted in net income, so owner earnings account for "
          "it. Operating cash flow adds it back, which is why 'FCF after stock comp' is the fairer cash figure for tech "

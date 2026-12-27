@@ -6,6 +6,7 @@ Nothing in here imports Streamlit, so every function can be tested on its own.
 """
 import datetime as dt
 import io
+import itertools
 import re
 from dataclasses import dataclass
 
@@ -50,6 +51,8 @@ LABELS: dict[str, list[str]] = {
     "net_income_cont": ["Net Income From Continuing Operation Net Minority Interest"],
     "net_income_disc": ["Net Income Discontinuous Operations"],
     "change_wc": ["Change In Working Capital"],
+    # Write-downs of goodwill, brands and other long-lived assets: non-cash, like depreciation
+    "impairment": ["Asset Impairment Charge"],
     "ocf": ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"],
     "total_assets": ["Total Assets"],
     "receivables": ["Accounts Receivable", "Receivables", "Gross Accounts Receivable"],
@@ -79,6 +82,7 @@ SOURCES: dict[str, tuple[str, ...]] = {
     "net_income": ("income", "cashflow"),
     "net_income_cont": ("income",),
     "net_income_disc": ("income",),
+    "impairment": ("cashflow",),
     "da": ("cashflow", "income"),
     "capex": ("cashflow",),
     "change_wc": ("cashflow",),
@@ -225,7 +229,11 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
     # year: Visa pays client incentives upfront (working capital) and amortises them later (a non-cash charge).
     # Owner earnings count the payment but not the add-back, which once put Visa at 0.14x net income. When that
     # pairing is structural (most years, large against profit), the matching amounts are netted.
-    other = m["ocf"] - (m["net_income_reported"] + m["da"].fillna(0) + m["sbc"].fillna(0) + m["change_wc"])
+    # Write-downs of goodwill, brands and other long-lived assets are non-cash charges, like depreciation (Crocs'
+    # 2025 HEYDUDE write-down turned a cash-rich year into a reported loss), so owner earnings add them back.
+    m["impairment"] = m["impairment"].fillna(0.0) if "impairment" in m.columns else 0.0
+    other = m["ocf"] - (m["net_income_reported"] + m["da"].fillna(0) + m["sbc"].fillna(0) + m["impairment"]
+                        + m["change_wc"])
     wc_inv = -m["change_wc"]
     off = pd.Series(np.where((other > 0) & (wc_inv > 0), np.minimum(other, wc_inv),
                              np.where((other < 0) & (wc_inv < 0), np.maximum(other, wc_inv), 0.0)), index=m.index)
@@ -247,7 +255,7 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
     # The cash flow statement reports the *cash effect* of working capital
     # (a build-up is negative). Buffett subtracts the *investment*, so flip it.
     m["wc_investment"] = -m["change_wc"] - m["wc_netted"]
-    base = m["net_income"] + m["da"].fillna(0) - m["wc_investment"]  # missing WC -> missing OE
+    base = m["net_income"] + m["da"].fillna(0) + m["impairment"] - m["wc_investment"]  # missing WC -> missing OE
     m["owner_earnings_total"] = base - m["capex"].fillna(0)
     m["owner_earnings_maint"] = base - m["maint_capex"].fillna(0)
     m["owner_earnings"] = m["owner_earnings_maint"] if capex_basis == "maintenance" else m["owner_earnings_total"]
@@ -322,8 +330,10 @@ def is_financial(m: pd.DataFrame, sector: str | None = None, industry: str | Non
             return True  # can't tell: keep the cautious answer
         return bool(assets > max_assets * rev or (pd.notna(recv) and recv > rev))
 
-    if _FIN_ALWAYS.search(ind) or (sector or "").lower().startswith("real estate"):
+    if _FIN_ALWAYS.search(ind):
         return True
+    if (sector or "").lower().startswith("real estate"):  # brokers and home-flippers aren't property owners
+        return heavy(4)
     if re.search(r"credit services", ind, re.I):
         return heavy(3)
     if re.search(r"financial data|exchanges", ind, re.I):
@@ -625,6 +635,7 @@ TABLE_ROWS = [
     ("Revenue", "revenue", "money"),
     ("Net income (GAAP)", "net_income", "money"),
     ("+ Depreciation & amortization", "da", "money"),
+    ("+ Write-downs (impairments)", "impairment", "money"),
     ("− Capital expenditure (used)", "capex_used", "money"),
     ("− Increase in working capital", "wc_investment", "money"),
     ("= Owner earnings", "owner_earnings", "money"),
@@ -909,7 +920,7 @@ def filing_record_flags(rec: dict) -> list[Flag]:
                         "One amendment is usually routine (adding Part III later). Several deserve a look: "
                         "amendments sometimes carry restated numbers or a new audit opinion."))
     if not out:
-        extra = (f" (one routine-looking amended annual report)" if by["amend"] else "")
+        extra = (" (one routine-looking amended annual report)" if by["amend"] else "")
         scope = "late filings, restatements or auditor changes" if rec.get("files_8k", True) else "late filings"
         out.append(Flag("green", "Filing record", f"Clean filing record since {since}",
                         f"No {scope} in the SEC's records{extra}."))
@@ -1033,7 +1044,9 @@ XBRL_TAGS: dict[str, list[str]] = {
     "net_income_disc": ["IncomeLossFromDiscontinuedOperationsNetOfTaxAttributableToReportingEntity",
                         "IncomeLossFromDiscontinuedOperationsNetOfTax"],
     "da": ["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
-           "DepreciationAmortizationAndAccretionNet", "Depreciation"],
+           "DepreciationAmortizationAndAccretionNet"],  # else depreciation + intangible amortisation (Broadcom)
+    "impairment": ["AssetImpairmentCharges", "GoodwillAndIntangibleAssetImpairment", "GoodwillImpairmentLoss",
+                   "ImpairmentOfIntangibleAssetsExcludingGoodwill", "ImpairmentOfLongLivedAssetsHeldForUse"],
     "capex": ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"],
     "ocf": ["NetCashProvidedByUsedInOperatingActivities",
             "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"],
@@ -1069,6 +1082,7 @@ IFRS_TAGS: dict[str, list[str]] = {
     "da": ["DepreciationAndAmortisationExpense", "AdjustmentsForDepreciationAndAmortisationExpense",
            "DepreciationAmortisationAndImpairmentLossReversalOfImpairmentLossRecognisedInProfitOrLoss",
            "AdjustmentsForDepreciationExpense", "DepreciationExpense"],
+    "impairment": ["AdjustmentsForImpairmentLossReversalOfImpairmentLossRecognisedInProfitOrLoss"],
     "capex": ["PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
               "PurchaseOfPropertyPlantAndEquipment"],
     "ocf": ["CashFlowsFromUsedInOperatingActivities", "CashFlowsFromUsedInOperatingActivitiesContinuingOperations"],
@@ -1110,6 +1124,7 @@ CHECK_ALTS: dict[str, dict[str, list[str]]] = {
     "ifrs-full": {
         "revenue": ["Revenue", "RevenueFromContractsWithCustomers"],
         "net_income": ["ProfitLossAttributableToOwnersOfParent", "ProfitLoss",
+                       "ProfitLossAttributableToOrdinaryEquityHoldersOfParentEntity",  # banks: after AT1 coupons
                        "ProfitLossFromContinuingOperationsAttributableToOwnersOfParent",
                        "ProfitLossFromContinuingOperations"],
         "ocf": ["CashFlowsFromUsedInOperatingActivities", "CashFlowsFromUsedInOperatingActivitiesContinuingOperations"],
@@ -1117,15 +1132,28 @@ CHECK_ALTS: dict[str, dict[str, list[str]]] = {
                   "PurchaseOfPropertyPlantAndEquipment"],
     },
 }
+# Lines Yahoo often folds into CapEx: capitalised software, intangibles, and equipment leased to customers
+# (Caterpillar's and Deere's finance arms)
 CAPEX_ADDONS = {"us-gaap": ["PaymentsToDevelopSoftware", "PaymentsForSoftware", "PaymentsToAcquireSoftware",
-                            "PaymentsToAcquireIntangibleAssets"],
-                "ifrs-full": ["PurchaseOfIntangibleAssetsClassifiedAsInvestingActivities"]}
-SEC_FACTS_VERSION = "2026-12-27b"  # bump when the tags or alternates change, so cached SEC data is rebuilt
+                            "CapitalizedComputerSoftwareAdditions", "PaymentsToAcquireIntangibleAssets",
+                            "PaymentsToAcquireEquipmentOnLease", "PaymentsForConstructionInProcess",
+                            "PaymentsToAcquireOtherProductiveAssets"],
+                "ifrs-full": ["PurchaseOfIntangibleAssetsClassifiedAsInvestingActivities",
+                              "PurchaseOfIntangibleAssets"]}
+# Working capital as the filing's cash-flow statement itemises it, for the newest year when Yahoo hasn't loaded it.
+# US GAAP "IncreaseDecreaseIn..." values are positive when the balance grows; IFRS "AdjustmentsFor..." lines are
+# already in cash terms. Totals that would double count their own parts are left out.
+WC_SKIP = re.compile(r"Cash|OperatingCapital$|OperatingAssets$|OperatingLiabilities$|DeferredIncomeTax|Restricted|"
+                     r"Deposits|Securities|Loans|Investments|FinanceReceivable|Derivative", re.I)
+WC_LIAB = re.compile(r"Liabilit|Payable|Accrued|DeferredRevenue|DeferredIncome|CustomerAdvances|Customer.*Deposit|"
+                     r"ContractWithCustomerLiability|DueTo|Provision", re.I)
+SEC_FACTS_VERSION = "2026-12-27c"  # bump when the tags or alternates change, so cached SEC data is rebuilt
 ANNUAL_XBRL_FORMS = ("10-K", "10-K/A", "10-KT", "10-KT/A", "20-F", "20-F/A", "40-F", "40-F/A")
-XBRL_DURATION = {"revenue", "gross_profit", "net_income", "net_income_cont", "net_income_disc", "da", "capex", "ocf", "sbc", "sga", "ebit",
+XBRL_DURATION = {"revenue", "gross_profit", "net_income", "net_income_cont", "net_income_disc", "da", "impairment",
+                 "change_wc", "capex", "ocf", "sbc", "sga", "ebit",
                  "shares"}
 XBRL_STATEMENT = {"revenue": "income", "gross_profit": "income", "net_income": "income", "net_income_cont": "income",
-                  "net_income_disc": "income",
+                  "net_income_disc": "income", "impairment": "cashflow", "change_wc": "cashflow",
                   "da": "cashflow", "capex": "cashflow",
                   "ocf": "cashflow", "sbc": "cashflow", "sga": "income", "ebit": "income",
                   "shares": "income"}  # everything else lives on the balance sheet
@@ -1158,14 +1186,23 @@ def _xbrl_annual(fact: dict, duration: bool, unit: str | None = None) -> pd.Seri
 
 
 def _reporting_currency(tax: dict, tags: dict[str, list[str]]) -> str | None:
-    """The currency most of the company's annual headline facts are in (USD for most, JPY for Sony, TWD for TSMC)."""
+    """The currency of the company's newest annual headline facts (USD for most, JPY for Sony, TWD for TSMC).
+    Newest, not most common: Diageo moved from pounds to dollars in 2024. When two currencies share the newest
+    year (a dollar convenience translation next to TSMC's Taiwan dollars), the one with more facts wins."""
     count: dict[str, int] = {}
+    newest: dict[str, str] = {}
     for metric in ("net_income", "total_assets", "revenue", "ocf"):
         for tag in tags.get(metric, []):
             for u, vals in tax.get(tag, {}).get("units", {}).items():
                 if u.isalpha() and len(u) == 3:
-                    count[u] = count.get(u, 0) + sum(1 for v in vals if v.get("form") in ANNUAL_XBRL_FORMS)
-    return max(count, key=count.get) if count and max(count.values()) else None
+                    ann = [v for v in vals if v.get("form") in ANNUAL_XBRL_FORMS]
+                    count[u] = count.get(u, 0) + len(ann)
+                    if ann:
+                        newest[u] = max(newest.get(u, ""), max(v["end"] for v in ann))
+    if not newest:
+        return None
+    top = max(newest.values())
+    return max((u for u in newest if newest[u] == top), key=lambda u: count[u])
 
 
 def _latest_annual(tax: dict, tags: list[str]) -> pd.Timestamp | None:
@@ -1216,19 +1253,56 @@ def statements_from_companyfacts(facts: dict):
     if "net_income" not in series or "ocf" not in series:
         raise ValueError("SEC filings don't tag annual net income and operating cash flow in a standard way")
 
+    def years_sum(parts: list[tuple[pd.Series, float]]) -> pd.Series | None:
+        parts = [(p, sign) for p, sign in parts if p is not None]
+        if not parts:
+            return None
+        idx = sorted(set().union(*[set(p.index) for p, _ in parts]))
+        return sum(p.reindex(idx).fillna(0) * sign for p, sign in parts)
+
+    # D&A split into depreciation and intangible amortisation (Broadcom), else depreciation alone
+    if taxonomy == "us-gaap":
+        dep = annual("Depreciation", "da")
+        amort = annual("AmortizationOfIntangibleAssets", "da")
+        comp = dep + amort.reindex(dep.index) if dep is not None and amort is not None else None
+        for extra in (comp, dep):
+            if extra is not None:
+                series["da"] = series["da"].combine_first(extra) if "da" in series else extra.dropna()
+
+    # Working capital from the itemised cash-flow lines, in cash terms (a build is negative)
+    if taxonomy == "us-gaap":
+        agg = annual("IncreaseDecreaseInOperatingCapital", "change_wc")
+        parts = [(annual(t, "change_wc"), 1.0 if WC_LIAB.search(t[18:]) and "AssetsAndLiabilities" not in t else -1.0)
+                 for t in tax if t.startswith("IncreaseDecreaseIn") and not WC_SKIP.search(t[18:])]
+        wc = -agg if agg is not None else years_sum(parts)
+    else:
+        wc = years_sum([(annual(t, "change_wc"), 1.0) for t in tax
+                        if re.match(r"AdjustmentsFor(DecreaseIncrease|IncreaseDecrease)In", t)
+                        and not WC_SKIP.search(t)])
+    if wc is not None and len(wc):
+        # Years an older filing didn't itemise: the balance-sheet estimate the app used before, so the 10-year
+        # view keeps a figure for every year
+        if "current_assets" in series and "current_liabilities" in series:
+            z = lambda k: series[k] if k in series else 0.0  # noqa: E731
+            op = ((series["current_assets"] - z("cash")) - (series["current_liabilities"] - z("current_debt")))
+            op = op.dropna().sort_index()
+            wc = wc.combine_first(-op.diff().dropna())
+        series["change_wc"] = wc.sort_index()
+
     alts: dict[str, list] = {}
     for metric, mtags in CHECK_ALTS[taxonomy].items():
         found = [(_pretty_tag(t), s) for t in mtags if (s := annual(t, metric)) is not None]
         if metric == "capex" and "capex" in series:
-            extra = [(t, s) for t in CAPEX_ADDONS[taxonomy] if (s := annual(t, "capex")) is not None]
+            extra = [(t, s.abs()) for t in CAPEX_ADDONS[taxonomy] if (s := annual(t, "capex")) is not None]
             base = series["capex"].abs()
-            for t, s in extra:
-                found.append((f"CapEx + {_pretty_tag(t)}", base.add(s.abs(), fill_value=0).reindex(base.index)))
-            if len(extra) > 1:
-                tot = base.copy()
-                for _, s in extra:
-                    tot = tot.add(s.abs(), fill_value=0).reindex(base.index)
-                found.append(("CapEx + " + " + ".join(_pretty_tag(t) for t, _ in extra), tot))
+            for t, s in extra:  # some filers fold everything into one "intangibles" line (AppLovin)
+                found.append((_pretty_tag(t), s))
+            for k in range(1, min(3, len(extra)) + 1):
+                for combo in itertools.combinations(extra, k):
+                    tot = base.copy()
+                    for _, s in combo:
+                        tot = tot.add(s, fill_value=0).reindex(base.index)
+                    found.append(("CapEx + " + " + ".join(_pretty_tag(t) for t, _ in combo), tot))
         if found:  # plain dicts, not Series: pandas compares attrs when frames are combined
             alts[metric] = [(lab, {k: float(v) for k, v in ser.dropna().items()}) for lab, ser in found]
 
@@ -1334,7 +1408,8 @@ def sec_sic_peers(ticker: str, user_agent: str | None = None, n: int = 8,
 ITEM_NAMES = {"revenue": "revenue", "gross_profit": "gross profit", "net_income": "net income",
               "net_income_cont": "profit from continuing operations",
               "net_income_disc": "profit from discontinued operations", "da": "D&A",
-              "capex": "CapEx", "change_wc": "working-capital change", "ocf": "operating cash flow",
+              "capex": "CapEx", "change_wc": "working-capital change", "impairment": "write-downs",
+              "ocf": "operating cash flow",
               "total_assets": "total assets", "receivables": "receivables", "inventory": "inventory",
               "sbc": "stock comp", "ppe": "net PP&E", "current_assets": "current assets", "cash": "cash",
               "current_liabilities": "current liabilities", "current_debt": "short-term debt", "sga": "SG&A",
@@ -1345,6 +1420,7 @@ CHECK_ITEMS = [("revenue", "Revenue"), ("net_income", "Net income"), ("ocf", "Op
                ("capex", "CapEx"), ("total_assets", "Total assets")]
 _ABS_METRICS = {"capex", "da", "sbc"}           # sign conventions differ between sources; compare sizes
 _NO_FILL = {"change_wc"}                       # Yahoo's line and the SEC's balance-sheet version aren't the same thing
+_SUM_ITEMS = {"change_wc", "impairment", "da"}
 SAME_TOL = 0.02
 
 
@@ -1396,11 +1472,13 @@ def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL
             v = abs(v)
         return v
 
-    for m in [c for c in fin.columns if c in sec.columns and c not in _NO_FILL]:
+    no_fill = set(_NO_FILL) if "balance sheet" in str(sec.attrs.get("wc_source", "")) else set()  # never that one
+    for m in [c for c in fin.columns if c in sec.columns and c not in no_fill]:
         pairs = [(val(fin, d, m), val(sec, s, m)) for d, s in amap.items()]
         both = [(a, b) for a, b in pairs if pd.notna(a) and pd.notna(b)]
         rel = [abs(a - b) / max(abs(b), 1.0) for a, b in both]
-        agrees = bool(rel) and float(np.median(rel)) <= tol
+        # Sums of several lines (working capital, write-downs) must agree in two years or more, not by luck in one
+        agrees = bool(rel) and float(np.median(rel)) <= tol and (len(rel) >= 2 or m not in _SUM_ITEMS)
         for d, s in amap.items():
             a, b = val(fin, d, m), val(sec, s, m)
             if pd.isna(a) and pd.notna(b) and agrees:
@@ -1447,7 +1525,14 @@ def data_check_summary(rep: dict, years: list[pd.Timestamp] | None = None) -> tu
     if diffs:
         what = sorted({label[m] for _, m, _ in diffs})
         line = (f"{len(diffs)} of {len(compared)} key figures differ from the SEC filings by more than 2% "
-                f"({_join([w.lower() for w in what])}). Often a restatement or a different line definition; the year-by-year table is under Scores & filings.")
+                f"({_join([w.lower() for w in what])}). ")
+        if len(diffs) >= 0.6 * len(compared) and len(what) >= 3:
+            line += ("When most items disagree, Yahoo is usually following a different accounting standard from "
+                     "the SEC filing (MUFG: Japanese rules against its 20-F's US GAAP), so read the scores with "
+                     "care; the year-by-year table is under Scores & filings.")
+        else:
+            line += ("Often a restatement or a different line definition; the year-by-year table is under Scores & "
+                     "filings.")
         lvl = "amber"
     else:
         line = (f"All {len(compared)} key figures (revenue, net income, operating cash flow, CapEx, total assets) "
