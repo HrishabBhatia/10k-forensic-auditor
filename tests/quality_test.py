@@ -516,5 +516,89 @@ ok(not fx.is_financial(fx.compute_metrics(spgi), "Financial Services", "Financia
 ok(fx.is_financial(visa_m, "Financial Services", "Banks - Diversified") and fx.is_financial(visa_m, None, "REIT - Retail"),
    "banks and REITs are always financials")
 
+
+# --- round 7: newest-year fills, write-downs, CapEx lines, currency switches, widespread differences ---------------
+def _u(vals, unit="USD", form="10-K"):
+    return {"units": {unit: [dict(v, form=v.get("form", form)) for v in vals]}}
+def _y(y, val, dur=True):
+    d = {"end": f"{y}-11-01", "val": val, "filed": f"{y}-12-18"}
+    if dur: d["start"] = f"{y - 1}-11-02"
+    return d
+avgo = {  # Broadcom-like: working capital itemised, D&A split in two
+    "NetIncomeLoss": _u([_y(2023, 14.08e9), _y(2024, 5.89e9), _y(2025, 23.13e9), _y(2026, 45.47e9)]),
+    "NetCashProvidedByUsedInOperatingActivities": _u([_y(2023, 18.09e9), _y(2024, 19.96e9), _y(2025, 27.54e9), _y(2026, 47.24e9)]),
+    "Depreciation": _u([_y(2023, 0.50e9), _y(2024, 0.59e9), _y(2025, 0.57e9), _y(2026, 0.67e9)]),
+    "AmortizationOfIntangibleAssets": _u([_y(2023, 3.25e9), _y(2024, 9.27e9), _y(2025, 8.06e9), _y(2026, 7.95e9)]),
+    "IncreaseDecreaseInAccountsReceivable": _u([_y(2023, 0.19e9), _y(2024, -2.33e9), _y(2025, 2.72e9), _y(2026, 12.74e9)]),
+    "IncreaseDecreaseInInventories": _u([_y(2023, -0.03e9), _y(2024, -0.15e9), _y(2025, 0.51e9), _y(2026, 3.46e9)]),
+    "IncreaseDecreaseInAccountsPayable": _u([_y(2023, 0.21e9), _y(2024, 0.12e9), _y(2025, -0.12e9), _y(2026, 4.47e9)]),
+    "IncreaseDecreaseInEmployeeRelatedLiabilities": _u([_y(2023, -0.28e9), _y(2024, 0.08e9), _y(2025, 0.30e9), _y(2026, -0.39e9)]),
+    "IncreaseDecreaseInOtherCurrentAssetsAndLiabilitiesNet": _u([_y(2023, 0.63e9), _y(2024, 5.32e9), _y(2025, 1.84e9), _y(2026, 4.16e9)]),
+    "IncreaseDecreaseInOtherNoncurrentAssetsAndLiabilitiesNet": _u([_y(2023, 0.79e9), _y(2024, 1.99e9), _y(2025, 3.62e9), _y(2026, -1.07e9)]),
+    "IncreaseDecreaseInDeferredIncomeTaxes": _u([_y(2023, 9e9), _y(2024, 9e9), _y(2025, 9e9), _y(2026, 9e9)]),  # not WC
+}
+ia, ba, ca = fx.statements_from_companyfacts({"facts": {"us-gaap": avgo}})
+seca = fx.build_financials(ia, ba, ca)
+ok(abs(seca["change_wc"].iloc[-2] - (-8.51e9)) < 2e7 and abs(seca["change_wc"].iloc[-1] - (-15.21e9)) < 2e7,
+   f"working capital is rebuilt from the filing's itemised lines ({seca['change_wc'].iloc[-2] / 1e9:.2f}B), deferred taxes left out")
+ok(abs(seca["da"].iloc[-2] - 8.63e9) < 1e7, "D&A split into depreciation and amortisation is added up")
+yah = seca.copy()
+yah[["change_wc", "da"]] = [[-1.64e9, 3.83e9], [-4.64e9, 10.01e9], [-8.50e9, 8.78e9], [np.nan, np.nan]]
+filled_a, rep_a = fx.reconcile(yah, seca)
+ok(pd.notna(filled_a["change_wc"].iloc[-1]) and pd.notna(filled_a["da"].iloc[-1]),
+   "a newest year Yahoo has only half loaded gets working capital and D&A from the filing when they agree")
+one = yah.iloc[-2:].copy()
+_, rep_one = fx.reconcile(one, seca)
+ok(not any(f["item"] == "change_wc" for f in rep_one["filled"]), "one overlapping year isn't enough to trust a sum")
+bsd = seca.copy(); bsd.attrs["wc_source"] = "derived from the balance sheet (no cash-flow line available)"
+_, rep_bs = fx.reconcile(yah, bsd)
+ok(not any(f["item"] == "change_wc" for f in rep_bs["filled"]), "balance-sheet working capital never fills Yahoo's line")
+
+ifrs_wc = {"ProfitLossAttributableToOwnersOfParent": _u([_y(2024, 5e9), _y(2025, 6e9)], "EUR", "20-F"),
+           "CashFlowsFromUsedInOperatingActivities": _u([_y(2024, 7e9), _y(2025, 8e9)], "EUR", "20-F"),
+           "AdjustmentsForDecreaseIncreaseInTradeAndOtherReceivables": _u([_y(2024, -0.4e9), _y(2025, -0.6e9)], "EUR", "20-F"),
+           "AdjustmentsForIncreaseDecreaseInTradeAndOtherPayables": _u([_y(2024, 0.1e9), _y(2025, 0.3e9)], "EUR", "20-F")}
+iw = fx.build_financials(*fx.statements_from_companyfacts({"facts": {"ifrs-full": ifrs_wc}}))
+ok(abs(iw["change_wc"].iloc[-1] - (-0.3e9)) < 1e6, "IFRS working-capital adjustments are summed in cash terms")
+
+deo = {"ProfitLossAttributableToOwnersOfParent": {"units": {
+          "GBP": [dict(_y(y, 3e9), form="20-F") for y in (2019, 2020, 2021, 2022, 2023)],
+          "USD": [dict(_y(y, 4e9), form="20-F") for y in (2024, 2025)]}},
+       "CashFlowsFromUsedInOperatingActivities": {"units": {
+          "GBP": [dict(_y(y, 3e9), form="20-F") for y in (2019, 2020, 2021, 2022, 2023)],
+          "USD": [dict(_y(y, 5e9), form="20-F") for y in (2024, 2025)]}}}
+ok(fx.statements_from_companyfacts({"facts": {"ifrs-full": deo}})[0].attrs["currency"] == "USD",
+   "a filer that switched to dollars (Diageo) is read in its newest currency, not its most common one")
+
+cat = {"NetIncomeLoss": _u([_y(2024, 10e9), _y(2025, 9e9)]),
+       "NetCashProvidedByUsedInOperatingActivities": _u([_y(2024, 12e9), _y(2025, 13e9)]),
+       "PaymentsToAcquirePropertyPlantAndEquipment": _u([_y(2024, 1.30e9), _y(2025, 1.60e9)]),
+       "PaymentsToAcquireEquipmentOnLease": _u([_y(2024, 1.30e9), _y(2025, 1.50e9)]),
+       "PaymentsToAcquireIntangibleAssets": _u([_y(2024, 0.06e9), _y(2025, 0.03e9)])}
+ic = fx.statements_from_companyfacts({"facts": {"us-gaap": cat}})[0]
+yc = pd.DataFrame({"capex": [-2.60e9, -0.03e9]}, index=pd.DatetimeIndex(["2024-11-01", "2025-11-01"]))
+_, rc = fx.reconcile(yc, fx.build_financials(*fx.statements_from_companyfacts({"facts": {"us-gaap": cat}})),
+                     alts=ic.attrs["alts"])
+ok([rc["years"][d]["capex"] for d in yc.index] == ["alt", "alt"],
+   "CapEx including equipment leased to customers (Caterpillar), or one combined intangibles line, counts as a match")
+
+lvl_w, line_w = fx.data_check_summary({"years": {pd.Timestamp(f"{y}-03-31"): {m: "differs" for m, _ in fx.CHECK_ITEMS}
+                                                for y in (2024, 2025)}, "filled": [], "alt": [], "checked": True})
+ok(lvl_w == "amber" and "different accounting standard" in line_w, "when nearly everything differs, the line says why")
+
+crox = _fin(revenue=[3.5e9, 4.0e9, 4.1e9, 4.0e9], net_income=[0.54e9, 0.79e9, 0.95e9, -0.08e9],
+            da=[0.05e9, 0.06e9, 0.07e9, 0.08e9], impairment=[0, 0, 0, 0.74e9], capex=[-0.1e9, -0.1e9, -0.07e9, -0.06e9],
+            change_wc=[-0.1e9, 0.05e9, -0.05e9, -0.02e9], ocf=[0.6e9, 0.93e9, 0.99e9, 0.70e9],
+            total_assets=[4.5e9, 4.6e9, 4.8e9, 4.2e9])
+mc = fx.compute_metrics(crox)
+ok(abs(mc["owner_earnings"].iloc[-1] - (-0.08e9 + 0.08e9 + 0.74e9 - 0.06e9 - 0.02e9)) < 1e6,
+   f"a non-cash write-down is added back like depreciation ({mc['owner_earnings'].iloc[-1] / 1e9:.2f}B, not negative)")
+ok(abs(mc["owner_earnings"].iloc[0] - (0.54e9 + 0.05e9 - 0.1e9 - 0.1e9)) < 1e6, "years without write-downs are unchanged")
+
+cbre = visa.copy(); cbre["total_assets"] = [22e9, 23e9, 24e9, 25e9]; cbre["revenue"] = [30e9, 32e9, 35e9, 38e9]
+ok(not fx.is_financial(fx.compute_metrics(cbre), "Real Estate", "Real Estate Services"),
+   "a property broker (CBRE, Opendoor) isn't treated as a balance-sheet business")
+ok(fx.is_financial(fx.compute_metrics(cbre), "Real Estate", "REIT - Industrial"), "REITs still are")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
