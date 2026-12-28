@@ -1106,8 +1106,14 @@ def sec_profile(ticker: str, user_agent: str | None = None) -> dict:
         sub = sec_submissions(cik, user_agent)
     except Exception:
         return {}
-    form = next((f for f in sub.get("filings", {}).get("recent", {}).get("form", [])
-                 if f in ("10-K", "20-F", "40-F")), None)
+    forms = sub.get("filings", {}).get("recent", {}).get("form", [])
+    form = next((f for f in forms if f in ("10-K", "20-F", "40-F")), None)
+    if form is None and any(f in ("10-Q", "8-K", "8-K12B") for f in forms) and "6-K" not in forms:
+        # A new holding company has no annual report of its own yet (ExxonMobil Holdings, set up in a 2026
+        # reorganisation, kept the XOM ticker). Its other filings still say what kind of filer it is: 10-Qs and
+        # 8-Ks are US forms with dollar statements (foreign companies file 6-Ks), so it's treated as a 10-K filer.
+        # Without this its currency counted as unverified and the market cap was dropped: no Altman Z, no yield.
+        form = "10-K"
     sic_raw = str(sub.get("sic") or "")
     sic = int(sic_raw) if sic_raw.isdigit() else None
     industry = (sub.get("sicDescription") or "").strip() or None
@@ -2051,7 +2057,7 @@ SCORE_PARTS = [  # key, label, points
 # a hard cap (which tied 22 of 50 big companies at 7.9), points above 3 (red) or 6 (amber) count for less, so
 # companies with the same verdict still rank against each other.
 SCORE_CAP = {"red": (3.0, 4.9), "amber": (6.0, 7.9)}
-SCORE_VERSION = "2026-12-28b"  # bump when owner earnings or the score change, so cached leaderboards are redone
+SCORE_VERSION = "2026-12-28c"  # bump when owner earnings or the score change, so cached leaderboards are redone
 
 
 def _lin(x: float, worst: float, best: float) -> float:

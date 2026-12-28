@@ -717,7 +717,8 @@ def leaderboard(ua: str) -> tuple[list | None, float, bool, int]:
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_profile(ticker: str, ua: str) -> dict:
-    """SEC name, SIC industry and annual form: the fallback when Yahoo's profile endpoint is blocked."""
+    """SEC name, SIC industry and annual form: the fallback when Yahoo's profile endpoint is blocked. A new holding
+    company with no annual report yet counts as a 10-K filer when it files US forms (8-K, 10-Q)."""
     return fx.sec_profile(ticker, ua)
 
 
