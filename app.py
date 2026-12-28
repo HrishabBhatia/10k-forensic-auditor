@@ -893,7 +893,7 @@ def score_web(q: dict) -> go.Figure:
         customdata=[f"{p_['points']:.1f} of {p_['max']:.1f} points" for p_ in parts + parts[:1]],
         hovertemplate="<b>%{theta}</b><br>%{customdata}<extra></extra>"))
     fig.update_layout(
-        height=300, margin=dict(l=46, r=46, t=20, b=20), showlegend=False, paper_bgcolor="rgba(0,0,0,0)",
+        height=300, margin=dict(l=84, r=84, t=24, b=24), showlegend=False, paper_bgcolor="rgba(0,0,0,0)",
         font=dict(size=12, family=FONT, color="#334155"),
         hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="#CBD5E1", font=dict(family=FONT, color="#0F172A")),
         polar=dict(bgcolor="rgba(0,0,0,0)",
@@ -1860,7 +1860,7 @@ with tab_s:
         except Exception:
             card_png = None
         if card_png:
-            c_img, c_txt = st.columns([1, 1.6], vertical_alignment="center")
+            c_img, c_txt = st.columns([0.85, 2], vertical_alignment="center")
             with c_img:
                 st.image(card_png, width=260)
             with c_txt:
