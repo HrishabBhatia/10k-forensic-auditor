@@ -235,5 +235,39 @@ import re as _re
 _scores = [float(x) for x in _re.findall(r"<td class='num'><b>(\d+\.\d)</b></td>", blob)]
 ok(len(_scores) >= 3 and _scores[1:] == sorted(_scores[1:], reverse=True), f"rivals are ranked by score ({_scores})")
 
+# Home-page leaderboard: scored in the background, then served to everyone from one shared copy
+import time as _time
+at = fresh()
+ok(not at.exception and "Whose profit is most backed by cash?" in text(at) and 'href="#leaderboard"' in text(at),
+   "the home page has a leaderboard section, linked from the top bar")
+for _ in range(60):
+    if 'class="rk"' in text(at):
+        break
+    _time.sleep(2)
+    at = fresh()
+_lb = text(at)
+ok(not at.exception and _lb.count('class="rk"') == 10, f"the leaderboard shows the top 10 ({_lb.count('class=\"rk\"')})")
+ok("Scored just now with the default settings" in _lb and "?ticker=AAPL' target" not in _lb
+   and 'href="https://10k-forensic-auditor.streamlit.app/?ticker=AAPL" target="_top"' in _lb,
+   "each leaderboard row links to that company's full audit and the note says when it was scored")
+_lbs = [float(x) for x in re.findall(r'<div class="lb-sc"><b>(\d+\.\d)</b>', _lb)]
+ok(len(_lbs) == 10 and _lbs == sorted(_lbs, reverse=True), "leaderboard rows are in score order")
+at.toggle(key="lb_all").set_value(True).run()
+ok(not at.exception and text(at).count('class="rk"') == 50, "Show all lists all 50 companies")
+at.button_group(key="lb_group").set_value("Healthcare").run()
+_hc = text(at)
+ok(not at.exception and _hc.count('class="rk"') == 8 and "Eli Lilly · Healthcare" in _hc and "Apple · Tech" not in _hc,
+   "the sector pills filter the leaderboard")
+at = fresh("COST")
+_md = text(at)
+_rank = re.search(r"Ranks (\d+) of (\d+) on the home page", _md)
+ok(_rank is not None and _rank.group(2) == "50", "a leaderboard company's report says where it ranks")
+_rep = re.search(r"#### Score: (\d+\.\d) out of 10", _md)
+ok(_rep is not None and _lbs and float(_rep.group(1)) == _lbs[0],
+   "the report's score matches its leaderboard score (same SEC cross-check in both)")
+ok("Most points lost on: " in _md, "the score breakdown names where most points were lost")
+at = fresh("USCO")
+ok("on the home page's leaderboard" not in text(at), "companies outside the leaderboard don't claim a rank")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall checks passed")
 sys.exit(1 if FAILS else 0)
