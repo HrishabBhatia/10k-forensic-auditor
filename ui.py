@@ -190,6 +190,13 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 .up {color:var(--g); font-weight:700; font-size:.86rem;} .down {color:var(--r); font-weight:700; font-size:.86rem;}
 .spark {display:block; width:100%; height:42px; margin:8px 0 4px;}
 .note {font-size:.85rem; color:var(--muted); line-height:1.5; margin:4px 0;}
+.ttm {background:#fff; border:1px solid var(--line, #E2E8F0); border-radius:12px; padding:12px 16px; margin:8px 0 4px;}
+.ttm-h {font-size:.78rem; font-weight:650; letter-spacing:.04em; text-transform:uppercase; color:var(--muted);}
+.ttm-row {display:flex; flex-wrap:wrap; gap:6px 28px; margin-top:6px;}
+.ttm-v {font-size:1.15rem; font-weight:700; color:#0F172A; font-variant-numeric:tabular-nums;}
+.ttm-l {font-size:.78rem; color:var(--muted);}
+.ttm-note {font-size:.84rem; margin-top:8px; color:var(--muted);}
+.ttm-note.amber {color:#8A4B00;} .ttm-note.green {color:#166534;}
 .subhead {font-size:1.02rem; font-weight:650; color:#0F172A; margin:26px 0 2px;}
 .note.warn {color:#8A4B00; background:#FFF8EB; border-left:3px solid #D97706; padding:8px 12px; border-radius:6px;}
 
@@ -598,6 +605,14 @@ def data_check_line(level: str, text: str) -> str:
     """One line under the header saying whether Yahoo's numbers match the company's SEC filings."""
     return (f'<div class="datacheck {e(level)}"><span class="dot"></span>'
             f'<span><b>Data check.</b> {e(text)}</span></div>')
+
+
+def ttm_card(title: str, items: list[tuple[str, str]], note: str | None = None, level: str = "gray") -> str:
+    """The latest twelve months from the quarterly filings: a strip of figures under the data check."""
+    cells = "".join(f'<div class="ttm-cell"><div class="ttm-v">{e(v)}</div><div class="ttm-l">{e(lab)}</div></div>'
+                    for v, lab in items)
+    foot = f'<div class="ttm-note {e(level)}">{e(note)}</div>' if note else ""
+    return f'<div class="ttm"><div class="ttm-h">{e(title)}</div><div class="ttm-row">{cells}</div>{foot}</div>'
 
 
 def company_header(company: str, ticker: str, tags: list[str], source: str, logo: str | None,

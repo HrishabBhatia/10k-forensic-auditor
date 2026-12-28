@@ -1250,7 +1250,7 @@ WC_SKIP = re.compile(r"Cash|OperatingCapital$|OperatingAssets$|OperatingLiabilit
                      r"Deposits|Securities|Loans|Investments|FinanceReceivable|Derivative", re.I)
 WC_LIAB = re.compile(r"Liabilit|Payable|Accrued|DeferredRevenue|DeferredIncome|CustomerAdvances|Customer.*Deposit|"
                      r"ContractWithCustomerLiability|DueTo|Provision", re.I)
-SEC_FACTS_VERSION = "2026-12-27f"  # bump when the tags or alternates change, so cached SEC data is rebuilt
+SEC_FACTS_VERSION = "2026-12-28a"  # bump when the tags or alternates change, so cached SEC data is rebuilt
 ANNUAL_XBRL_FORMS = ("10-K", "10-K/A", "10-KT", "10-KT/A", "20-F", "20-F/A", "40-F", "40-F/A")
 XBRL_DURATION = {"revenue", "gross_profit", "net_income", "net_income_cont", "net_income_disc", "da", "impairment",
                  "dividends", "buybacks", "issuance", "acquisitions",
@@ -1323,6 +1323,107 @@ def _pretty_tag(tag: str) -> str:
             .replace(" classified as investing activities", "").replace("net cash provided by used in ", "")
             .replace("cash flows from used in ", "").replace(" excluding assessed tax", "")
             .replace(" including assessed tax", " incl. taxes collected").strip())
+
+
+TTM_FORMS = ANNUAL_XBRL_FORMS + ("10-Q", "10-Q/A")
+
+
+def _durations(fact: dict, unit: str) -> pd.Series | None:
+    """Every period a fact was reported for (quarters, year-to-date, full years), latest filing winning."""
+    rows = [(pd.Timestamp(v["start"]), pd.Timestamp(v["end"]), v.get("filed", ""), float(v["val"]))
+            for v in fact.get("units", {}).get(unit) or [] if "start" in v and v.get("form") in TTM_FORMS]
+    if not rows:
+        return None
+    df = pd.DataFrame(rows, columns=["start", "end", "filed", "val"]).sort_values("filed")
+    return df.groupby(["start", "end"])["val"].last()
+
+
+def _near(a: pd.Timestamp, b: pd.Timestamp, days: int = 10) -> bool:
+    return abs((a - b).days) <= days
+
+
+def _ttm_value(d: pd.Series | None, start: pd.Timestamp, end: pd.Timestamp) -> tuple[float, float, float] | None:
+    """Latest twelve months = last full fiscal year + this year so far - the same months a year earlier.
+    Returns (ttm, year_to_date, year_to_date_a_year_earlier), or None if any piece wasn't filed."""
+    if d is None:
+        return None
+    ytd = prior = fy = None
+    for (s0, e0), v in d.items():
+        days = (e0 - s0).days
+        if _near(s0, start, 5) and _near(e0, end, 5):
+            ytd = v
+        elif _near(s0, start - pd.DateOffset(years=1)) and _near(e0, end - pd.DateOffset(years=1)):
+            prior = v
+        elif 350 <= days <= 380 and _near(e0, start - pd.Timedelta(days=1)):
+            fy = v
+    if ytd is None or prior is None or fy is None:
+        return None
+    return fy + ytd - prior, ytd, prior
+
+
+def sec_ttm(tax: dict, currency: str | None) -> dict | None:
+    """The latest twelve months from the 10-Q filings, for a company whose newest quarter ends after its newest
+    annual report. Flows only (profit, cash flow, CapEx, working capital): the same owner-earnings formula as the
+    annual audit, brought up to date."""
+    if not currency:
+        return None
+
+    def durs(tag: str) -> pd.Series | None:
+        return _durations(tax[tag], currency) if tag in tax else None
+
+    ni_tags = [t for t in XBRL_TAGS["net_income"] if t in tax]
+    if not ni_tags:
+        return None
+    nid = durs(ni_tags[0])
+    if nid is None:
+        return None
+    annual_ends = [e for (s0, e) in nid.index if 350 <= (e - s0).days <= 380]
+    q = [(s0, e) for (s0, e) in nid.index if (e - s0).days < 350]
+    if not q or not annual_ends:
+        return None
+    end = max(e for _, e in q)
+    if end <= max(annual_ends):
+        return None  # the annual report is already the latest word
+    start = min(s0 for s0, e in q if e == end)  # year to date, not the three-month quarter
+
+    def metric(tags: list[str]) -> tuple[float, float, float] | None:
+        for t in tags:
+            v = _ttm_value(durs(t), start, end)
+            if v is not None:
+                return v
+        return None
+
+    out = {"start": start, "end": end}
+    for key in ("revenue", "net_income", "ocf", "capex", "sbc", "impairment", "dividends", "buybacks"):
+        v = metric(XBRL_TAGS[key])
+        out[key] = v[0] if v else np.nan
+        if key == "revenue" and v and v[2]:
+            out["ytd_revenue_growth"] = v[1] / v[2] - 1
+    da = metric(XBRL_TAGS["da"])
+    if da is None:
+        dep, amort = metric(["Depreciation"]), metric(["AmortizationOfIntangibleAssets"])
+        da = (dep[0] + (amort[0] if amort else 0.0),) if dep else None
+    out["da"] = da[0] if da else np.nan
+    agg = metric(["IncreaseDecreaseInOperatingCapital"])
+    if agg:
+        wc_inv = agg[0]
+    else:
+        parts = [(t, metric([t])) for t in tax if t.startswith("IncreaseDecreaseIn") and not WC_SKIP.search(t[18:])]
+        parts = [(t, v) for t, v in parts if v is not None]
+        wc_inv = sum((-v[0] if WC_LIAB.search(t[18:]) and "AssetsAndLiabilities" not in t else v[0])
+                     for t, v in parts) if parts else np.nan
+    out["wc_investment"] = wc_inv
+    if pd.isna(out["net_income"]) or pd.isna(out["ocf"]):
+        return None
+    capex = abs(out["capex"]) if pd.notna(out["capex"]) else np.nan
+    out["capex"] = capex
+    out["fcf"] = out["ocf"] - capex if pd.notna(capex) else np.nan
+    imp = out["impairment"] if pd.notna(out["impairment"]) else 0.0
+    out["owner_earnings"] = (out["net_income"] + (out["da"] if pd.notna(out["da"]) else 0.0) + imp - capex - wc_inv
+                             if pd.notna(capex) and pd.notna(wc_inv) else np.nan)
+    out["oe_to_ni"] = (out["owner_earnings"] / out["net_income"]
+                       if pd.notna(out["owner_earnings"]) and out["net_income"] > 0 else np.nan)
+    return out
 
 
 def statements_from_companyfacts(facts: dict):
@@ -1434,7 +1535,11 @@ def statements_from_companyfacts(facts: dict):
     for key in ("income", "balance", "cashflow"):
         df = pd.DataFrame(frames[key], index=ends).T
         out.append(df[df.columns[::-1]] if not df.empty else df)
-    out[0].attrs.update(currency=currency, taxonomy=taxonomy, alts=alts)
+    try:
+        ttm = sec_ttm(tax, currency) if taxonomy == "us-gaap" else None
+    except Exception:
+        ttm = None
+    out[0].attrs.update(currency=currency, taxonomy=taxonomy, alts=alts, ttm=ttm)
     return tuple(out)
 
 

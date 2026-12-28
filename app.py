@@ -227,7 +227,7 @@ def load_sec_frames(ticker: str, ua: str, facts_version: str = fx.SEC_FACTS_VERS
     """The statements as filed with the SEC (XBRL company facts). Used as the data source when picked, and
     otherwise as the cross-check on Yahoo's numbers. Only the small frames are cached, not the multi-MB JSON."""
     inc, bal, cf, name = fx.sec_statements(ticker, ua)
-    meta = {k: inc.attrs.pop(k, None) for k in ("currency", "taxonomy", "alts")}
+    meta = {k: inc.attrs.pop(k, None) for k in ("currency", "taxonomy", "alts", "ttm")}
     return {"inc": inc, "bal": bal, "cf": cf, "name": name.title() if name.isupper() else name, **meta}
 
 
@@ -1104,6 +1104,35 @@ elif data["source"].startswith("Yahoo") and currency == "USD":
                                     "ticker didn't load or has no annual statements yet (a new holding company, "
                                     "for example). The numbers below are Yahoo's alone."))
 
+# The latest twelve months, from the 10-Qs filed since the last annual report (Coca-Cola's FY2025 10-K is ten
+# months old by December 2026; three quarterly reports have come out since)
+ttm = None
+if (not financial and isinstance(_sd, dict) and _sd.get("currency") == currency and isinstance(_sd.get("ttm"), dict)
+        and _sd["ttm"]["end"] > m.index[-1] + pd.Timedelta(days=20)):
+    ttm = _sd["ttm"]
+    _items = []
+    if pd.notna(ttm["owner_earnings"]):
+        _items.append((fx.fmt_money(ttm["owner_earnings"], cur), "owner earnings"))
+        if pd.notna(ttm["oe_to_ni"]):
+            _items.append((fx.fmt_x(ttm["oe_to_ni"]), "of net income"))
+    _items.append((fx.fmt_money(ttm["net_income"], cur), "net income"))
+    if pd.notna(ttm["fcf"]):
+        _items.append((fx.fmt_money(ttm["fcf"], cur), "free cash flow"))
+    if ttm.get("ytd_revenue_growth") is not None and pd.notna(ttm["ytd_revenue_growth"]):
+        _items.append((f"{ttm['ytd_revenue_growth']:+.1%}", f"revenue, {ttm['start']:%b}–{ttm['end']:%b} vs a year earlier"))
+    _fy_ratio = last["oe_to_ni"]
+    _note, _lvl = None, "gray"
+    if pd.notna(ttm["oe_to_ni"]) and pd.notna(_fy_ratio):
+        if ttm["oe_to_ni"] < 0.7 <= _fy_ratio - 0.2:
+            _note, _lvl = (f"Cash conversion has slipped since the {fy[-1]} annual report ({fx.fmt_x(_fy_ratio)} then): "
+                           "worth reading the latest 10-Q before trusting the annual verdict."), "amber"
+        elif _fy_ratio < 0.7 <= ttm["oe_to_ni"] - 0.2:
+            _note, _lvl = (f"Cash conversion has recovered since the {fy[-1]} annual report "
+                           f"({fx.fmt_x(_fy_ratio)} then)."), "green"
+    _base = fx.fy_label(ttm["start"] - pd.Timedelta(days=1))  # the annual report the quarters follow
+    show(ui.ttm_card(f"Latest 12 months · to {ttm['end']:%-d %b %Y} · from the 10-Q filings since {_base}",
+                     _items, _note, _lvl))
+
 if financial:
     v_level, v_head, v_sub = ("gray", "Not a fit for this framework",
                               "Banks, insurers, brokers and REITs earn money on their balance sheet, so operating cash "
@@ -1816,6 +1845,9 @@ with tab_d:
                             + (f"\n**Data check:** {fx.data_check_summary(data_check, list(m.index))[1]}\n"
                                if data_check is not None else "")
                             + (f"\n**Capital allocation:** {cap_alloc['line']}\n" if cap_alloc else "")
+                            + (f"\n**Latest 12 months (to {ttm['end']:%-d %b %Y}, from the 10-Qs):** owner earnings "
+                               f"{fx.fmt_money(ttm['owner_earnings'], cur)} ({fx.fmt_x(ttm['oe_to_ni'])} net income), "
+                               f"free cash flow {fx.fmt_money(ttm['fcf'], cur)}.\n" if ttm else "")
                             + "\n## 10-K cross-examination", 1)
     with st.container(horizontal=True, gap="small"):
         st.download_button("Download report (.md)", report, file_name=f"{ticker}_forensic_audit.md",
