@@ -2009,6 +2009,61 @@ def verdict(flags: list[Flag], m: pd.DataFrame | None = None) -> tuple[str, str,
             f"{'needs' if len(red + amber) == 1 else 'need'} a closer look.")
 
 
+# The score out of 10: the same parts, weights and scales for every company, so any two can be ranked.
+SCORE_PARTS = [  # key, label, points
+    ("cash", "Profit backed by owner cash (owner earnings ÷ net income, all years)", 3.0),
+    ("checks", "Red-flag checks (a red counts 0, an amber half)", 2.5),
+    ("accruals", "Accruals ratio, latest year (0% or below is best, 10%+ scores nothing)", 1.5),
+    ("beneish", "Beneish M-Score: manipulation risk (−2.22 or lower is best, −1.78+ scores nothing)", 1.0),
+    ("altman", "Altman Z-Score: distress risk (2.99+ is best, 1.81 or lower scores nothing)", 1.0),
+    ("piotroski", "Piotroski F-Score: business getting stronger (points out of 9)", 1.0),
+]
+SCORE_CAP = {"red": 4.9, "amber": 7.9}  # a score never contradicts the verdict
+
+
+def _lin(x: float, worst: float, best: float) -> float:
+    """0 at `worst`, 1 at `best`, straight line between (works whichever way round they are)."""
+    return float(min(1.0, max(0.0, (x - worst) / (best - worst))))
+
+
+def quality_score(m: pd.DataFrame, flags: list[Flag], beneish: dict | None = None, altman: dict | None = None,
+                  piotroski: dict | None = None, level: str | None = None) -> dict | None:
+    """Earnings quality out of 10, built the same way for every company. A part that can't be measured for a
+    company (no market cap for Altman, say) is left out and the rest are scaled up to keep the total at 10."""
+    if m.empty or not flags:
+        return None
+    got: dict[str, float] = {}
+    ni_sum = float(m["net_income"].sum())
+    ok = m["owner_earnings"].notna()
+    oe_sum = float(m.loc[ok, "owner_earnings"].sum()) if ok.any() else np.nan
+    if ni_sum > 0 and pd.notna(oe_sum):
+        r = oe_ratio(oe_sum, float(m.loc[ok, "net_income"].sum()))
+        got["cash"] = 0.0 if pd.isna(r) else _lin(r, 0.3, 1.0)
+    elif pd.notna(oe_sum):  # loss-making: some credit only if it still produces cash
+        got["cash"] = 0.5 if oe_sum > 0 else 0.0
+    n = len(flags)
+    got["checks"] = (sum(f.level == "green" for f in flags) + 0.5 * sum(f.level == "amber" for f in flags)) / n
+    acc = m["accruals_ratio"].iloc[-1] if "accruals_ratio" in m.columns else np.nan
+    if pd.notna(acc):
+        got["accruals"] = _lin(acc, 0.10, 0.0)
+    if beneish and pd.notna(beneish.get("score")):
+        got["beneish"] = _lin(beneish["score"], -1.78, -2.22)
+    if altman and pd.notna(altman.get("score")):
+        got["altman"] = _lin(altman["score"], 1.81, 2.99)
+    if piotroski and piotroski.get("out_of"):
+        got["piotroski"] = piotroski["score"] / piotroski["out_of"]
+    weight = sum(w for k, _, w in SCORE_PARTS if k in got)
+    scale = 10.0 / weight
+    parts = [{"key": k, "label": lab, "max": round(w * scale, 2), "points": round(got[k] * w * scale, 2)}
+             for k, lab, w in SCORE_PARTS if k in got]
+    raw = sum(p["points"] for p in parts)
+    cap = SCORE_CAP.get(level or "", 10.0)
+    score = round(min(raw, cap), 1)
+    band = ("Strong" if score >= 8 else "Solid" if score >= 6 else "Mixed" if score >= 4 else "Weak")
+    return {"score": score, "raw": round(raw, 1), "capped": raw > cap + 0.05, "band": band, "parts": parts,
+            "missing": [lab for k, lab, _ in SCORE_PARTS if k not in got]}
+
+
 def plain_english(m: pd.DataFrame, flags: list[Flag], company: str, val: dict | None = None,
                   cur: str = "$") -> str:
     """A short, jargon-light reading of the numbers for people who don't live in 10-Ks."""

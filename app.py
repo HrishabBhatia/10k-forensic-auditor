@@ -607,8 +607,9 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple) -
     ms = None if fin_co else fx.beneish_m(pm)
     zs = None if fin_co else fx.altman_z(pm, mcap_f)
     fs = None if fin_co else fx.piotroski_f(pm)
+    qs = None if fin_co else fx.quality_score(pm, fl, ms, zs, fs, lvl)
     return {
-        "ticker": t, "name": mk.get("name") or d.get("name") or (prof.get("name") or t).title(), "level": lvl,
+        "score": qs["score"] if qs else None, "ticker": t, "name": mk.get("name") or d.get("name") or (prof.get("name") or t).title(), "level": lvl,
         "head": head,
         "years": f"{fx.fy_labels(pm)[0]}–{fx.fy_labels(pm)[-1]}",
         "oe_ni": fx.cumulative_oe_ratio(pm), "accruals": pm["accruals_ratio"].iloc[-1],
@@ -1119,7 +1120,9 @@ if (not financial and isinstance(_sd, dict) and _sd.get("currency") == currency 
     if pd.notna(ttm["fcf"]):
         _items.append((fx.fmt_money(ttm["fcf"], cur), "free cash flow"))
     if ttm.get("ytd_revenue_growth") is not None and pd.notna(ttm["ytd_revenue_growth"]):
-        _items.append((f"{ttm['ytd_revenue_growth']:+.1%}", f"revenue, {ttm['start']:%b}–{ttm['end']:%b} vs a year earlier"))
+        _n = max(1, round((ttm["end"] - ttm["start"]).days / 30.44))
+        _items.append((f"{ttm['ytd_revenue_growth']:+.1%}",
+                       f"revenue, {_n} months to {ttm['end']:%-d %b} vs a year earlier"))
     _fy_ratio = last["oe_to_ni"]
     _note, _lvl = None, "gray"
     if pd.notna(ttm["oe_to_ni"]) and pd.notna(_fy_ratio):
@@ -1140,9 +1143,13 @@ if financial:
                               "below as noise, not warnings.")
 else:
     v_level, v_head, v_sub = fx.verdict(flags, m)
+mscore = None if financial else fx.beneish_m(m)
+zscore = None if financial else fx.altman_z(m, mcap_fin)
+fscore = None if financial else fx.piotroski_f(m)
+qscore = None if financial else fx.quality_score(m, flags, mscore, zscore, fscore, v_level)
 _mark("header")
 show(ui.sec("01", "Verdict"))
-show(ui.verdict_card(v_level, v_head, v_sub, n_pass, len(flags)))
+show(ui.verdict_card(v_level, v_head, v_sub, n_pass, len(flags), qscore))
 if not financial:
     show(ui.plain_box(fx.plain_english(m, flags, company, val, cur)))
     # Car makers with a lending arm (Toyota, Ford, GM) put customer loans in receivables and leased cars in CapEx,
@@ -1233,9 +1240,6 @@ with st.container(key="kpis_fin" if financial else "kpis"):
 # Second opinion: the classic scores GuruFocus and Stockopedia show, plus an Audit Analytics-style filing record
 # ---------------------------------------------------------------------------
 ZONE_COLOR = {"green": "green", "amber": "orange", "red": "red"}
-mscore = None if financial else fx.beneish_m(m)
-zscore = None if financial else fx.altman_z(m, mcap_fin)
-fscore = None if financial else fx.piotroski_f(m)
 frec = load_filing_events(ticker, sec_ua)
 fflags = fx.filing_record_flags(frec) if frec else []
 insiders = load_insiders(ticker)
@@ -1523,6 +1527,22 @@ with tab_s:
          "Stockopedia and Stock Rover show side by side, plus the company's filing record with the SEC. Each is a "
          "screen, not a conclusion: a bad score is a reason to read the 10-K closely, not proof of anything.</div>")
 
+    if qscore:
+        st.markdown(f"#### Score: {qscore['score']:.1f} out of 10 ({qscore['band']})")
+        _rows = "".join(f"<tr><td>{html.escape(p_['label'])}</td><td class='num'>{p_['points']:.1f} / {p_['max']:.1f}</td></tr>"
+                        for p_ in qscore["parts"])
+        show(f"<div class='tblwrap'><table class='scoretbl'><thead><tr><th>Part</th><th>Points</th></tr></thead>"
+             f"<tbody>{_rows}</tbody></table></div>")
+        _sn = ("Every company is scored the same way, so scores can be compared and ranked: 8 and above is strong, "
+               "6 to 8 solid, 4 to 6 mixed, under 4 weak.")
+        if qscore["missing"]:
+            _sn += (" Not measurable here: " + "; ".join(x.split(":")[0].split(" (")[0] for x in qscore["missing"])
+                    + ", so the other parts are scaled up to keep the total out of 10.")
+        if qscore["capped"]:
+            _sn += (f" The parts add up to {qscore['raw']:.1f}, but a score can't contradict the verdict, so it's "
+                    f"capped at {qscore['score']:.1f}.")
+        show(f"<div class='note'>{html.escape(_sn)}</div>")
+
     st.markdown("#### Beneish M-Score: was profit dressed up?")
     if mscore:
         rows = "".join(
@@ -1688,14 +1708,16 @@ def compare_panel():
         for p, f in zip(picked, futs):
             r = f.result()
             rows.append(r if isinstance(r, dict) else {"ticker": p, "error": str(r)[:160]})
-    head = ("<tr><th>Company</th><th>Verdict</th><th>Owner earnings / NI</th><th>Accruals</th><th>Red / amber</th>"
+    rows = rows[:1] + sorted(rows[1:], key=lambda r: -(r.get("score") if r.get("score") is not None else -1))
+    head = ("<tr><th>Company</th><th>Score / 10</th><th>Verdict</th><th>Owner earnings / NI</th><th>Accruals</th>"
+            "<th>Red / amber</th>"
             "<th>Beneish M</th><th>Altman Z</th><th>Piotroski F</th><th>Owner-earnings yield</th>"
             "<th>Price implies</th><th>Revenue growth</th></tr>")
     body = ""
     for r in rows:
         link = f"<a href='{APP_URL}/?ticker={r['ticker']}' target='_top'><b>{r['ticker']}</b></a>"
         if r.get("error"):
-            body += (f"<tr><td>{link}</td><td colspan='10'><span class='muted'>Couldn't audit: "
+            body += (f"<tr><td>{link}</td><td colspan='11'><span class='muted'>Couldn't audit: "
                      f"{html.escape(r['error'][:90])}</span></td></tr>")
             continue
         here = " <span class='pill gray'>this report</span>" if r["ticker"] == ticker else ""
@@ -1707,7 +1729,9 @@ def compare_panel():
         name_txt = html.escape(str(r["name"]))[:40]
         body += (
             f"<tr><td>{link}{here}<br><span class='muted'>{name_txt} · {r['years']}</span></td>"
-            f"<td><span class='pill {r['level']}'>{html.escape(r['head'])}</span></td>"
+            + (f"<td class='num'><b>{r['score']:.1f}</b></td>" if r.get("score") is not None
+               else "<td><span class='muted'>not rated</span></td>")
+            + f"<td><span class='pill {r['level']}'>{html.escape(r['head'])}</span></td>"
             f"<td class='num'>{pct(r['oe_ni'])}</td><td class='num'>{pct(r['accruals'])}</td>"
             f"<td class='num'>{r['red']} / {r['amber']}</td>"
             f"<td>{_zone_cell(r['m'], '{score:.2f}')}</td><td>{_zone_cell(r['z'], '{score:.2f}')}</td>"
@@ -1716,7 +1740,8 @@ def compare_panel():
             f"<td class='num'>{pct(r['implied'], True, ' a yr')}</td>"
             f"<td class='num'>{pct(r['rev_growth'], True, ' a yr')}</td></tr>")
     show(f"<div class='tblwrap'><table class='scoretbl cmp'><thead>{head}</thead><tbody>{body}</tbody></table></div>"
-         "<div class='note'>Each company runs through the same tests and thresholds as this report. 'Price implies' is "
+         "<div class='note'>Each company runs through the same tests and thresholds as this report; rivals are ranked "
+         "by their score out of 10. 'Price implies' is "
          "the yearly owner-earnings growth today's price needs at a 9% required return (see the reverse DCF). "
          "Click a ticker to open its full audit.</div>")
 
@@ -1844,6 +1869,7 @@ with tab_d:
                             fx.scores_markdown(mscore, zscore, fscore, fflags)
                             + (f"\n**Data check:** {fx.data_check_summary(data_check, list(m.index))[1]}\n"
                                if data_check is not None else "")
+                            + (f"\n**Score:** {qscore['score']:.1f} out of 10 ({qscore['band']}).\n" if qscore else "")
                             + (f"\n**Capital allocation:** {cap_alloc['line']}\n" if cap_alloc else "")
                             + (f"\n**Latest 12 months (to {ttm['end']:%-d %b %Y}, from the 10-Qs):** owner earnings "
                                f"{fx.fmt_money(ttm['owner_earnings'], cur)} ({fx.fmt_x(ttm['oe_to_ni'])} net income), "

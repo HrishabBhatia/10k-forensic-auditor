@@ -197,6 +197,7 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 .ttm-l {font-size:.78rem; color:var(--muted);}
 .ttm-note {font-size:.84rem; margin-top:8px; color:var(--muted);}
 .ttm-note.amber {color:#8A4B00;} .ttm-note.green {color:#166534;}
+.v-score {font-size:.8rem; color:var(--muted); margin-top:6px;}
 .subhead {font-size:1.02rem; font-weight:650; color:#0F172A; margin:26px 0 2px;}
 .note.warn {color:#8A4B00; background:#FFF8EB; border-left:3px solid #D97706; padding:8px 12px; border-radius:6px;}
 
@@ -488,7 +489,7 @@ def section_head(kicker: str, title: str, sub: str = "", center: bool = False, a
 def product_cards() -> str:
     cards = [
         ("screenshot-verdict.png", "The verdict, in plain English",
-         "Every audit opens with one verdict, a ring showing how many tests passed, and a summary of what matters."),
+         "Every audit opens with one verdict, a score out of 10 built the same way for every company, and a summary of what matters."),
         ("screenshot-owner-earnings.png", "Profit against real cash",
          "Owner earnings next to GAAP profit for every year, plus a bridge from net income to the cash owners keep."),
         ("screenshot-red-flags.png", "Red flags, explained",
@@ -567,6 +568,9 @@ def methodology() -> str:
             'accruals and cash divergence decide whether profit is real cash; working capital, CapEx and stock comp are '
             'warnings around it, and only turn the verdict red when a cash test agrees or three fire at once. '
             'The Beneish, Altman and Piotroski scores and the SEC filing record sit alongside as a second opinion. '
+            '<b>The score out of 10</b> is built the same way for every company: cash backing 3 points, red-flag '
+            'checks 2.5, accruals 1.5, and Beneish, Altman and Piotroski 1 each (a part that can\'t be measured is '
+            'left out and the rest scaled up); it never contradicts the verdict, so "concerns" caps it at 4.9. '
             f'Thresholds are adjustable under Settings. Full write-up in the '
             f'<a href="{GITHUB_URL}#readme" target="_blank" rel="noopener">README</a>.</p>')
 
@@ -640,15 +644,22 @@ def sec(num: str, title: str) -> str:
     return f'<div class="sec"><span class="num">{num}</span>{e(title)}</div>'
 
 
-def verdict_card(level: str, head: str, sub: str, passed: int, total: int) -> str:
-    if level == "gray" or total == 0:
-        lead = '<div class="v-icon" aria-hidden="true">i</div>'
+def verdict_card(level: str, head: str, sub: str, passed: int, total: int, score: dict | None = None) -> str:
+    """The verdict, with the company's score out of 10 in the ring (the same scale for every company)."""
+    if level == "gray" or total == 0 or not score:
+        lead = ('<div class="v-icon" aria-hidden="true">i</div>' if level == "gray" or total == 0 else
+                f'<div class="ring" style="--p:{round(100 * passed / total)}" role="img" '
+                f'aria-label="{passed} of {total} checks passed"><div class="rv"><b>{passed}/{total}</b>'
+                f'<small>passed</small></div></div>')
+        extra = ""
     else:
-        pct = round(100 * passed / total)
-        lead = (f'<div class="ring" style="--p:{pct}" role="img" aria-label="{passed} of {total} checks passed">'
-                f'<div class="rv"><b>{passed}/{total}</b><small>passed</small></div></div>')
+        sc = score["score"]
+        lead = (f'<div class="ring" style="--p:{round(sc * 10)}" role="img" aria-label="Score {sc:.1f} out of 10">'
+                f'<div class="rv"><b>{sc:.1f}</b><small>out of 10</small></div></div>')
+        extra = (f'<div class="v-score">{e(score["band"])} · {passed} of {total} checks pass · '
+                 f'breakdown under Scores &amp; filings</div>')
     return (f'<div class="verdict v-{level}" role="status">{lead}<div><div class="v-label">Verdict</div>'
-            f'<div class="v-head">{e(head)}</div><div class="v-sub">{e(sub)}</div></div></div>')
+            f'<div class="v-head">{e(head)}</div><div class="v-sub">{e(sub)}</div>{extra}</div></div>')
 
 
 def plain_box(text: str) -> str:
