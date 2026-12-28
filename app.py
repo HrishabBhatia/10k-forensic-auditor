@@ -27,6 +27,7 @@ import yfinance as yf
 
 import filing_analyzer as fa
 import forensics as fx
+import sharecard
 import ui
 
 _T0 = time.perf_counter()
@@ -391,16 +392,31 @@ def market_status(quote_time: datetime | None) -> tuple[bool, str]:
     return False, "Market closed"
 
 
-@st.cache_data(ttl=7 * 86400, show_spinner=False)
-def logo_light(ticker: str) -> bool:
-    """Whether the company's logo is white on transparent (Coca-Cola, Disney, Visa), so it needs a dark tile."""
+@st.cache_data(ttl=7 * 86400, show_spinner=False, max_entries=500)
+def logo_png(ticker: str) -> bytes | None:
+    """The company's logo image (for the share card, and to tell whether it's a white logo)."""
     try:
         r = requests.get(f"https://financialmodelingprep.com/image-stock/{ticker.upper()}.png", timeout=4)
-        if r.ok and r.headers.get("content-type", "").startswith("image"):
-            return ui.is_light_logo(r.content)
+        if r.ok and r.headers.get("content-type", "").startswith("image") and len(r.content) < 600_000:
+            return r.content
     except Exception:
         pass
-    return False
+    return None
+
+
+@st.cache_data(ttl=7 * 86400, show_spinner=False)
+def logo_light(ticker: str) -> bool:
+    """Whether the company's logo is white on transparent (Disney, Visa, IBM, Nike), so it needs a dark tile."""
+    png = logo_png(ticker)
+    return ui.is_light_logo(png) if png else False
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=300)
+def score_card_png(company: str, ticker: str, subtitle: str, score: float, band: str, head: str, level: str,
+                   stats: tuple, rank_line: str | None, asof: str) -> bytes:
+    """The shareable 1080 x 1350 score card (see sharecard.py)."""
+    return sharecard.render(company, ticker, subtitle, score, band, head, level, list(stats), rank_line, asof,
+                            logo_png(ticker), logo_light(ticker))
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -666,7 +682,7 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple,
         "years": f"{fx.fy_labels(pm)[0]}–{fx.fy_labels(pm)[-1]}",
         "oe_ni": fx.cumulative_oe_ratio(pm), "accruals": pm["accruals_ratio"].iloc[-1],
         "red": sum(f.level == "red" for f in fl), "amber": sum(f.level == "amber" for f in fl), "checks": len(fl),
-        "m": ms, "z": zs, "f": fs, "oe_yield": v.get("oe_yield") if v else None,
+        "m": ms, "z": zs, "f": fs, "oe_yield": v.get("oe_yield") if v else None, "mcap": mcap_f,
         "implied": fx.implied_growth(oe.iloc[-1], mcap_f, 0.09) if v and len(oe) else None,
         "rev_growth": fx.cagr(pm["revenue"]), "financial": fin_co,
     }
@@ -816,6 +832,75 @@ def style(fig: go.Figure, title: str, ytitle: str = "", pct: bool = False, h: in
 
 def chart(fig: go.Figure):
     st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
+
+
+def score_hex(score: float) -> str:
+    """Score -> tile colour: red under 4, amber 4-6, blue 6-8, green 8 and above, shaded within each band."""
+    stops = [(0, (180, 35, 24)), (4, (240, 68, 56)), (4.01, (220, 104, 3)), (6, (247, 144, 9)), (6.01, (21, 112, 239)),
+             (8, (83, 177, 253)), (8.01, (3, 152, 85)), (10, (50, 213, 131))]
+    sc = max(0.0, min(10.0, float(score)))
+    for (a, ca), (b_, cb) in zip(stops, stops[1:]):
+        if a <= sc <= b_:
+            t = (sc - a) / (b_ - a) if b_ > a else 0
+            return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(ca, cb))
+    return "#98A2B3"
+
+
+def leaderboard_map(rows: list[dict], group_of: dict, short: dict) -> go.Figure:
+    caps = [r.get("mcap") for r in rows if r.get("mcap") and r["mcap"] > 0]
+    fill = float(pd.Series(caps).median()) if caps else 1.0
+    ids, labels, parents, values, colors, hover, text = [], [], [], [], [], [], []
+    for g in dict.fromkeys(group_of.get(r["ticker"], "Other") for r in rows):
+        ids.append(f"g:{g}"); labels.append(g); parents.append(""); values.append(0); colors.append("#E2E8F0")
+        hover.append(g); text.append("")
+    for r in rows:
+        cap = r.get("mcap") if r.get("mcap") and r["mcap"] > 0 else fill
+        band = "Strong" if r["score"] >= 8 else "Solid" if r["score"] >= 6 else "Mixed" if r["score"] >= 4 else "Weak"
+        cash = "n/a" if r.get("oe_ni") is None or pd.isna(r["oe_ni"]) else f"{r['oe_ni']:.0%}"
+        ids.append(r["ticker"]); labels.append(r["ticker"]); parents.append(f"g:{group_of.get(r['ticker'], 'Other')}")
+        values.append(cap); colors.append(score_hex(r["score"])); text.append(f"{r['score']:.1f}")
+        hover.append(f"<b>{html.escape(short.get(r['ticker'], r['name']))}</b><br>Score {r['score']:.1f} · {band}"
+                     f"<br>{html.escape(r['head'])}<br>Cash backing {cash}"
+                     + (f"<br>Market value {fx.fmt_money(r['mcap'], '$')}" if r.get("mcap") else ""))
+    fig = go.Figure(go.Treemap(
+        ids=ids, labels=labels, parents=parents, values=values, branchvalues="remainder",
+        marker=dict(colors=colors, line=dict(color="#FFFFFF", width=2), pad=dict(t=26, l=3, r=3, b=3)),
+        text=text, texttemplate="<b>%{label}</b><br>%{text}", textposition="middle center",
+        textfont=dict(family=FONT, size=15, color=["#334155" if i.startswith("g:") else "#FFFFFF" for i in ids]),
+        hovertext=hover, hoverinfo="text",
+        pathbar=dict(visible=False), tiling=dict(packing="squarify"), root=dict(color="rgba(0,0,0,0)")))
+    fig.update_layout(height=560, margin=dict(l=0, r=0, t=6, b=0), paper_bgcolor="rgba(0,0,0,0)",
+                      font=dict(family=FONT, size=13, color="#334155"),
+                      hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="#CBD5E1", font=dict(family=FONT, color="#0F172A")))
+    return fig
+
+
+WEB_SHORT = {"cash": "Cash backing", "checks": "Red-flag checks", "accruals": "Accruals", "beneish": "Beneish M",
+             "altman": "Altman Z", "piotroski": "Piotroski F"}
+BAND_HEX = {"Strong": "#12B76A", "Solid": "#2E90FA", "Mixed": "#F79009", "Weak": "#F04438"}
+
+
+def score_web(q: dict) -> go.Figure:
+    """A radar of the score's parts: each spoke is filled to the share of that part's points earned."""
+    parts = q["parts"]
+    names = [WEB_SHORT.get(p_["key"], p_["label"].split(" (")[0]) for p_ in parts]
+    share = [p_["points"] / p_["max"] if p_["max"] else 0 for p_ in parts]
+    col = BAND_HEX.get(q["band"], "#2E90FA")
+    r, g, b = int(col[1:3], 16), int(col[3:5], 16), int(col[5:7], 16)
+    fig = go.Figure(go.Scatterpolar(
+        r=share + share[:1], theta=names + names[:1], fill="toself", fillcolor=f"rgba({r},{g},{b},0.28)",
+        line=dict(color=col, width=2.5), marker=dict(size=6, color=col),
+        customdata=[f"{p_['points']:.1f} of {p_['max']:.1f} points" for p_ in parts + parts[:1]],
+        hovertemplate="<b>%{theta}</b><br>%{customdata}<extra></extra>"))
+    fig.update_layout(
+        height=300, margin=dict(l=46, r=46, t=20, b=20), showlegend=False, paper_bgcolor="rgba(0,0,0,0)",
+        font=dict(size=12, family=FONT, color="#334155"),
+        hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="#CBD5E1", font=dict(family=FONT, color="#0F172A")),
+        polar=dict(bgcolor="rgba(0,0,0,0)",
+                   radialaxis=dict(range=[0, 1], showticklabels=False, ticks="", gridcolor="#E3E8EF",
+                                   linecolor="rgba(0,0,0,0)", tickvals=[0.25, 0.5, 0.75, 1]),
+                   angularaxis=dict(gridcolor="#E3E8EF", linecolor="#E3E8EF", tickfont=dict(size=12))))
+    return fig
 
 
 def badge(f: fx.Flag) -> str:
@@ -1029,12 +1114,24 @@ if not ss["ticker"]:
                          key=lambda r: (-r["score"], -(r["oe_ni"] if pd.notna(r.get("oe_ni")) else -9)))
         unscored = [r["ticker"] for r in rows if r.get("error") or r.get("score") is None]
         groups = ["All"] + list(dict.fromkeys(g for _, _, g in LEADERBOARD))
-        c1, c2 = st.columns([4, 1.3], vertical_alignment="center")
+        c1, c2, c3 = st.columns([4, 1.2, 1.3], vertical_alignment="center")
         with c1:
             grp = st.pills("Sector", groups, default="All", key="lb_group", label_visibility="collapsed") or "All"
         with c2:
-            show_all = st.toggle(f"Show all {len(ok_rows)}", key="lb_all") if grp == "All" else True
+            view = st.segmented_control("View", ["Table", "Map"], default="Table", key="lb_view",
+                                        label_visibility="collapsed") or "Table"
+        with c3:
+            # always drawn (greyed out when a sector or the map already shows everything), so the switch keeps
+            # its position when you change view or sector and come back
+            _all_na = grp != "All" or view != "Table"
+            show_all = st.toggle(f"Show all {len(ok_rows)}", key="lb_all", disabled=_all_na) or _all_na
         shown = [r for r in ok_rows if grp == "All" or group_of.get(r["ticker"]) == grp]
+        if view == "Map":
+            # Finviz-style map: a tile per company, sized by market value and coloured by score, grouped by sector
+            chart(leaderboard_map(shown, group_of, short))
+            show("<div class='note'>Each tile is a company: the bigger the tile, the bigger its market value; the "
+                 "colour is its score (green strong, blue solid, amber mixed, red weak). Hover for the details, "
+                 "click a sector to zoom in, and switch to Table to open a company's audit.</div>")
         if not show_all:
             shown = shown[:10]
 
@@ -1048,7 +1145,8 @@ if not ss["ticker"]:
             "cash": pct(r.get("oe_ni")),
             "flags": f"{r['red']} / {r['amber']}", "years": r["years"], "yield": pct(r.get("oe_yield")),
         } for r in shown]
-        show(ui.leaderboard_table(items))
+        if view == "Table":
+            show(ui.leaderboard_table(items))
         mins = max(0, int((time.time() - scored) / 60))
         ago = "just now" if mins < 2 else f"{mins} minutes ago" if mins < 90 else f"{round(mins / 60)} hours ago"
         note = (f"Scored {ago} with the default settings, from each company's last four annual reports (checked "
@@ -1702,17 +1800,26 @@ def _pill(zone: str, text: str) -> str:
 
 
 _mark("red flags tab")
+card_png = None  # the shareable score card, made in the Scores tab and offered again under Export
 with tab_s:
     show("<div class='lead-in'>Three scoring models from academic research that sites like GuruFocus, "
          "Stockopedia and Stock Rover show side by side, plus the company's filing record with the SEC. Each is a "
          "screen, not a conclusion: a bad score is a reason to read the 10-K closely, not proof of anything.</div>")
 
+    _rank_line = None
     if qscore:
         st.markdown(f"#### Score: {qscore['score']:.1f} out of 10 ({qscore['band']})")
         _rows = "".join(f"<tr><td>{html.escape(p_['label'])}</td><td class='num'>{p_['points']:.1f} / {p_['max']:.1f}</td></tr>"
                         for p_ in qscore["parts"])
-        show(f"<div class='tblwrap'><table class='scoretbl'><thead><tr><th>Part</th><th>Points</th></tr></thead>"
-             f"<tbody>{_rows}</tbody></table></div>")
+        c_tbl, c_web = st.columns([1.45, 1], vertical_alignment="center")
+        with c_tbl:
+            show(f"<div class='tblwrap'><table class='scoretbl'><thead><tr><th>Part</th><th>Points</th></tr></thead>"
+                 f"<tbody>{_rows}</tbody></table></div>")
+        with c_web:
+            # The shape of the score, the way Simply Wall St's "snowflake" shows it: each spoke is one part, filled
+            # to the share of its points earned, so strengths and weak spots show at a glance.
+            if len(qscore["parts"]) >= 3:
+                chart(score_web(qscore))
         _sn = ("Every company is scored the same way, so scores can be compared and ranked: 8 and above is strong, "
                "6 to 8 solid, 4 to 6 mixed, under 4 weak.")
         if qscore["missing"]:
@@ -1732,9 +1839,36 @@ with tab_s:
                 and capex_basis == "total" and tuple(sorted(thresholds.items())) == DEFAULT_TH):
             _scored = [r["score"] for r in _lbr if not r.get("error") and r.get("score") is not None]
             if _scored:
-                _sn += (f" Ranks {1 + sum(x > qscore['score'] for x in _scored)} of {len(_scored)} on the home "
+                _rank = 1 + sum(x > qscore["score"] for x in _scored)
+                _rank_line = f"Ranks #{_rank} of {len(_scored)} well-known US companies"
+                _sn += (f" Ranks {_rank} of {len(_scored)} on the home "
                         "page's leaderboard of well-known US companies.")
         show(f"<div class='note'>{html.escape(_sn)}</div>")
+
+        # A picture of the score to post (Instagram, LinkedIn): same numbers as the report
+        try:
+            _cash = (fx.fmt_pct(cum_ratio), "of profit backed by owner cash") if pd.notna(cum_ratio) else (
+                fx.fmt_money(m["owner_earnings"].sum(), cur), f"owner earnings over {len(m)} years")
+            _third = ((fx.fmt_pct(val["oe_yield"]), "owner-earnings yield") if val and pd.notna(val.get("oe_yield"))
+                      else (f"{fscore['score']} / {fscore['out_of']}", "Piotroski F-Score") if fscore
+                      else (f"{len(m)} years", "of annual reports checked"))
+            card_png = score_card_png(
+                company, ticker, f"{ticker} · {industry or sector or 'US-listed'} · {fy[0]}–{fy[-1]}",
+                float(qscore["score"]), qscore["band"], v_head, v_level,
+                (_cash, (f"{n_red} / {n_amber}", "red / amber flags"), _third), _rank_line,
+                f"{pd.Timestamp.now(tz='UTC'):%-d %b %Y}")
+        except Exception:
+            card_png = None
+        if card_png:
+            c_img, c_txt = st.columns([1, 1.6], vertical_alignment="center")
+            with c_img:
+                st.image(card_png, width=260)
+            with c_txt:
+                st.markdown("**Share this score**")
+                show("<div class='note'>A ready-to-post picture of this result (1080 × 1350, fits an Instagram post or "
+                     "story and LinkedIn), with the same numbers as the report and the date it was made.</div>")
+                st.download_button("Download score card (.png)", card_png, file_name=f"{ticker}_score_card.png",
+                                   mime="image/png", icon=":material/image:", key="card_dl_scores")
 
     st.markdown("#### Beneish M-Score: was profit dressed up?")
     if mscore:
@@ -2076,6 +2210,9 @@ with tab_d:
         st.download_button("Numbers for Excel (.csv)", fx.metrics_csv(m, currency),
                            file_name=f"{ticker}_owner_earnings_{fy[0]}-{fy[-1]}.csv", mime="text/csv",
                            icon=":material/table_view:")
+        if card_png:
+            st.download_button("Score card (.png)", card_png, file_name=f"{ticker}_score_card.png", mime="image/png",
+                               icon=":material/image:", key="card_dl_export")
     if not memo_state:
         show(f"<div class='note'>Run the {form_hint} analysis first if you want the filing review in the export.</div>")
     with st.container(border=True, key="report"):

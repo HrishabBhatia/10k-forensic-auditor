@@ -2057,7 +2057,7 @@ SCORE_PARTS = [  # key, label, points
 # a hard cap (which tied 22 of 50 big companies at 7.9), points above 3 (red) or 6 (amber) count for less, so
 # companies with the same verdict still rank against each other.
 SCORE_CAP = {"red": (3.0, 4.9), "amber": (6.0, 7.9)}
-SCORE_VERSION = "2026-12-28c"  # bump when owner earnings or the score change, so cached leaderboards are redone
+SCORE_VERSION = "2026-12-29a"  # bump when owner earnings or the score change, so cached leaderboards are redone
 
 
 def _lin(x: float, worst: float, best: float) -> float:
