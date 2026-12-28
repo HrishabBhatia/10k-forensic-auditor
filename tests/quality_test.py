@@ -717,5 +717,42 @@ loss = mq.copy(); loss["net_income"] = -abs(loss["net_income"]); loss["owner_ear
 ql = fx.quality_score(loss, great, None, None, None, "red")
 ok(ql["parts"][0]["points"] == 0 and ql["score"] <= 4.9, "a loss-maker burning cash gets nothing for cash backing")
 
+
+# --- round 11: a soft cap (no 22-way ties at 7.9) and Netflix-style upfront payments -------------------------------
+def _sq(raw_level):
+    raw, level = raw_level
+    lo, cap = fx.SCORE_CAP.get(level, (10.0, 10.0))
+    return round(min(raw if raw <= lo else lo + (raw - lo) * (cap - lo) / (10 - lo), cap), 1)
+ok(_sq((10.0, "amber")) == 7.9 and _sq((9.0, "amber")) == 7.4 and _sq((5.5, "amber")) == 5.5
+   and _sq((10.0, "red")) == 4.9 and _sq((2.5, "red")) == 2.5, "the soft cap keeps amber under 7.9 and red under 4.9")
+hi_q = fx.quality_score(mq, great, b, z, f9, "amber")
+ok(hi_q["score"] <= 7.9 and hi_q["capped"] and hi_q["cap"] == 7.9 and hi_q["soft_from"] == 6.0,
+   f"an amber verdict compresses a high score instead of cutting it off ({hi_q['raw']} -> {hi_q['score']})")
+some = [fx.Flag("green", c, "", "") for c in ("a", "b", "c", "d")] + [fx.Flag("amber", c, "", "") for c in ("e", "f")]
+lo_q = fx.quality_score(mq, some, b, z, f9, "amber")
+ok(lo_q["raw"] < hi_q["raw"] and lo_q["score"] < hi_q["score"],
+   f"two amber companies with different raw scores still rank apart ({lo_q['score']} < {hi_q['score']})")
+
+_ni = FX.inc.loc["Net Income"]
+nf = FX.cf.copy()
+_da = _ni * 1.5  # content amortisation filed as D&A, paid for upfront inside operating cash flow
+nf.loc["Depreciation And Amortization"] = _da
+nf.loc["Operating Cash Flow"] = (_ni + _da + nf.loc["Stock Based Compensation"].fillna(0)
+                                 + nf.loc["Change In Working Capital"].fillna(0) - 1.05 * _da)
+mn = fx.audit(FX.inc, FX.bal, nf)
+ok(mn.attrs.get("da_netted") and (mn["da_netted_paid"] > 0).all(),
+   "upfront payments sitting beside D&A every year are recognised (Netflix's content)")
+ok(((mn["owner_earnings"] - (mn["net_income"] - mn["capex"] - mn["wc_investment"])).abs() < 1e3).all(),
+   "the payments are netted against D&A up to its full amount, so owner earnings stop counting the amortisation")
+ok(mn["oe_to_ni"].max() < 1.2, f"owner earnings no longer run at 2-3x profit ({mn['oe_to_ni'].round(2).tolist()})")
+ok("− Upfront payments netted against D&A" in fx.metrics_table(mn).index
+   and "− Upfront payments netted against D&A" not in fx.metrics_table(mq).index,
+   "the netting row appears only for companies it applies to")
+ok(not fx.audit(FX.inc, FX.bal, FX.cf).attrs.get("da_netted"), "an ordinary company isn't touched")
+one = FX.cf.copy()
+_y0 = one.columns[0]
+one.loc["Operating Cash Flow", _y0] = one.loc["Operating Cash Flow", _y0] - 1.2 * _ni[_y0]  # one-off: a single year
+ok(not fx.audit(FX.inc, FX.bal, one).attrs.get("da_netted"), "a one-off negative adjustment in one year isn't netted")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
