@@ -198,6 +198,33 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 .ttm-note {font-size:.84rem; margin-top:8px; color:var(--muted);}
 .ttm-note.amber {color:#8A4B00;} .ttm-note.green {color:#166534;}
 .v-score {font-size:.8rem; color:var(--muted); margin-top:6px;}
+/* Home-page leaderboard */
+.lbwrap {background:#fff; border:1px solid var(--line); border-radius:14px; overflow-x:auto; -webkit-overflow-scrolling:touch;
+  margin:4px 0 8px;}
+table.lb {width:100%; min-width:760px; border-collapse:collapse; font-size:.92rem;}
+table.lb th {text-align:left; font-weight:650; color:#475467; font-size:.74rem; text-transform:uppercase;
+  letter-spacing:.04em; padding:11px 12px; border-bottom:1px solid #E4E7EC; background:#F9FAFB; white-space:nowrap;}
+table.lb td {padding:10px 12px; border-bottom:1px solid #F2F4F7; vertical-align:middle;}
+table.lb tr:last-child td {border-bottom:none;}
+table.lb tbody tr {transition:background .15s ease;} table.lb tbody tr:hover {background:#F8FAFF;}
+table.lb td.num {font-variant-numeric:tabular-nums; white-space:nowrap;}
+table.lb td.rk {color:#667085; font-weight:700; width:44px; font-variant-numeric:tabular-nums;}
+.lb-co {display:flex; align-items:center; gap:10px; min-width:0;}
+.lb-co .logo {width:30px; height:30px; border-radius:8px; flex:none; padding:3px;}
+.lb-co a {text-decoration:none; color:var(--text); font-weight:700;} .lb-co a:hover {color:var(--blue);}
+.lb-co .sub {display:block; color:#667085; font-size:.8rem; font-weight:400;}
+.lb-sc {display:flex; align-items:center; gap:9px; white-space:nowrap;}
+.lb-sc b {font-size:1.02rem; min-width:2.1em; font-variant-numeric:tabular-nums;}
+.lb-bar {width:84px; height:7px; border-radius:99px; background:#EEF2F6; overflow:hidden; flex:none;}
+.lb-bar i {display:block; height:100%; border-radius:99px;}
+.lb-bar i.Strong {background:#12B76A;} .lb-bar i.Solid {background:#2E90FA;} .lb-bar i.Mixed {background:#F79009;}
+.lb-bar i.Weak {background:#F04438;}
+.lb-band {font-size:.78rem; color:#667085;}
+.lb-load {background:#fff; border:1px solid var(--line); border-radius:14px; padding:18px 20px; color:var(--muted);
+  font-size:.92rem;}
+.lb-load .track {height:6px; border-radius:99px; background:#EEF2F6; overflow:hidden; margin-top:10px;}
+.lb-load .track i {display:block; height:100%; background:var(--blue); border-radius:99px; transition:width .4s ease;}
+@media (max-width: 640px) {table.lb {font-size:.84rem;} table.lb td, table.lb th {padding:8px 8px;}}
 .subhead {font-size:1.02rem; font-weight:650; color:#0F172A; margin:26px 0 2px;}
 .note.warn {color:#8A4B00; background:#FFF8EB; border-left:3px solid #D97706; padding:8px 12px; border-radius:6px;}
 
@@ -413,7 +440,8 @@ def nav() -> str:
         '<div class="brand"><span class="mark" aria-hidden="true">10-K</span>'
         '<span class="brand-text"><span>Forensic Auditor <span class="dim">· owner earnings &amp; red flags</span></span>'
         f'<span class="byline">by <b>{AUTHOR}</b></span></span></div>'
-        '<div class="navlinks"><a href="#how-it-works">How it works</a><a href="#methodology">Methodology</a>'
+        '<div class="navlinks"><a href="#leaderboard">Leaderboard</a><a href="#how-it-works">How it works</a>'
+        '<a href="#methodology">Methodology</a>'
         f'<a class="pill-link" href="{GITHUB_URL}" target="_blank" rel="noopener">GitHub ↗</a></div></nav>'
     )
 
@@ -478,6 +506,37 @@ def stock_card(sym: str, name: str, logo: str | None, quote: dict | None) -> str
     cls, arrow = ("up", "▲") if chg >= 0 else ("down", "▼")
     return (top + f'<div class="sc-row"><div class="sc-price">${quote["price"]:,.2f}</div>'
             f'<div class="{cls}">{arrow} {abs(chg):.2%}</div></div>' + sparkline(quote["series"], sym))
+
+
+def lb_loading(done: int, total: int) -> str:
+    pct = round(100 * done / total) if total else 0
+    return (f'<div class="lb-load" role="status">Scoring {total} companies with the same tests as a full audit '
+            f'({done} of {total} done). This takes about a minute after the site restarts, then stays ready for '
+            f'everyone.<div class="track"><i style="width:{max(pct, 3)}%"></i></div></div>')
+
+
+def leaderboard_table(items: list[dict]) -> str:
+    """Ranked companies: rank, logo and name (linking to the full audit), score with a bar, verdict, cash backing,
+    red/amber flags and owner-earnings yield. Colour is never the only signal: the band is written next to the bar."""
+    rows = []
+    for it in items:
+        band = ("Strong" if it["score"] >= 8 else "Solid" if it["score"] >= 6 else "Mixed" if it["score"] >= 4
+                else "Weak")
+        rows.append(
+            f'<tr><td class="rk">{it["rank"]}</td>'
+            f'<td><div class="lb-co">{logo_tag(it["logo"], it["name"], "logo")}<div style="min-width:0">'
+            f'<a href="{e(it["link"])}" target="_top">{e(it["ticker"])}</a> '
+            f'<span class="sub">{e(it["name"])} · {e(it["group"])}</span></div></div></td>'
+            f'<td><div class="lb-sc"><b>{it["score"]:.1f}</b><span class="lb-bar" aria-hidden="true">'
+            f'<i class="{band}" style="width:{it["score"] * 10:.0f}%"></i></span><span class="lb-band">{band}</span></div></td>'
+            f'<td><span class="pill {e(it["level"])}">{e(it["head"])}</span></td>'
+            f'<td class="num">{e(it["cash"])}</td><td class="num">{e(it["flags"])}</td>'
+            f'<td class="num">{e(it["yield"])}</td></tr>')
+    head = ("<tr><th>#</th><th>Company</th><th>Score / 10</th><th>Verdict</th><th>Cash backing</th>"
+            "<th>Red / amber</th><th>Owner-earnings yield</th></tr>")
+    if not rows:
+        rows = ['<tr><td colspan="7" class="muted">No companies scored in this group yet.</td></tr>']
+    return f'<div class="lbwrap"><table class="lb"><thead>{head}</thead><tbody>{"".join(rows)}</tbody></table></div>'
 
 
 def section_head(kicker: str, title: str, sub: str = "", center: bool = False, anchor: str = "") -> str:

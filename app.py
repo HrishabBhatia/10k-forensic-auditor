@@ -90,6 +90,34 @@ PRETTY_NAMES = dict(POPULAR_SEARCH) | {
     "MS": "Morgan Stanley", "BLK": "BlackRock", "C": "Citigroup", "WFC": "Wells Fargo", "QCOM": "Qualcomm",
 }
 KNOWN_LOGOS = {"MSFT", "NVDA", "AMZN", "COST", "KO", "AAPL", "TSLA", "META"}
+# The home page's leaderboard: 50 well-known US companies the score suits (no banks or insurers), each scored with
+# the default settings, exactly as its own report scores it. Groups are fixed here rather than taken from Yahoo,
+# whose profile call is often blocked on shared cloud servers.
+LEADERBOARD = [
+    ("AAPL", "Apple", "Tech"), ("MSFT", "Microsoft", "Tech"), ("NVDA", "NVIDIA", "Tech"), ("AVGO", "Broadcom", "Tech"),
+    ("ORCL", "Oracle", "Tech"), ("ADBE", "Adobe", "Tech"), ("CRM", "Salesforce", "Tech"), ("AMD", "AMD", "Tech"),
+    ("INTC", "Intel", "Tech"), ("QCOM", "Qualcomm", "Tech"), ("CSCO", "Cisco", "Tech"), ("IBM", "IBM", "Tech"),
+    ("V", "Visa", "Tech"), ("MA", "Mastercard", "Tech"),
+    ("GOOGL", "Alphabet", "Internet & media"), ("META", "Meta Platforms", "Internet & media"),
+    ("NFLX", "Netflix", "Internet & media"), ("DIS", "Walt Disney", "Internet & media"),
+    ("T", "AT&T", "Internet & media"), ("VZ", "Verizon", "Internet & media"),
+    ("AMZN", "Amazon", "Consumer"), ("TSLA", "Tesla", "Consumer"), ("COST", "Costco", "Consumer"),
+    ("WMT", "Walmart", "Consumer"), ("HD", "Home Depot", "Consumer"), ("MCD", "McDonald's", "Consumer"),
+    ("NKE", "Nike", "Consumer"), ("SBUX", "Starbucks", "Consumer"), ("KO", "Coca-Cola", "Consumer"),
+    ("PEP", "PepsiCo", "Consumer"), ("PG", "Procter & Gamble", "Consumer"), ("TGT", "Target", "Consumer"),
+    ("LLY", "Eli Lilly", "Healthcare"), ("JNJ", "Johnson & Johnson", "Healthcare"), ("MRK", "Merck", "Healthcare"),
+    ("ABBV", "AbbVie", "Healthcare"), ("PFE", "Pfizer", "Healthcare"), ("TMO", "Thermo Fisher", "Healthcare"),
+    ("ABT", "Abbott", "Healthcare"), ("AMGN", "Amgen", "Healthcare"),
+    ("CAT", "Caterpillar", "Industrials & energy"), ("DE", "Deere", "Industrials & energy"),
+    ("BA", "Boeing", "Industrials & energy"), ("GE", "GE Aerospace", "Industrials & energy"),
+    ("HON", "Honeywell", "Industrials & energy"), ("UPS", "UPS", "Industrials & energy"),
+    ("LMT", "Lockheed Martin", "Industrials & energy"), ("RTX", "RTX", "Industrials & energy"),
+    ("XOM", "Exxon Mobil", "Industrials & energy"), ("CVX", "Chevron", "Industrials & energy"),
+]
+LB_TTL = 6 * 3600  # rescored every six hours (statements change a few times a year; Altman moves with the price)
+# The Settings defaults, built the way settings_panel builds them, so the leaderboard and Compare share cache entries
+DEFAULT_TH = tuple(sorted(dict(accrual_limit=5 / 100, bloat_margin=5 / 100, capex_limit=80 / 100,
+                               materiality=0.5 / 100).items()))
 MARKET_CARDS = [("NVDA", "NVIDIA"), ("AAPL", "Apple"), ("MSFT", "Microsoft"), ("AMZN", "Amazon"),
                 ("COST", "Costco"), ("KO", "Coca-Cola"), ("TSLA", "Tesla"), ("META", "Meta Platforms")]
 FONT = "Inter, system-ui, -apple-system, Segoe UI, sans-serif"
@@ -582,10 +610,20 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple) -
     """The headline numbers for one company, run through the same pipeline as the main report."""
     try:
         d = load_financials(t, src, ua, fx.SEC_FACTS_VERSION)
-        pm = fx.audit(d["inc"], d["bal"], d["cf"], years=years, capex_basis=basis)
+        mk = load_market(t)
+        backup = alts = None
+        if d["source"].startswith("Yahoo"):
+            # The same SEC cross-check the main report runs (it completes a half-loaded year and fills missing
+            # lines), so a company's score here matches the one on its own report.
+            try:
+                sd = load_sec_frames(t, ua, fx.SEC_FACTS_VERSION)
+                if (sd.get("currency") or "USD") == (mk.get("fin_currency") or "USD"):
+                    backup, alts = (sd["inc"], sd["bal"], sd["cf"]), sd.get("alts")
+            except Exception:
+                pass
+        pm = fx.audit(d["inc"], d["bal"], d["cf"], years=years, capex_basis=basis, backup=backup, backup_alts=alts)
     except Exception as e:
         return {"ticker": t, "error": str(e)[:160]}
-    mk = load_market(t)
     fc, prof = resolve_currency(t, mk, ua, pm["revenue"] if "revenue" in pm.columns else None)
     pc = mk.get("price_currency")
     if fc and pc and fc != pc and not mk.get("fx_to_fin"):
@@ -618,6 +656,59 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple) -
         "implied": fx.implied_growth(oe.iloc[-1], mcap_f, 0.09) if v and len(oe) else None,
         "rev_growth": fx.cagr(pm["revenue"]), "financial": fin_co,
     }
+
+
+@st.cache_resource
+def _lb_state() -> dict:
+    """The leaderboard, shared by every visitor: scored in the background, kept for LB_TTL, and served stale
+    while a fresh run is under way, so the home page never waits on it."""
+    return {"rows": None, "at": 0.0, "scored": 0.0, "running": False, "done": 0, "lock": threading.Lock()}
+
+
+def _lb_run(ua: str):
+    s = _lb_state()
+    n = len(LEADERBOARD)
+
+    def one(t: str) -> dict:
+        args = (t, "Auto", ua, 4, "total", DEFAULT_TH)
+        try:
+            r = peer_summary(*args)
+            if r.get("error"):  # usually Yahoo rate-limiting a burst: one more try after a pause
+                time.sleep(3)
+                peer_summary.clear(*args)
+                r = peer_summary(*args)
+        except Exception as e:
+            r = {"ticker": t, "error": str(e)[:160]}
+        with s["lock"]:
+            s["done"] += 1
+        return r
+
+    try:
+        s["done"] = 0
+        # Three at a time: each company is a few Yahoo requests plus one SEC download, and a bigger burst gets
+        # rate-limited on Streamlit's shared servers
+        with ThreadPoolExecutor(3, thread_name_prefix="leaderboard") as ex:
+            rows = list(ex.map(one, [t for t, _, _ in LEADERBOARD]))
+        good = sum(not r.get("error") for r in rows)
+        with s["lock"]:
+            had = sum(not r.get("error") for r in s["rows"]) if s["rows"] else -1
+            if good >= had or good >= 0.8 * n:
+                s["rows"], s["scored"] = rows, time.time()
+            # a run that lost many companies (Yahoo blocking a burst) is retried in 15 minutes, not 6 hours
+            s["at"] = time.time() if good >= 0.8 * n else time.time() - LB_TTL + 900
+    finally:
+        s["running"] = False
+
+
+def leaderboard(ua: str) -> tuple[list | None, float, bool, int]:
+    """(rows or None, when they were scored, whether a run is under way, companies done so far in that run).
+    Starts a background run when the rows are missing or older than LB_TTL."""
+    s = _lb_state()
+    with s["lock"]:
+        if (s["rows"] is None or time.time() - s["at"] > LB_TTL) and not s["running"]:
+            s["running"], s["done"] = True, 0
+            _pool().submit(_lb_run, ua)
+        return s["rows"], s["scored"], s["running"], s["done"]
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -892,6 +983,60 @@ if not ss["ticker"]:
                         st.rerun(scope="app")
 
     market_cards()
+
+    show(ui.section_head("Leaderboard", "Whose profit is most backed by cash?",
+                         f"{len(LEADERBOARD)} of the best-known US companies, each scored out of 10 by exactly the same "
+                         "tests as a full audit. Pick a company to see why it scored what it did.", anchor="leaderboard"))
+    _lb_ua = secret("SEC_USER_AGENT")
+    _lb_first = leaderboard(_lb_ua)[0]
+
+    # Polls every few seconds only while the very first scoring run is under way (after a restart)
+    @st.fragment(run_every=3 if _lb_first is None else None)
+    def leaderboard_section():
+        rows, scored, running, done = leaderboard(_lb_ua)
+        if rows is None:
+            show(ui.lb_loading(done, len(LEADERBOARD)))
+            return
+        if _lb_first is None:  # the first run just finished: redraw the page once so this section stops polling
+            st.rerun(scope="app")
+        group_of = {t: g for t, _, g in LEADERBOARD}
+        short = {t: n for t, n, _ in LEADERBOARD}
+        ok_rows = sorted((r for r in rows if not r.get("error") and r.get("score") is not None),
+                         key=lambda r: (-r["score"], -(r["oe_ni"] if pd.notna(r.get("oe_ni")) else -9)))
+        unscored = [r["ticker"] for r in rows if r.get("error") or r.get("score") is None]
+        groups = ["All"] + list(dict.fromkeys(g for _, _, g in LEADERBOARD))
+        c1, c2 = st.columns([4, 1.3], vertical_alignment="center")
+        with c1:
+            grp = st.pills("Sector", groups, default="All", key="lb_group", label_visibility="collapsed") or "All"
+        with c2:
+            show_all = st.toggle(f"Show all {len(ok_rows)}", key="lb_all") if grp == "All" else True
+        shown = [r for r in ok_rows if grp == "All" or group_of.get(r["ticker"]) == grp]
+        if not show_all:
+            shown = shown[:10]
+
+        def pct(v):
+            return "n/a" if v is None or pd.isna(v) else f"{v:.1%}" if abs(v) < 0.1 else f"{v:.0%}"
+        items = [{
+            "rank": 1 + sum(o["score"] > r["score"] for o in ok_rows), "ticker": r["ticker"],
+            "name": short.get(r["ticker"], r["name"]), "group": group_of.get(r["ticker"], ""),
+            "logo": f"https://financialmodelingprep.com/image-stock/{r['ticker']}.png",
+            "link": f"{APP_URL}/?ticker={r['ticker']}", "score": r["score"], "level": r["level"], "head": r["head"],
+            "cash": pct(r.get("oe_ni")),
+            "flags": f"{r['red']} / {r['amber']}", "years": r["years"], "yield": pct(r.get("oe_yield")),
+        } for r in shown]
+        show(ui.leaderboard_table(items))
+        mins = max(0, int((time.time() - scored) / 60))
+        ago = "just now" if mins < 2 else f"{mins} minutes ago" if mins < 90 else f"{round(mins / 60)} hours ago"
+        note = (f"Scored {ago} with the default settings, from each company's last four annual reports (checked "
+                "against its SEC filings). Ties share a rank. Cash backing is owner earnings ÷ net income over those "
+                "years; owner-earnings yield is owner earnings ÷ market cap. A high score means reported profit is "
+                "backed by cash, not that the stock is cheap: this is research, not investment advice.")
+        if unscored:
+            note += (f" Couldn't score {', '.join(unscored)} this time (their data didn't load); they're retried on "
+                     "the next refresh.")
+        show(f"<div class='note'>{html.escape(note)}</div>")
+
+    leaderboard_section()
     show(ui.product_cards() + ui.research_band() + ui.how_it_works() + ui.methodology() + ui.footer())
     st.stop()
 
@@ -1541,6 +1686,18 @@ with tab_s:
         if qscore["capped"]:
             _sn += (f" The parts add up to {qscore['raw']:.1f}, but a score can't contradict the verdict, so it's "
                     f"capped at {qscore['score']:.1f}.")
+        _lost = max(qscore["parts"], key=lambda p_: p_["max"] - p_["points"])
+        if _lost["max"] - _lost["points"] >= 0.5:
+            _sn += (f" Most points lost on: {_lost['label'].split(' (')[0].split(':')[0]} "
+                    f"({_lost['points']:.1f} of {_lost['max']:.1f}).")
+        # Its place on the home-page leaderboard, when it's one of the 50 and this report uses the same settings
+        _lbr = _lb_state()["rows"]
+        if (_lbr and ticker in {t for t, _, _ in LEADERBOARD} and cfg["src_key"] == "Auto" and years == 4
+                and capex_basis == "total" and tuple(sorted(thresholds.items())) == DEFAULT_TH):
+            _scored = [r["score"] for r in _lbr if not r.get("error") and r.get("score") is not None]
+            if _scored:
+                _sn += (f" Ranks {1 + sum(x > qscore['score'] for x in _scored)} of {len(_scored)} on the home "
+                        "page's leaderboard of well-known US companies.")
         show(f"<div class='note'>{html.escape(_sn)}</div>")
 
     st.markdown("#### Beneish M-Score: was profit dressed up?")
