@@ -695,5 +695,27 @@ gap = dict(ko); gap["NetIncomeLoss"] = _f([r for r in [("2025-01-01", "2025-12-3
 ok(fx.statements_from_companyfacts({"facts": {"us-gaap": gap}})[0].attrs["ttm"] is None,
    "a missing comparative period means no trailing figure rather than a wrong one")
 
+
+# --- round 10: one score out of 10 for every company --------------------------------------------------------------
+mq = fx.audit(FX.inc, FX.bal, FX.cf)
+fq = fx.detect_flags(mq)
+lv = fx.verdict(fq, mq)[0]
+b, z, f9 = fx.beneish_m(mq), fx.altman_z(mq, 460e9), fx.piotroski_f(mq)
+q = fx.quality_score(mq, fq, b, z, f9, lv)
+ok(q is not None and 0 <= q["score"] <= 10 and abs(sum(p["max"] for p in q["parts"]) - 10) < 0.05,
+   f"every part present: the parts' maximums add up to exactly 10 (score {q and q['score']})")
+q2 = fx.quality_score(mq, fq, b, None, f9, lv)
+ok(abs(sum(p["max"] for p in q2["parts"]) - 10) < 0.05 and any("Altman" in x for x in q2["missing"]),
+   "a part that can't be measured (no market cap for Altman) is left out and the rest scaled to keep it out of 10")
+red_q = fx.quality_score(mq, fq, b, z, f9, "red")
+ok(red_q["score"] <= 4.9 and (red_q["capped"] or red_q["raw"] <= 4.9), "a red verdict caps the score below 5")
+ok(fx.quality_score(mq, fq, b, z, f9, lv)["score"] == q["score"], "the same inputs always give the same score")
+great = [fx.Flag("green", c, "", "") for c in ("a", "b", "c", "d", "e", "f")]
+ok(fx._lin(1.2, 0.3, 1.0) == 1.0 and fx._lin(0.3, 0.3, 1.0) == 0.0 and abs(fx._lin(0.65, 0.3, 1.0) - 0.5) < 1e-9
+   and fx._lin(-2.5, -1.78, -2.22) == 1.0, "each part scales linearly between its worst and best point")
+loss = mq.copy(); loss["net_income"] = -abs(loss["net_income"]); loss["owner_earnings"] = -1e9
+ql = fx.quality_score(loss, great, None, None, None, "red")
+ok(ql["parts"][0]["points"] == 0 and ql["score"] <= 4.9, "a loss-maker burning cash gets nothing for cash backing")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)

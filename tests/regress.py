@@ -1,5 +1,6 @@
 """Regression run of the app with fake Yahoo/SEC data (no network). Run: python tests/regress.py
 Exits 1 if any check fails."""
+import re
 import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.dirname(HERE)]
@@ -184,8 +185,21 @@ _md = " ".join(str(x.value) for x in at.markdown)
 ok(not at.exception and "Latest 12 months" in _md and "from the 10-Q filings since FY2026" in _md and "net income" in _md,
    "a 10-Q filed after the annual report adds a latest-12-months strip")
 ok("**Latest 12 months (to" in _md, "and the export carries it")
+ok("revenue, 3 months to 22 Nov vs a year earlier" in _md and "+8.1%" in _md,
+   "the year-to-date period is named by its length and end date")
+ok("owner earnings" in _md.split("Latest 12 months")[1][:900], "with owner earnings when working capital is itemised")
 at = fresh("COST")
 ok("Latest 12 months" not in " ".join(str(x.value) for x in at.markdown), "no 10-Q since the annual report, no strip")
+
+at = fresh("COST")
+_md = " ".join(str(x.value) for x in at.markdown)
+ok("out of 10</small>" in _md and "checks pass · breakdown under Scores" in _md,
+   "the verdict ring shows a score out of 10, not a varying x / y")
+ok("#### Score:" in _md and "out of 10 (" in _md and "Profit backed by owner cash" in _md,
+   "the Scores tab breaks the score down part by part")
+ok("**Score:**" in _md and "out of 10" in _md.split("**Score:**")[1][:40], "the export carries the score")
+at = fresh("BANK")
+ok("out of 10</small>" not in " ".join(str(x.value) for x in at.markdown), "banks aren't scored (the tests don't fit them)")
 
 at = fresh("GONE")
 _w = " ".join(w.value for w in at.warning)
@@ -215,6 +229,11 @@ row = blob[blob.find("?ticker=USCO"):]
 row = row[:row.find("</tr>")]
 ok("this report" in row and row.count("n/a") == 0,
    "a company Yahoo can't profile still gets its valuation and Altman Z in Compare (currency from the SEC)")
+ok("<th>Score / 10</th>" in blob and re.search(r"<td class='num'><b>\d+\.\d</b></td>", row) is not None,
+   "Compare shows every company's score out of 10")
+import re as _re
+_scores = [float(x) for x in _re.findall(r"<td class='num'><b>(\d+\.\d)</b></td>", blob)]
+ok(len(_scores) >= 3 and _scores[1:] == sorted(_scores[1:], reverse=True), f"rivals are ranked by score ({_scores})")
 
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall checks passed")
 sys.exit(1 if FAILS else 0)

@@ -107,6 +107,12 @@ def _fake_sec(t, ua=None):
             g[tag]["units"]["USD"] += [
                 {"start": "2026-08-31", "end": "2026-11-22", "val": now, "form": "10-Q", "filed": "2026-12-17"},
                 {"start": "2025-09-01", "end": "2025-11-23", "val": before, "form": "10-Q", "filed": "2026-12-17"}]
+        g["Revenues"]["units"]["USD"].append(  # this fixture's revenue line stops at FY2025: add FY2026
+            {"start": "2025-09-01", "end": "2026-08-30", "val": 280_000e6, "form": "10-K", "filed": "2026-10-07"})
+        g["IncreaseDecreaseInInventories"] = {"units": {"USD": [  # working capital, so owner earnings can be shown
+            {"start": "2025-09-01", "end": "2026-08-30", "val": 1_100e6, "form": "10-K", "filed": "2026-10-07"},
+            {"start": "2026-08-31", "end": "2026-11-22", "val": 2_400e6, "form": "10-Q", "filed": "2026-12-17"},
+            {"start": "2025-09-01", "end": "2025-11-23", "val": 2_100e6, "form": "10-Q", "filed": "2026-12-17"}]}}
     return (*forensics.statements_from_companyfacts(facts), "COSTCO WHOLESALE CORP /NEW")
 forensics.sec_statements = _fake_sec
 _FORN = {"form": "20-F", "name": "FOREIGN CO NV", "industry": "Semiconductors", "sic": 3674, "financial": False}
