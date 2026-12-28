@@ -97,7 +97,17 @@ def _fake_sec(t, ua=None):
         raise RuntimeError(f"No SEC filer found for ticker {t}")
     if t == "SPY":
         raise RuntimeError("404 Client Error: Not Found for url: https://data.sec.gov/api/xbrl/companyfacts/CIK0000884394.json")
-    return (*forensics.statements_from_companyfacts(sec_fixture.load()), "COSTCO WHOLESALE CORP /NEW")
+    facts = sec_fixture.load()
+    if t == "QTR":  # a first-quarter 10-Q filed after the FY2026 10-K (year to date and the same weeks a year earlier)
+        g = facts["facts"]["us-gaap"]
+        for tag, now, before in (("NetIncomeLoss", 2_020e6, 1_800e6), ("Revenues", 67_000e6, 62_000e6),
+                                 ("NetCashProvidedByUsedInOperatingActivities", 4_100e6, 3_300e6),
+                                 ("PaymentsToAcquirePropertyPlantAndEquipment", 1_300e6, 1_250e6),
+                                 ("DepreciationDepletionAndAmortization", 650e6, 600e6)):
+            g[tag]["units"]["USD"] += [
+                {"start": "2026-08-31", "end": "2026-11-22", "val": now, "form": "10-Q", "filed": "2026-12-17"},
+                {"start": "2025-09-01", "end": "2025-11-23", "val": before, "form": "10-Q", "filed": "2026-12-17"}]
+    return (*forensics.statements_from_companyfacts(facts), "COSTCO WHOLESALE CORP /NEW")
 forensics.sec_statements = _fake_sec
 _FORN = {"form": "20-F", "name": "FOREIGN CO NV", "industry": "Semiconductors", "sic": 3674, "financial": False}
 _USCO = {"form": "10-K", "name": "US WHOLESALE CO", "industry": "Retail-Variety Stores", "sic": 5331, "financial": False}

@@ -658,5 +658,42 @@ ok(fx.capital_allocation(none) is None, "no payout data, no section")
 ok(any(r[1] == "net_buybacks" for r in fx.TABLE_ROWS) and "Dividends paid" in fx.metrics_csv(mca),
    "the full table and the CSV export carry the payout rows")
 
+
+# --- round 9: latest twelve months from the 10-Qs -----------------------------------------------------------------
+def _f(rows):  # (start, end, value, form, filed)
+    return {"units": {"USD": [{"start": a, "end": b, "val": v, "form": f, "filed": d} for a, b, v, f, d in rows]}}
+def _qrows(fy, q3_prior, q3_now, q_only=None):
+    r = [("2025-01-01", "2025-12-31", fy, "10-K", "2026-02-20"),
+         ("2025-01-01", "2025-09-26", q3_prior, "10-Q", "2025-10-23"),
+         ("2025-01-01", "2025-09-26", q3_prior, "10-Q", "2026-10-28"),   # repeated as the comparative
+         ("2026-01-01", "2026-10-02", q3_now, "10-Q", "2026-10-28"),
+         ("2024-01-01", "2024-12-31", fy * 0.9, "10-K", "2025-02-20")]
+    if q_only is not None:
+        r.append(("2026-07-04", "2026-10-02", q_only, "10-Q", "2026-10-28"))  # three months alone: not the YTD
+    return _f(r)
+ko = {"NetIncomeLoss": _qrows(13.107e9, 10.836e9, 12.358e9, 4.009e9),
+      "Revenues": _qrows(47.9e9, 36.4e9, 38.6e9, 13.0e9),
+      "NetCashProvidedByUsedInOperatingActivities": _qrows(7.4e9, 3.6e9, 6.1e9),
+      "PaymentsToAcquirePropertyPlantAndEquipment": _qrows(2.1e9, 1.3e9, 1.4e9),
+      "DepreciationDepletionAndAmortization": _qrows(1.0e9, 0.75e9, 0.8e9),
+      "IncreaseDecreaseInAccountsReceivable": _qrows(0.3e9, 0.9e9, 0.7e9),
+      "IncreaseDecreaseInAccountsPayableAndAccruedLiabilities": _qrows(0.2e9, -0.4e9, -0.1e9),
+      "Assets": {"units": {"USD": [{"end": "2025-12-31", "val": 100e9, "form": "10-K", "filed": "2026-02-20"}]}}}
+tk = fx.statements_from_companyfacts({"facts": {"us-gaap": ko}})[0].attrs["ttm"]
+ok(tk is not None and abs(tk["net_income"] - 14.629e9) < 1e6 and tk["end"] == pd.Timestamp("2026-10-02"),
+   f"latest 12 months = last year + this year so far - same months last year ({tk and tk['net_income'] / 1e9:.3f}B)")
+exp_wc = (0.3e9 + 0.7e9 - 0.9e9) - (0.2e9 - 0.1e9 + 0.4e9)
+exp_oe = 14.629e9 + (1.0e9 + 0.8e9 - 0.75e9) - (2.1e9 + 1.4e9 - 1.3e9) - exp_wc
+ok(abs(tk["wc_investment"] - exp_wc) < 1e6 and abs(tk["owner_earnings"] - exp_oe) < 1e6,
+   "owner earnings use the same formula over the trailing twelve months, itemised working capital included")
+ok(abs(tk["ytd_revenue_growth"] - (38.6 / 36.4 - 1)) < 1e-9, "revenue growth compares this year so far with the same months")
+annual_only = {k: {"units": {"USD": [x for x in v["units"]["USD"] if x["form"] == "10-K"]}} for k, v in ko.items()}
+ok(fx.statements_from_companyfacts({"facts": {"us-gaap": annual_only}})[0].attrs["ttm"] is None,
+   "no 10-Q after the annual report, no trailing view")
+gap = dict(ko); gap["NetIncomeLoss"] = _f([r for r in [("2025-01-01", "2025-12-31", 13.1e9, "10-K", "2026-02-20"),
+                                                     ("2026-01-01", "2026-10-02", 12.3e9, "10-Q", "2026-10-28")]])
+ok(fx.statements_from_companyfacts({"facts": {"us-gaap": gap}})[0].attrs["ttm"] is None,
+   "a missing comparative period means no trailing figure rather than a wrong one")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)

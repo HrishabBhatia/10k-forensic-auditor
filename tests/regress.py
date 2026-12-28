@@ -179,6 +179,14 @@ ok("Where the owner earnings went" in _md and "returned" in _md and "shareholder
    "COST shows where its owner earnings went, with a shareholder yield")
 ok("**Capital allocation:**" in _md, "the export report carries the capital allocation line")
 
+at = fresh("QTR")
+_md = " ".join(str(x.value) for x in at.markdown)
+ok(not at.exception and "Latest 12 months" in _md and "from the 10-Q filings since FY2026" in _md and "net income" in _md,
+   "a 10-Q filed after the annual report adds a latest-12-months strip")
+ok("**Latest 12 months (to" in _md, "and the export carries it")
+at = fresh("COST")
+ok("Latest 12 months" not in " ".join(str(x.value) for x in at.markdown), "no 10-Q since the annual report, no strip")
+
 at = fresh("GONE")
 _w = " ".join(w.value for w in at.warning)
 ok(not at.exception and "hasn't traded since" in _w and "history, not a live quote" in _w,
