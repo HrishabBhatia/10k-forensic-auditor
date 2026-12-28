@@ -767,5 +767,26 @@ for _forms, _want, _why in ((["8-K", "8-K12B", "S-4"], "10-K", "a new holding co
     ok(fx.sec_profile("XOM").get("form") == _want, _why)
 fx.sec_cik, fx.sec_submissions = _cik0, _sub0
 
+
+# --- round 13: white logos get a dark tile instead of vanishing on a white one -----------------------------------
+import io as _io
+from PIL import Image as _Image
+import ui as _ui
+def _png(fill, bg):
+    im = _Image.new("RGBA", (64, 64), bg)
+    for _x in range(16, 48):
+        for _yy in range(24, 40):
+            im.putpixel((_x, _yy), fill)
+    b = _io.BytesIO(); im.save(b, "PNG"); return b.getvalue()
+ok(_ui.is_light_logo(_png((255, 255, 255, 255), (0, 0, 0, 0))), "a white logo on a transparent background is light")
+ok(not _ui.is_light_logo(_png((220, 20, 30, 255), (0, 0, 0, 0))), "a coloured logo isn't")
+ok(not _ui.is_light_logo(_png((0, 0, 0, 255), (255, 255, 255, 255))), "a dark logo on its own white square isn't")
+ok(not _ui.is_light_logo(b"not an image"), "a broken download counts as not light")
+ok(" dark" in _ui.logo_tag("https://x/KO.png", "Coca-Cola", "logo", True) and "#0F172A" in _ui.logo_tag("https://x/KO.png", "Coca-Cola", "logo", True)
+   and " dark" not in _ui.logo_tag("https://x/AAPL.png", "Apple", "logo"), "light logos get a dark tile, others stay white")
+ok("linear-gradient(#0F172A,#0F172A)" in _ui.chip_logo_css({"KO": "https://x/KO.png", "MSFT": "https://x/M.png"}, "c", {"KO"})
+   and _ui.chip_logo_css({"KO": "https://x/KO.png", "MSFT": "https://x/M.png"}, "c", {"KO"}).count("#0F172A") == 2,
+   "the home page chips give only the white logo a dark tile")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
