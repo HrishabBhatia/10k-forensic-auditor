@@ -754,5 +754,18 @@ _y0 = one.columns[0]
 one.loc["Operating Cash Flow", _y0] = one.loc["Operating Cash Flow", _y0] - 1.2 * _ni[_y0]  # one-off: a single year
 ok(not fx.audit(FX.inc, FX.bal, one).attrs.get("da_netted"), "a one-off negative adjustment in one year isn't netted")
 
+
+# --- round 12: a new holding company with no annual report yet still counts as a US filer -------------------------
+_cik0, _sub0 = fx.sec_cik, fx.sec_submissions
+fx.sec_cik = lambda t, ua=None: "0000000001"
+for _forms, _want, _why in ((["8-K", "8-K12B", "S-4"], "10-K", "a new holding company filing 8-Ks counts as a US filer"),
+                            (["6-K", "F-4"], None, "a foreign company with no annual report yet stays unknown"),
+                            (["6-K", "20-F"], "20-F", "a 20-F filer is still a 20-F filer"),
+                            (["10-Q", "10-K"], "10-K", "an ordinary 10-K filer is unchanged")):
+    fx.sec_submissions = lambda cik, ua=None, _f=_forms: {"name": "X", "sic": "2911", "sicDescription": "Petroleum Refining",
+                                                          "filings": {"recent": {"form": _f}}}
+    ok(fx.sec_profile("XOM").get("form") == _want, _why)
+fx.sec_cik, fx.sec_submissions = _cik0, _sub0
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
