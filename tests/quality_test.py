@@ -788,5 +788,25 @@ ok("linear-gradient(#0F172A,#0F172A)" in _ui.chip_logo_css({"KO": "https://x/KO.
    and _ui.chip_logo_css({"KO": "https://x/KO.png", "MSFT": "https://x/M.png"}, "c", {"KO"}).count("#0F172A") == 2,
    "the home page chips give only the white logo a dark tile")
 
+
+# --- round 14: the shareable score card ----------------------------------------------------------------------
+import sharecard as _sc
+_png_card = _sc.render("Test Wholesale Corporation With A Very Long Legal Name Incorporated", "USCO",
+                       "USCO · Discount Stores · FY2022–FY2025", 7.4, "Solid", "Cash-backed, with warnings", "amber",
+                       [("99%", "of profit backed by owner cash"), ("1 / 1", "red / amber flags"),
+                        ("2.9%", "owner-earnings yield")], "Ranks #12 of 50 well-known US companies", "29 Dec 2026")
+_im = _Image.open(_io.BytesIO(_png_card))
+ok(_im.size == (1080, 1350) and _im.format == "PNG", "the score card is a 1080 x 1350 PNG")
+ok(isinstance(_sc._font("ExtraBold", 40), _sc.ImageFont.FreeTypeFont) and "Inter" in _sc._font("ExtraBold", 40).getname()[0],
+   "the card uses the bundled Inter font, not Pillow's fallback")
+_d = _sc.ImageDraw.Draw(_Image.new("RGB", (10, 10)))
+_ln, _f = _sc._fit(_d, "Test Wholesale Corporation With A Very Long Legal Name Incorporated", "ExtraBold", 56, 700, 34)
+ok(len(_ln) <= 2 and all(_d.textlength(x, font=_f) <= 700 * _sc.S for x in _ln), "long company names wrap or shrink to fit")
+_px = _im.convert("RGB").getpixel((540, 560 - 196 + 15))
+ok(_px[2] > 200 and _px[0] < 100, f"the ring is drawn in the band's colour from the top ({_px})")
+_weak = _Image.open(_io.BytesIO(_sc.render("X", "X", "X", 0.0, "Weak", "Earnings-quality concerns", "red",
+                                            [("n/a", "a"), ("4 / 2", "b"), ("n/a", "c")], None, "29 Dec 2026")))
+ok(_weak.size == (1080, 1350), "a zero score and missing numbers still draw a card")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)

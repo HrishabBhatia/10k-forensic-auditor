@@ -258,8 +258,18 @@ at.button_group(key="lb_group").set_value("Healthcare").run()
 _hc = text(at)
 ok(not at.exception and _hc.count('class="rk"') == 8 and "Eli Lilly · Healthcare" in _hc and "Apple · Tech" not in _hc,
    "the sector pills filter the leaderboard")
+at.button_group(key="lb_group").set_value("All").run()
+at.button_group(key="lb_view").set_value("Map").run()
+_mp = text(at)
+_charts = at.get("plotly_chart")
+ok(not at.exception and "Each tile is a company" in _mp and 'class="rk"' not in _mp
+   and any('"treemap"' in c.proto.spec or "treemap" in c.proto.spec for c in _charts),
+   "the leaderboard's Map view draws a treemap instead of the table")
+at.button_group(key="lb_view").set_value("Table").run()
+ok(not at.exception and text(at).count('class="rk"') == 50, "switching back to Table brings the rows back")
 at = fresh("COST")
 _md = text(at)
+ok(any("scatterpolar" in c.proto.spec for c in at.get("plotly_chart")), "the Scores tab draws the score's shape (radar)")
 _rank = re.search(r"Ranks (\d+) of (\d+) on the home page", _md)
 ok(_rank is not None and _rank.group(2) == "50", "a leaderboard company's report says where it ranks")
 _rep = re.search(r"#### Score: (\d+\.\d) out of 10", _md)
@@ -268,6 +278,18 @@ ok(_rep is not None and _lbs and float(_rep.group(1)) == _lbs[0],
 ok("Most points lost on: " in _md, "the score breakdown names where most points were lost")
 at = fresh("USCO")
 ok("on the home page's leaderboard" not in text(at), "companies outside the leaderboard don't claim a rank")
+
+# Share card: offered on scored reports (Scores tab and Export), never on financials
+at = fresh("COST")
+_dl = [b for b in at.get("download_button")]
+_labels = [getattr(b, "label", None) or b.proto.label for b in _dl]
+ok(not at.exception and "Download score card (.png)" in _labels and "Score card (.png)" in _labels,
+   f"a scored report offers the score card in Scores and Export ({_labels})")
+ok(len(at.get("image")) + len(at.get("imgs")) >= 1, "the score card preview is shown")
+at = fresh("BANK")
+_labels = [getattr(b, "label", None) or b.proto.label for b in at.get("download_button")]
+ok(not at.exception and not any("Score card" in (x or "") or "score card" in (x or "") for x in _labels),
+   "banks (not scored) get no score card")
 
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall checks passed")
 sys.exit(1 if FAILS else 0)
