@@ -391,6 +391,18 @@ def market_status(quote_time: datetime | None) -> tuple[bool, str]:
     return False, "Market closed"
 
 
+@st.cache_data(ttl=7 * 86400, show_spinner=False)
+def logo_light(ticker: str) -> bool:
+    """Whether the company's logo is white on transparent (Coca-Cola, Disney, Visa), so it needs a dark tile."""
+    try:
+        r = requests.get(f"https://financialmodelingprep.com/image-stock/{ticker.upper()}.png", timeout=4)
+        if r.ok and r.headers.get("content-type", "").startswith("image"):
+            return ui.is_light_logo(r.content)
+    except Exception:
+        pass
+    return False
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def logo_url(ticker: str) -> str | None:
     """Company logo from Financial Modeling Prep's public image endpoint; None (monogram) if it isn't there."""
@@ -681,6 +693,10 @@ def _lb_run(ua: str):
                 r = peer_summary(*args)
         except Exception as e:
             r = {"ticker": t, "error": str(e)[:160]}
+        try:
+            logo_light(t)  # cached here so the leaderboard can give white logos a dark tile without waiting
+        except Exception:
+            pass
         with s["lock"]:
             s["done"] += 1
         return r
@@ -963,7 +979,10 @@ if not ss["ticker"]:
         show(ui.nav() + ui.hero_copy())
         cfg = search_bar(compact=False)
         search_hits()
-        show(ui.chip_logo_css({s: logo_url(s) for s in HERO_PICKS}, "chips_quick"))
+        for _s in dict.fromkeys(HERO_PICKS + [c for c, _ in MARKET_CARDS]):
+            _bg(logo_light, _s)  # fetched side by side; the calls below pick them up from the cache
+        show(ui.chip_logo_css({s: logo_url(s) for s in HERO_PICKS}, "chips_quick",
+                              {s for s in HERO_PICKS if logo_light(s)}))
         chip_row([(s, s) for s in HERO_PICKS], "chips_quick", label="Popular:")
 
     show(ui.section_head("Market snapshot", "Start with a company you know",
@@ -980,7 +999,7 @@ if not ss["ticker"]:
         for row in (MARKET_CARDS[:4], MARKET_CARDS[4:]):
             for col, (sym, name) in zip(st.columns(4, gap="medium"), row):
                 with col, st.container(key=f"stock_{sym}"):
-                    show(ui.stock_card(sym, name, logo_url(sym), quotes.get(sym)))
+                    show(ui.stock_card(sym, name, logo_url(sym), quotes.get(sym), logo_light(sym)))
                     # a click inside a fragment only reruns the fragment, so rerun the whole app to open the report
                     if st.button(f"Audit {sym}", key=f"cardbtn_{sym}", icon=":material/arrow_forward:",
                                  icon_position="right", width="stretch"):
@@ -1024,7 +1043,7 @@ if not ss["ticker"]:
         items = [{
             "rank": 1 + sum(o["score"] > r["score"] for o in ok_rows), "ticker": r["ticker"],
             "name": short.get(r["ticker"], r["name"]), "group": group_of.get(r["ticker"], ""),
-            "logo": f"https://financialmodelingprep.com/image-stock/{r['ticker']}.png",
+            "logo": f"https://financialmodelingprep.com/image-stock/{r['ticker']}.png", "light": logo_light(r["ticker"]),
             "link": f"{APP_URL}/?ticker={r['ticker']}", "score": r["score"], "level": r["level"], "head": r["head"],
             "cash": pct(r.get("oe_ni")),
             "flags": f"{r['red']} / {r['amber']}", "years": r["years"], "yield": pct(r.get("oe_yield")),
@@ -1067,7 +1086,7 @@ _sd = None
 _f_sec = _bg(load_sec_frames, ticker, sec_ua, fx.SEC_FACTS_VERSION) if cfg["src_key"] != "SEC" else None
 for _fn, _args in ((load_financials, (ticker, cfg["src_key"], sec_ua, fx.SEC_FACTS_VERSION)), (load_market, (ticker,)),
                    (load_filing_events, (ticker, sec_ua)), (load_insiders, (ticker,)), (load_profile, (ticker, sec_ua)),
-                   (logo_url, (ticker,)), (live_quote, (ticker, refresh_key()))):
+                   (logo_url, (ticker,)), (logo_light, (ticker,)), (live_quote, (ticker, refresh_key()))):
     _bg(_fn, *_args)
 load_error = None
 try:
@@ -1214,7 +1233,7 @@ def price_header():
                            data["source"], logo_url(ticker),
                            f"{fx.currency_prefix(price_ccy)}{price:,.2f}" if price else None, day_change,
                            f"Market cap {fx.fmt_money(cap, fx.currency_prefix(price_ccy))}" if cap else None,
-                           status, live))
+                           status, live, logo_light(ticker)))
 
 
 with band:

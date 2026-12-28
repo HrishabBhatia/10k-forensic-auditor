@@ -456,24 +456,48 @@ def hero_copy() -> str:
     )
 
 
-def chip_logo_css(logos: dict[str, str], key_prefix: str) -> str:
-    """Company logos on chip buttons: a white tile behind each logo so dark marks stay visible."""
+def chip_logo_css(logos: dict[str, str], key_prefix: str, light: set | None = None) -> str:
+    """Company logos on chip buttons: a white tile behind each logo so dark marks stay visible (a dark tile for a
+    white logo)."""
     rules = []
     for sym, url in logos.items():
         if not url:
             continue
         sel = f".st-key-{key_prefix}_{re.sub(r'[^A-Za-z0-9_-]', '', sym)} button"
-        rules.append(f"{sel} {{padding-left:36px !important; background-image:url({url}), linear-gradient(#fff,#fff) !important;"
+        tile = LOGO_DARK_TILE if light and sym in light else "#fff"
+        rules.append(f"{sel} {{padding-left:36px !important; background-image:url({url}), linear-gradient({tile},{tile}) !important;"
                      f"background-size:16px 16px, 22px 22px !important; background-position:12px center, 9px center !important;"
                      f"background-repeat:no-repeat !important;}}")
     return "<style>" + "".join(rules) + "</style>" if rules else ""
 
 
-def logo_tag(url: str | None, name: str, cls: str) -> str:
+LOGO_DARK_TILE = "#0F172A"
+
+
+def is_light_logo(png: bytes) -> bool:
+    """True for a white logo on a transparent background (Coca-Cola's, Disney's and Visa's on the logo service),
+    which disappears on a white tile. A logo drawn on its own white square (Apple's) is not light."""
+    try:
+        from PIL import Image
+        import io
+        im = Image.open(io.BytesIO(png)).convert("RGBA").resize((32, 32))
+        px = list(im.getdata())
+        clear = sum(1 for p in px if p[3] < 40)
+        solid = [p for p in px if p[3] >= 40]
+        if not solid or clear < 0.2 * len(px):
+            return False
+        lum = sum(0.299 * r + 0.587 * g + 0.114 * b for r, g, b, _ in solid) / len(solid)
+        return lum > 215
+    except Exception:
+        return False
+
+
+def logo_tag(url: str | None, name: str, cls: str, light: bool = False) -> str:
     if url:
-        # a background instead of <img>: if the logo fails to load, the tile stays plain white
-        return (f'<div class="{cls}" aria-hidden="true" style="background:#fff url(\'{e(url)}\') center/contain '
-                f'no-repeat; background-origin:content-box"></div>')
+        # a background instead of <img>: if the logo fails to load, the tile stays plain; white logos get a dark tile
+        bg = LOGO_DARK_TILE if light else "#fff"
+        return (f'<div class="{cls}{" dark" if light else ""}" aria-hidden="true" style="background:{bg} url(\'{e(url)}\') '
+                f'center/contain no-repeat; background-origin:content-box"></div>')
     initial = re.sub(r"^the\s+", "", (name or "?").strip(), flags=re.I)[:1].upper()
     return f'<div class="{cls}" aria-hidden="true">{e(initial)}</div>'
 
@@ -497,8 +521,8 @@ def sparkline(values: list[float], uid: str) -> str:
             f'<polyline points="{line}" fill="none" stroke="{color}" stroke-width="1.8" vector-effect="non-scaling-stroke"/></svg>')
 
 
-def stock_card(sym: str, name: str, logo: str | None, quote: dict | None) -> str:
-    top = (f'<div class="sc-top">{logo_tag(logo, name, "logo")}<div style="min-width:0">'
+def stock_card(sym: str, name: str, logo: str | None, quote: dict | None, light: bool = False) -> str:
+    top = (f'<div class="sc-top">{logo_tag(logo, name, "logo", light)}<div style="min-width:0">'
            f'<div class="sc-tick">{e(sym)}</div><div class="sc-name">{e(name)}</div></div></div>')
     if not quote:
         return top + '<div class="sc-row"><div class="note">Price unavailable right now</div></div>'
@@ -524,7 +548,7 @@ def leaderboard_table(items: list[dict]) -> str:
                 else "Weak")
         rows.append(
             f'<tr><td class="rk">{it["rank"]}</td>'
-            f'<td><div class="lb-co">{logo_tag(it["logo"], it["name"], "logo")}<div style="min-width:0">'
+            f'<td><div class="lb-co">{logo_tag(it["logo"], it["name"], "logo", it.get("light", False))}<div style="min-width:0">'
             f'<a href="{e(it["link"])}" target="_top">{e(it["ticker"])}</a> '
             f'<span class="sub">{e(it["name"])} · {e(it["group"])}</span></div></div></td>'
             f'<td><div class="lb-sc"><b>{it["score"]:.1f}</b><span class="lb-bar" aria-hidden="true">'
@@ -681,7 +705,7 @@ def ttm_card(title: str, items: list[tuple[str, str]], note: str | None = None, 
 
 def company_header(company: str, ticker: str, tags: list[str], source: str, logo: str | None,
                    price: str | None, change: float | None, sub: str | None,
-                   status: str | None = None, live: bool = False) -> str:
+                   status: str | None = None, live: bool = False, logo_light: bool = False) -> str:
     chips = "".join(f'<span class="tag">{e(t)}</span>' for t in tags if t)
     right = ""
     if price:
@@ -693,7 +717,7 @@ def company_header(company: str, ticker: str, tags: list[str], source: str, logo
                  + (f'<div class="co-sub">{e(sub)}</div>' if sub else "")
                  + (live_badge(live, status) if status else "") + "</div>")
     return (
-        f'<div class="cohead"><div class="co-left">{logo_tag(logo, company, "co-logo")}<div style="min-width:0">'
+        f'<div class="cohead"><div class="co-left">{logo_tag(logo, company, "co-logo", logo_light)}<div style="min-width:0">'
         f'<div class="coname" role="heading" aria-level="2">{e(company)}</div>'
         f'<div class="cometa"><span class="tag tick">{e(ticker)}</span>{chips}'
         f'<span class="tag">Source: {e(source)}</span></div></div></div>{right}</div>'
@@ -787,6 +811,7 @@ SEARCH_CSS = """
 .tk-lg {width: 34px; height: 34px; border-radius: 8px; border: 1px solid #E3E8EF; background: #fff; display: grid;
   place-items: center; flex: none; overflow: hidden; font-weight: 800; color: #334155; font-size: .86rem;}
 .tk-lg img {width: 26px; height: 26px; object-fit: contain;}
+.tk-lg.dark, .tk-logo.dark {background: #0F172A; border-color: #0F172A;}
 .tk-t {font-weight: 800; min-width: 58px; font-size: .92rem; letter-spacing: .01em;}
 .tk-t mark, .tk-n mark {background: none; color: #0E66F0;}
 .tk-n {color: #5B6B7F; font-size: .9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0;}
@@ -850,9 +875,34 @@ export default function (component) {
     return span;
   }
 
+  // White logos on transparent backgrounds (Coca-Cola, Disney, Visa) vanish on a white tile: check each one once
+  // in a small canvas and give it a dark tile instead.
+  const LIGHT = new Map();
+  function markLight(img, el, t) {
+    const apply = (v) => el.classList.toggle('dark', !!v);
+    if (LIGHT.has(t)) { apply(LIGHT.get(t)); return; }
+    img.addEventListener('load', () => {
+      let v = false;
+      try {
+        const c = document.createElement('canvas'); c.width = c.height = 32;
+        const x = c.getContext('2d'); x.drawImage(img, 0, 0, 32, 32);
+        const d = x.getImageData(0, 0, 32, 32).data;
+        let clear = 0, n = 0, lum = 0;
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i + 3] < 40) { clear++; continue; }
+          n++; lum += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        }
+        v = n > 0 && clear >= 0.2 * (d.length / 4) && lum / n > 215;
+      } catch (e) { v = false; }
+      LIGHT.set(t, v);
+      if (img.dataset.t === t) apply(v);
+    }, { once: true });
+  }
+
   function logoTile(t, n) {
     const tile = document.createElement('span'); tile.className = 'tk-lg';
-    const img = document.createElement('img'); img.alt = ''; img.loading = 'lazy'; img.src = LOGO(t);
+    const img = document.createElement('img'); img.alt = ''; img.loading = 'lazy'; img.crossOrigin = 'anonymous';
+    img.dataset.t = t; markLight(img, tile, t); img.src = LOGO(t);
     img.onerror = () => { tile.textContent = (n || t).replace(/^the\\s+/i, '').charAt(0).toUpperCase(); };
     tile.appendChild(img);
     return tile;
@@ -898,6 +948,7 @@ export default function (component) {
     const t = input.value.trim().toUpperCase();
     if (t && bySymbol.has(t)) {
       logo.onerror = () => { logo.hidden = true; ico.hidden = false; };
+      logo.crossOrigin = 'anonymous'; logo.dataset.t = t; logo.classList.remove('dark'); markLight(logo, logo, t);
       logo.src = LOGO(t); logo.hidden = false; ico.hidden = true;
     } else { logo.hidden = true; ico.hidden = false; }
   }
