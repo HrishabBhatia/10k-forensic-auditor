@@ -211,6 +211,7 @@ def build_financials(income: pd.DataFrame, balance: pd.DataFrame, cashflow: pd.D
 
 DISC_OPS_SHARE = 0.2   # discontinued operations moving profit by more than 20% switch that year to continuing profit
 WC_PAIR_SHARE = 0.25   # a working-capital line offset by non-cash add-backs worth over 25% of profit
+DA_PAIR_SHARE = 0.25   # payments hidden among "other" operating adjustments, offsetting D&A, worth over 25% of profit
 
 
 def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFrame:
@@ -259,6 +260,20 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
     structural = len(recent) >= 2 and recent.sum() >= max(2, len(recent) - 1)
     m["wc_netted"] = off.where(material & known, 0.0) if structural else 0.0
 
+    # The mirror image sits beside D&A. Netflix pays for its shows upfront, inside operating cash flow among the
+    # "other" adjustments, and amortises them over a few years; Yahoo files that amortisation under D&A. Owner
+    # earnings added the amortisation back but never saw the payments, which once put Netflix at 2.96x net income
+    # while its free cash flow was below its profit. When a large negative adjustment sits beside a large D&A in
+    # most years, the two are netted (up to the D&A amount), so the payments count the way CapEx does.
+    da0 = m["da"].fillna(0)
+    off_da = pd.Series(np.where((other < 0) & (da0 > 0), np.maximum(other, -da0), 0.0), index=m.index)
+    material_da = ((off_da.abs() > DA_PAIR_SHARE * m["net_income"].abs()) & (off_da.abs() > 0.5 * da0)
+                   & (m["net_income"] > 0) & (m["ocf"] > 0))
+    known_da = other.notna() & m["da"].notna()
+    recent_da = material_da[known_da].tail(4)
+    structural_da = len(recent_da) >= 2 and recent_da.sum() >= max(2, len(recent_da) - 1)
+    m["da_netted"] = off_da.where(material_da & known_da, 0.0) if structural_da else 0.0
+
     # Greenwald: growth CapEx = (avg net PP&E / sales) x increase in sales.
     # Maintenance CapEx = total CapEx - growth CapEx, kept between 0 and total.
     ppe_to_sales = (m["ppe"] / m["revenue"]).mean() if m["ppe"].notna().any() else np.nan
@@ -276,7 +291,9 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
     m.loc[m["buybacks"].isna() & m["issuance"].isna(), "net_buybacks"] = np.nan
     m["share_change"] = m["shares"].pct_change(fill_method=None) if "shares" in m.columns else np.nan
     m["wc_investment"] = -m["change_wc"] - m["wc_netted"]
-    base = m["net_income"] + m["da"].fillna(0) + m["impairment"] - m["wc_investment"]  # missing WC -> missing OE
+    m["da_owner"] = m["da"] + m["da_netted"]  # the D&A owner earnings add back, after any netting above
+    m["da_netted_paid"] = -m["da_netted"]     # shown as a deduction in the bridge, only when it applies
+    base = m["net_income"] + m["da_owner"].fillna(0) + m["impairment"] - m["wc_investment"]  # missing WC -> missing OE
     m["owner_earnings_total"] = base - m["capex"].fillna(0)
     m["owner_earnings_maint"] = base - m["maint_capex"].fillna(0)
     m["owner_earnings"] = m["owner_earnings_maint"] if capex_basis == "maintenance" else m["owner_earnings_total"]
@@ -303,6 +320,7 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
     m.attrs["capex_basis"] = capex_basis
     m.attrs["disc_ops"] = disc
     m.attrs["wc_netted"] = bool(structural)
+    m.attrs["da_netted"] = bool(structural_da)
     m.attrs["has_ppe"] = bool(m["ppe"].notna().any())
     return m
 
@@ -724,6 +742,7 @@ TABLE_ROWS = [
     ("Revenue", "revenue", "money"),
     ("Net income (GAAP)", "net_income", "money"),
     ("+ Depreciation & amortization", "da", "money"),
+    ("− Upfront payments netted against D&A", "da_netted_paid", "money"),
     ("+ Write-downs (impairments)", "impairment", "money"),
     ("− Capital expenditure (used)", "capex_used", "money"),
     ("− Increase in working capital", "wc_investment", "money"),
@@ -759,7 +778,16 @@ def _fmt(kind: str, v, cur: str) -> str:
     }[kind]()
 
 
+OPTIONAL_ROWS = {"da_netted_paid"}  # rows shown only for the companies they apply to
+
+
+def _rows_for(m: pd.DataFrame, rows) -> list:
+    return [r for r in rows if r[1] not in OPTIONAL_ROWS
+            or (r[1] in m.columns and bool((m[r[1]].fillna(0).abs() > 0).any()))]
+
+
 def metrics_table(m: pd.DataFrame, cur: str = "$", rows=TABLE_ROWS) -> pd.DataFrame:
+    rows = _rows_for(m, rows)
     labels = fy_labels(m)
     data = {lab: [_fmt(kind, m.iloc[i][col], cur) for _, col, kind in rows] for i, lab in enumerate(labels)}
     return pd.DataFrame(data, index=[r[0] for r in rows])
@@ -768,6 +796,7 @@ def metrics_table(m: pd.DataFrame, cur: str = "$", rows=TABLE_ROWS) -> pd.DataFr
 def metrics_csv(m: pd.DataFrame, currency: str = "USD", rows=TABLE_ROWS) -> str:
     """The yearly numbers as plain values for Excel or Google Sheets: money in full units, ratios as decimals."""
     unit = {"money": f" ({currency})", "x": " (x)", "pct": " (fraction)", "spct": " (fraction)", "days": " (days)"}
+    rows = _rows_for(m, rows)
     labels = fy_labels(m)
     df = pd.DataFrame({lab: [m.iloc[i][col] if col in m.columns else np.nan for _, col, _ in rows]
                        for i, lab in enumerate(labels)},
@@ -2018,7 +2047,11 @@ SCORE_PARTS = [  # key, label, points
     ("altman", "Altman Z-Score: distress risk (2.99+ is best, 1.81 or lower scores nothing)", 1.0),
     ("piotroski", "Piotroski F-Score: business getting stronger (points out of 9)", 1.0),
 ]
-SCORE_CAP = {"red": 4.9, "amber": 7.9}  # a score never contradicts the verdict
+# A score never contradicts the verdict: a red verdict keeps it under 4.9 and an amber one under 7.9. Rather than
+# a hard cap (which tied 22 of 50 big companies at 7.9), points above 3 (red) or 6 (amber) count for less, so
+# companies with the same verdict still rank against each other.
+SCORE_CAP = {"red": (3.0, 4.9), "amber": (6.0, 7.9)}
+SCORE_VERSION = "2026-12-28b"  # bump when owner earnings or the score change, so cached leaderboards are redone
 
 
 def _lin(x: float, worst: float, best: float) -> float:
@@ -2057,10 +2090,12 @@ def quality_score(m: pd.DataFrame, flags: list[Flag], beneish: dict | None = Non
     parts = [{"key": k, "label": lab, "max": round(w * scale, 2), "points": round(got[k] * w * scale, 2)}
              for k, lab, w in SCORE_PARTS if k in got]
     raw = sum(p["points"] for p in parts)
-    cap = SCORE_CAP.get(level or "", 10.0)
-    score = round(min(raw, cap), 1)
+    lo, cap = SCORE_CAP.get(level or "", (10.0, 10.0))
+    score = raw if raw <= lo else lo + (raw - lo) * (cap - lo) / (10.0 - lo)
+    score = round(min(score, cap), 1)
     band = ("Strong" if score >= 8 else "Solid" if score >= 6 else "Mixed" if score >= 4 else "Weak")
-    return {"score": score, "raw": round(raw, 1), "capped": raw > cap + 0.05, "band": band, "parts": parts,
+    return {"score": score, "raw": round(raw, 1), "capped": round(raw, 1) > score + 0.05, "band": band,
+            "parts": parts, "cap": cap, "soft_from": lo,
             "missing": [lab for k, lab, _ in SCORE_PARTS if k not in got]}
 
 

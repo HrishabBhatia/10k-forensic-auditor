@@ -606,8 +606,10 @@ def resolve_currency(t: str, mk: dict, ua: str, revenue: pd.Series | None = None
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple) -> dict:
-    """The headline numbers for one company, run through the same pipeline as the main report."""
+def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple,
+                 version: str = fx.SCORE_VERSION) -> dict:
+    """The headline numbers for one company, run through the same pipeline as the main report (the score model's
+    version is part of the cache key, so a model change rescores everyone)."""
     try:
         d = load_financials(t, src, ua, fx.SEC_FACTS_VERSION)
         mk = load_market(t)
@@ -670,7 +672,7 @@ def _lb_run(ua: str):
     n = len(LEADERBOARD)
 
     def one(t: str) -> dict:
-        args = (t, "Auto", ua, 4, "total", DEFAULT_TH)
+        args = (t, "Auto", ua, 4, "total", DEFAULT_TH, fx.SCORE_VERSION)
         try:
             r = peer_summary(*args)
             if r.get("error"):  # usually Yahoo rate-limiting a burst: one more try after a pause
@@ -692,8 +694,8 @@ def _lb_run(ua: str):
         good = sum(not r.get("error") for r in rows)
         with s["lock"]:
             had = sum(not r.get("error") for r in s["rows"]) if s["rows"] else -1
-            if good >= had or good >= 0.8 * n:
-                s["rows"], s["scored"] = rows, time.time()
+            if good >= had or good >= 0.8 * n or s.get("version") != fx.SCORE_VERSION:
+                s["rows"], s["scored"], s["version"] = rows, time.time(), fx.SCORE_VERSION
             # a run that lost many companies (Yahoo blocking a burst) is retried in 15 minutes, not 6 hours
             s["at"] = time.time() if good >= 0.8 * n else time.time() - LB_TTL + 900
     finally:
@@ -705,10 +707,12 @@ def leaderboard(ua: str) -> tuple[list | None, float, bool, int]:
     Starts a background run when the rows are missing or older than LB_TTL."""
     s = _lb_state()
     with s["lock"]:
-        if (s["rows"] is None or time.time() - s["at"] > LB_TTL) and not s["running"]:
+        stale = (s["rows"] is None or time.time() - s["at"] > LB_TTL or s.get("version") != fx.SCORE_VERSION)
+        if stale and not s["running"]:
             s["running"], s["done"] = True, 0
             _pool().submit(_lb_run, ua)
-        return s["rows"], s["scored"], s["running"], s["done"]
+        current = s.get("version") == fx.SCORE_VERSION  # never show rows scored by an older model
+        return (s["rows"] if current else None), s["scored"], s["running"], s["done"]
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -1351,6 +1355,14 @@ if m.attrs.get("wc_netted") and (m["wc_netted"].abs() > 0).any():
                  "usually money paid upfront and expensed later (Visa's client incentives work this way). Counting "
                  "the payment but not the add-back would understate owner earnings, so the matching amounts are "
                  "netted in the '− Increase in working capital' row.")
+if m.attrs.get("da_netted") and (m["da_netted"].abs() > 0).any():
+    _dn = -m.loc[m["da_netted"].abs() > 0, "da_netted"]
+    notes.append(f"Upfront payments netted against D&A: every year {company}'s cash-flow statement subtracts a large "
+                 f"amount among its other operating adjustments (about {fx.fmt_money(_dn.mean(), cur)} a year) beside "
+                 "a D&A figure of similar size. That's the pattern of costs paid upfront and amortised later (Netflix "
+                 "pays for its shows this way), so adding the amortisation back without the payments would overstate "
+                 "owner earnings. The payments are deducted, up to the D&A amount, in the '− Upfront payments netted "
+                 "against D&A' row.")
 if val and price_ccy != currency:
     notes.append(f"Market cap converted from {price_ccy} to {currency} at today's exchange rate so it lines up with "
                  "the financial statements.")
@@ -1566,6 +1578,9 @@ with tab_a:
         if last["impairment"]:
             steps.insert(2, last["impairment"])
             names.insert(2, "+ Write-<br>downs")
+        if last.get("da_netted_paid", 0) and last["da_netted_paid"] == last["da_netted_paid"]:
+            steps.insert(2, -last["da_netted_paid"])
+            names.insert(2, "− Upfront<br>payments")
         steps = [0 if v != v else v for v in steps]
         wf = go.Figure(go.Waterfall(
             x=names + ["Owner<br>earnings"],
@@ -1583,8 +1598,8 @@ with tab_a:
 
     _imp_shown = bool((m["impairment"].abs() > 0).any())
     a_rows = [r for r in fx.TABLE_ROWS if r[1] in
-              ("net_income", "da", "capex_used", "wc_investment", "owner_earnings", "ocf", "fcf", "sbc",
-               "fcf_after_sbc", "oe_to_ni") or (r[1] == "impairment" and _imp_shown)]
+              ("net_income", "da", "da_netted_paid", "capex_used", "wc_investment", "owner_earnings", "ocf", "fcf",
+               "sbc", "fcf_after_sbc", "oe_to_ni") or (r[1] == "impairment" and _imp_shown)]
     st.dataframe(fx.metrics_table(m, cur, a_rows), width="stretch")
     show("<div class='note'>Stock-based compensation is already deducted in net income, so owner earnings account for "
          "it. Operating cash flow adds it back, which is why 'FCF after stock comp' is the fairer cash figure for tech "
@@ -1684,14 +1699,15 @@ with tab_s:
             _sn += (" Not measurable here: " + "; ".join(x.split(":")[0].split(" (")[0] for x in qscore["missing"])
                     + ", so the other parts are scaled up to keep the total out of 10.")
         if qscore["capped"]:
-            _sn += (f" The parts add up to {qscore['raw']:.1f}, but a score can't contradict the verdict, so it's "
-                    f"capped at {qscore['score']:.1f}.")
+            _sn += (f" The parts add up to {qscore['raw']:.1f}, but a score can't contradict the verdict: with this "
+                    f"verdict, points above {qscore['soft_from']:.0f} count for less so it stays under "
+                    f"{qscore['cap']:.1f}, which gives {qscore['score']:.1f}.")
         _lost = max(qscore["parts"], key=lambda p_: p_["max"] - p_["points"])
         if _lost["max"] - _lost["points"] >= 0.5:
             _sn += (f" Most points lost on: {_lost['label'].split(' (')[0].split(':')[0]} "
                     f"({_lost['points']:.1f} of {_lost['max']:.1f}).")
         # Its place on the home-page leaderboard, when it's one of the 50 and this report uses the same settings
-        _lbr = _lb_state()["rows"]
+        _lbr = _lb_state()["rows"] if _lb_state().get("version") == fx.SCORE_VERSION else None
         if (_lbr and ticker in {t for t, _, _ in LEADERBOARD} and cfg["src_key"] == "Auto" and years == 4
                 and capex_basis == "total" and tuple(sorted(thresholds.items())) == DEFAULT_TH):
             _scored = [r["score"] for r in _lbr if not r.get("error") and r.get("score") is not None]
@@ -1859,9 +1875,9 @@ def compare_panel():
         help=sugg_help)
     picked = [clean_ticker(p) for p in picked if clean_ticker(p) and clean_ticker(p) != ticker][:4]
     th = tuple(sorted(thresholds.items()))
-    rows = [peer_summary(ticker, cfg["src_key"], sec_ua, years, capex_basis, th)]
+    rows = [peer_summary(ticker, cfg["src_key"], sec_ua, years, capex_basis, th, fx.SCORE_VERSION)]
     with st.spinner("Auditing the rivals…"):
-        futs = [_bg(peer_summary, p, cfg["src_key"], sec_ua, years, capex_basis, th) for p in picked]
+        futs = [_bg(peer_summary, p, cfg["src_key"], sec_ua, years, capex_basis, th, fx.SCORE_VERSION) for p in picked]
         for p, f in zip(picked, futs):
             r = f.result()
             rows.append(r if isinstance(r, dict) else {"ticker": p, "error": str(r)[:160]})

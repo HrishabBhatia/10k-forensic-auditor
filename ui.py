@@ -629,7 +629,8 @@ def methodology() -> str:
             'The Beneish, Altman and Piotroski scores and the SEC filing record sit alongside as a second opinion. '
             '<b>The score out of 10</b> is built the same way for every company: cash backing 3 points, red-flag '
             'checks 2.5, accruals 1.5, and Beneish, Altman and Piotroski 1 each (a part that can\'t be measured is '
-            'left out and the rest scaled up); it never contradicts the verdict, so "concerns" caps it at 4.9. '
+            'left out and the rest scaled up). It never contradicts the verdict: with "concerns" it stays under 4.9, '
+            'with a warning under 7.9, and points above 3 (or 6) count for less, so companies still rank. '
             f'Thresholds are adjustable under Settings. Full write-up in the '
             f'<a href="{GITHUB_URL}#readme" target="_blank" rel="noopener">README</a>.</p>')
 
