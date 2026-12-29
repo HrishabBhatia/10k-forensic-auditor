@@ -57,14 +57,22 @@ def _rounded(d: ImageDraw.ImageDraw, box, r, fill):
     d.rounded_rectangle([v * S for v in box], radius=r * S, fill=fill)
 
 
+STORY_H = 1920  # 9:16, a full-screen Instagram story
+
+
 def render(company: str, ticker: str, subtitle: str, score: float, band: str, head: str, level: str,
            stats: list[tuple[str, str]], rank_line: str | None, asof: str, logo_png: bytes | None = None,
-           logo_light: bool = False, site: str = "10k-forensic-auditor.streamlit.app") -> bytes:
-    img = Image.new("RGB", (W * S, H * S), NAVY_TOP)
+           logo_light: bool = False, site: str = "10k-forensic-auditor.streamlit.app", story: bool = False) -> bytes:
+    """The card as a PNG: 1080 x 1350 (a post, 4:5) or, with story=True, 1080 x 1920 (a full-screen story, 9:16)
+    with the same card centred and a line inviting people to check a company of their own."""
+    full_h = STORY_H if story else H
+    base = Image.new("RGB", (W * S, full_h * S), NAVY_TOP)
+    bd = ImageDraw.Draw(base)
+    for y in range(full_h * S):  # vertical gradient over the whole picture
+        t = y / (full_h * S)
+        bd.line([(0, y), (W * S, y)], fill=tuple(round(a + (b - a) * t) for a, b in zip(NAVY_TOP, NAVY_BOTTOM)))
+    img = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))  # the card's content, drawn on a clear layer
     d = ImageDraw.Draw(img)
-    for y in range(H * S):  # vertical gradient
-        t = y / (H * S)
-        d.line([(0, y), (W * S, y)], fill=tuple(round(a + (b - a) * t) for a, b in zip(NAVY_TOP, NAVY_BOTTOM)))
 
     pad = 84
     # brand line
@@ -143,7 +151,15 @@ def render(company: str, ticker: str, subtitle: str, score: float, band: str, he
     d.text((pad * S, 1278 * S), f"Free · SEC EDGAR and Yahoo Finance data · {asof} · Research, not investment advice",
            font=_font("Regular", 21), fill=MUTED)
 
-    out = img.resize((W, H), Image.LANCZOS)
+    oy = (full_h - H) // 2 - (40 if story else 0)
+    base.paste(img, (0, oy * S), img)
+    if story:
+        bd = ImageDraw.Draw(base)
+        bd.text((W / 2 * S, 150 * S), "Is the profit real cash?", font=_font("ExtraBold", 54), fill=WHITE, anchor="mm")
+        bd.text((W / 2 * S, 1730 * S), "Check any US-listed company, free", font=_font("SemiBold", 36), fill=SOFT,
+                anchor="mm")
+        bd.text((W / 2 * S, 1790 * S), site, font=_font("ExtraBold", 40), fill=WHITE, anchor="mm")
+    out = base.resize((W, full_h), Image.LANCZOS)
     buf = io.BytesIO()
     out.save(buf, "PNG", optimize=True)
     return buf.getvalue()

@@ -424,10 +424,10 @@ def logo_light(ticker: str) -> bool:
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=300)
 def score_card_png(company: str, ticker: str, subtitle: str, score: float, band: str, head: str, level: str,
-                   stats: tuple, rank_line: str | None, asof: str) -> bytes:
-    """The shareable 1080 x 1350 score card (see sharecard.py)."""
+                   stats: tuple, rank_line: str | None, asof: str, story: bool = False) -> bytes:
+    """The shareable score card (see sharecard.py): 1080 x 1350 for a post, 1080 x 1920 for a story."""
     return sharecard.render(company, ticker, subtitle, score, band, head, level, list(stats), rank_line, asof,
-                            logo_png(ticker), logo_light(ticker))
+                            logo_png(ticker), logo_light(ticker), story=story)
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -1831,7 +1831,7 @@ def _pill(zone: str, text: str) -> str:
 
 
 _mark("red flags tab")
-card_png = None  # the shareable score card, made in the Scores tab and offered again under Export
+card_png = story_png = None  # the shareable score cards, made in the Scores tab and offered again under Export
 with tab_s:
     show("<div class='lead-in'>Three scoring models from academic research that sites like GuruFocus, "
          "Stockopedia and Stock Rover show side by side, plus the company's filing record with the SEC. Each is a "
@@ -1883,23 +1883,35 @@ with tab_s:
             _third = ((fx.fmt_pct(val["oe_yield"]), "owner-earnings yield") if val and pd.notna(val.get("oe_yield"))
                       else (f"{fscore['score']} / {fscore['out_of']}", "Piotroski F-Score") if fscore
                       else (f"{len(m)} years", "of annual reports checked"))
-            card_png = score_card_png(
-                company, ticker, f"{ticker} · {industry or sector or 'US-listed'} · {fy[0]}–{fy[-1]}",
-                float(qscore["score"]), qscore["band"], v_head, v_level,
-                (_cash, (f"{n_red} / {n_amber}", "red / amber flags"), _third), _rank_line,
-                f"{pd.Timestamp.now(tz='UTC'):%-d %b %Y}")
+            _card_args = (company, ticker, f"{ticker} · {industry or sector or 'US-listed'} · {fy[0]}–{fy[-1]}",
+                          float(qscore["score"]), qscore["band"], v_head, v_level,
+                          (_cash, (f"{n_red} / {n_amber}", "red / amber flags"), _third), _rank_line,
+                          f"{pd.Timestamp.now(tz='UTC'):%-d %b %Y}")
+            card_png = score_card_png(*_card_args)
+            story_png = score_card_png(*_card_args, story=True)
         except Exception:
-            card_png = None
+            card_png = story_png = None
         if card_png:
             c_img, c_txt = st.columns([0.85, 2], vertical_alignment="center")
             with c_img:
                 st.image(card_png, width=260)
             with c_txt:
                 st.markdown("**Share this score**")
-                show("<div class='note'>A ready-to-post picture of this result (1080 × 1350, fits an Instagram post or "
-                     "story and LinkedIn), with the same numbers as the report and the date it was made.</div>")
-                st.download_button("Download score card (.png)", card_png, file_name=f"{ticker}_score_card.png",
-                                   mime="image/png", icon=":material/image:", key="card_dl_scores")
+                show("<div class='note'>Ready-to-post pictures of this result, with the same numbers as the report and "
+                     "the date they were made: one for a post (4:5, Instagram and LinkedIn) and one that fills a "
+                     "story (9:16).</div>")
+                b1, b2 = st.columns(2)
+                with b1:
+                    st.download_button("For a post (4:5)", card_png, file_name=f"{ticker}_score_card.png",
+                                       mime="image/png", icon=":material/image:", key="card_dl_scores",
+                                       width="stretch")
+                with b2:
+                    if story_png:
+                        st.download_button("For a story (9:16)", story_png, file_name=f"{ticker}_score_story.png",
+                                           mime="image/png", icon=":material/smartphone:", key="story_dl_scores",
+                                           width="stretch")
+                st.caption("Or share the link to this report (copy button on the right):")
+                st.code(f"{APP_URL}/?ticker={ticker}", language=None)
 
     st.markdown("#### Beneish M-Score: was profit dressed up?")
     if mscore:
@@ -2244,6 +2256,9 @@ with tab_d:
         if card_png:
             st.download_button("Score card (.png)", card_png, file_name=f"{ticker}_score_card.png", mime="image/png",
                                icon=":material/image:", key="card_dl_export")
+        if story_png:
+            st.download_button("Story card (.png)", story_png, file_name=f"{ticker}_score_story.png",
+                               mime="image/png", icon=":material/smartphone:", key="story_dl_export")
     if not memo_state:
         show(f"<div class='note'>Run the {form_hint} analysis first if you want the filing review in the export.</div>")
     with st.container(border=True, key="report"):
