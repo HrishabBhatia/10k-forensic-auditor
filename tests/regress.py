@@ -259,6 +259,12 @@ _hc = text(at)
 ok(not at.exception and _hc.count('class="rk"') == 8 and "Eli Lilly · Healthcare" in _hc and "Apple · Tech" not in _hc,
    "the sector pills filter the leaderboard")
 at.button_group(key="lb_group").set_value("All").run()
+at.selectbox(key="lb_sort").set_value("Fewest red flags").run()
+_sorted = text(at)
+_fl = [tuple(map(int, x)) for x in re.findall(r'<td class="num">(\d+) / (\d+)</td>', _sorted)]
+ok(not at.exception and _sorted.count('class="rk"') == 50 and _fl == sorted(_fl)
+   and "The rank is always the score rank" in _sorted, "the leaderboard sorts by fewest red flags")
+at.selectbox(key="lb_sort").set_value("Score").run()
 at.button_group(key="lb_view").set_value("Map").run()
 _mp = text(at)
 _charts = at.get("plotly_chart")
