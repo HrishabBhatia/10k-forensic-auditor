@@ -62,15 +62,11 @@ STORY_H = 1920  # 9:16, a full-screen Instagram story
 
 def render(company: str, ticker: str, subtitle: str, score: float, band: str, head: str, level: str,
            stats: list[tuple[str, str]], rank_line: str | None, asof: str, logo_png: bytes | None = None,
-           logo_light: bool = False, site: str = "10k-forensic-auditor.streamlit.app", story: bool = False) -> bytes:
+           logo_light: bool = False, site: str = "10k-forensic-auditor.streamlit.app", story: bool = False,
+           both: bool = False):
     """The card as a PNG: 1080 x 1350 (a post, 4:5) or, with story=True, 1080 x 1920 (a full-screen story, 9:16)
-    with the same card centred and a line inviting people to check a company of their own."""
-    full_h = STORY_H if story else H
-    base = Image.new("RGB", (W * S, full_h * S), NAVY_TOP)
-    bd = ImageDraw.Draw(base)
-    for y in range(full_h * S):  # vertical gradient over the whole picture
-        t = y / (full_h * S)
-        bd.line([(0, y), (W * S, y)], fill=tuple(round(a + (b - a) * t) for a, b in zip(NAVY_TOP, NAVY_BOTTOM)))
+    with the same card centred and a line inviting people to check a company of their own. both=True returns
+    (post, story) from a single drawing of the card."""
     img = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))  # the card's content, drawn on a clear layer
     d = ImageDraw.Draw(img)
 
@@ -151,8 +147,29 @@ def render(company: str, ticker: str, subtitle: str, score: float, band: str, he
     d.text((pad * S, 1278 * S), f"Free · SEC EDGAR and Yahoo Finance data · {asof} · Research, not investment advice",
            font=_font("Regular", 21), fill=MUTED)
 
+    pngs = [_compose(img, False, site)]
+    if story or both:
+        pngs.append(_compose(img, True, site))
+    if both:
+        return pngs[0], pngs[1]
+    return pngs[-1] if story else pngs[0]
+
+
+def _gradient(full_h: int) -> Image.Image:
+    """The navy background, top to bottom, built as one strip and stretched (much faster than a line per row)."""
+    strip = Image.new("RGB", (1, full_h * S))
+    px = strip.load()
+    for y in range(full_h * S):
+        t = y / (full_h * S)
+        px[0, y] = tuple(round(a + (b - a) * t) for a, b in zip(NAVY_TOP, NAVY_BOTTOM))
+    return strip.resize((W * S, full_h * S), Image.NEAREST)
+
+
+def _compose(layer: Image.Image, story: bool, site: str) -> bytes:
+    full_h = STORY_H if story else H
+    base = _gradient(full_h)
     oy = (full_h - H) // 2 - (40 if story else 0)
-    base.paste(img, (0, oy * S), img)
+    base.paste(layer, (0, oy * S), layer)
     if story:
         bd = ImageDraw.Draw(base)
         bd.text((W / 2 * S, 150 * S), "Is the profit real cash?", font=_font("ExtraBold", 54), fill=WHITE, anchor="mm")
@@ -161,5 +178,5 @@ def render(company: str, ticker: str, subtitle: str, score: float, band: str, he
         bd.text((W / 2 * S, 1790 * S), site, font=_font("ExtraBold", 40), fill=WHITE, anchor="mm")
     out = base.resize((W, full_h), Image.LANCZOS)
     buf = io.BytesIO()
-    out.save(buf, "PNG", optimize=True)
+    out.save(buf, "PNG", compress_level=6)  # optimize=True made files ~10% smaller but took longer than the drawing
     return buf.getvalue()

@@ -423,11 +423,11 @@ def logo_light(ticker: str) -> bool:
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=300)
-def score_card_png(company: str, ticker: str, subtitle: str, score: float, band: str, head: str, level: str,
-                   stats: tuple, rank_line: str | None, asof: str, story: bool = False) -> bytes:
-    """The shareable score card (see sharecard.py): 1080 x 1350 for a post, 1080 x 1920 for a story."""
+def score_cards(company: str, ticker: str, subtitle: str, score: float, band: str, head: str, level: str,
+                stats: tuple, rank_line: str | None, asof: str) -> tuple[bytes, bytes]:
+    """The shareable score cards (see sharecard.py), drawn once: (1080 x 1350 post, 1080 x 1920 story)."""
     return sharecard.render(company, ticker, subtitle, score, band, head, level, list(stats), rank_line, asof,
-                            logo_png(ticker), logo_light(ticker), story=story)
+                            logo_png(ticker), logo_light(ticker), both=True)
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -1887,8 +1887,7 @@ with tab_s:
                           float(qscore["score"]), qscore["band"], v_head, v_level,
                           (_cash, (f"{n_red} / {n_amber}", "red / amber flags"), _third), _rank_line,
                           f"{pd.Timestamp.now(tz='UTC'):%-d %b %Y}")
-            card_png = score_card_png(*_card_args)
-            story_png = score_card_png(*_card_args, story=True)
+            card_png, story_png = score_cards(*_card_args)
         except Exception:
             card_png = story_png = None
         if card_png:
