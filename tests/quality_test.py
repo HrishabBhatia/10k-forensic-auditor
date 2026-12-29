@@ -807,6 +807,12 @@ ok(_px[2] > 200 and _px[0] < 100, f"the ring is drawn in the band's colour from 
 _weak = _Image.open(_io.BytesIO(_sc.render("X", "X", "X", 0.0, "Weak", "Earnings-quality concerns", "red",
                                             [("n/a", "a"), ("4 / 2", "b"), ("n/a", "c")], None, "29 Dec 2026")))
 ok(_weak.size == (1080, 1350), "a zero score and missing numbers still draw a card")
+_story = _Image.open(_io.BytesIO(_sc.render("Test Wholesale Corporation", "USCO", "USCO · Discount Stores", 7.4, "Solid",
+                                             "Cash-backed, with warnings", "amber", [("99%", "a"), ("1 / 1", "b"),
+                                             ("2.9%", "c")], None, "30 Dec 2026", story=True)))
+ok(_story.size == (1080, 1920), "the story version is a full-screen 1080 x 1920")
+_sp = _story.convert("RGB").getpixel((540, 1920 // 2 - 40 - 1350 // 2 + 560 - 196 + 15))
+ok(_sp[2] > 200 and _sp[0] < 100, f"the story centres the same card, ring included ({_sp})")
 
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)

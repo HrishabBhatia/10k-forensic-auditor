@@ -289,8 +289,10 @@ ok("on the home page's leaderboard" not in text(at), "companies outside the lead
 at = fresh("COST")
 _dl = [b for b in at.get("download_button")]
 _labels = [getattr(b, "label", None) or b.proto.label for b in _dl]
-ok(not at.exception and "Download score card (.png)" in _labels and "Score card (.png)" in _labels,
-   f"a scored report offers the score card in Scores and Export ({_labels})")
+ok(not at.exception and "For a post (4:5)" in _labels and "For a story (9:16)" in _labels
+   and "Score card (.png)" in _labels and "Story card (.png)" in _labels,
+   f"a scored report offers the post and story cards in Scores and Export ({_labels})")
+ok(any("?ticker=COST" in c.value for c in at.code), "the report's share link is shown with a copy button")
 ok(len(at.get("image")) + len(at.get("imgs")) >= 1, "the score card preview is shown")
 at = fresh("BANK")
 _labels = [getattr(b, "label", None) or b.proto.label for b in at.get("download_button")]
