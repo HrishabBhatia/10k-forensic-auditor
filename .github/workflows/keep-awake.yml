@@ -5,9 +5,9 @@
 # then opens a real report and fails (GitHub emails the owner) if its score cards don't appear. It also opens the
 # home page's popular tickers so their reports are cached for visitors.
 #
-# Scheduled every 20 minutes. GitHub runs scheduled jobs late and skips many when busy: an hourly schedule got
-# through only every 4-8 hours in practice, so it asks often and enough of them land. A twin of this job runs in
-# the trade-risk-lab repo on its own schedule as a backup. The last step re-enables
+# Scheduled every 20 minutes, but GitHub runs scheduled jobs late and skips many when busy (every 4-16 hours in
+# practice), so the steady hourly wake-up now comes from keep-awake-chain.yml. This job is the safety net: it also
+# restarts that chain if it ever stops. Twins run in the trade-risk-lab and HrishabBhatia.github.io repos. The last step re-enables
 # the workflow on every run so GitHub's 60-day inactivity rule never switches it off. Free for public repositories.
 name: Keep apps awake
 
@@ -115,6 +115,20 @@ jobs:
               print("FAILED:", ", ".join(failed))
           sys.exit(1 if failed else 0)  # a failed run makes GitHub email the repo owner
           PYCODE
+
+      - name: Restart the hourly chain if it has stopped
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          open=$(gh run list --repo "${{ github.repository }}" --workflow keep-awake-chain.yml --limit 5 \
+                 --json status --jq '[.[] | select(.status != "completed")] | length' 2>/dev/null || echo error)
+          if [ "$open" = "0" ]; then
+            echo "The chain had stopped: starting it again"
+            gh workflow run keep-awake-chain.yml --repo "${{ github.repository }}" --ref main
+          else
+            echo "Chain runs waiting or running: $open"
+          fi
 
       - name: Keep this schedule from being switched off after 60 quiet days
         if: always()

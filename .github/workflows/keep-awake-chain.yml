@@ -1,0 +1,142 @@
+# Keeps both Streamlit apps awake around the clock without depending on GitHub's scheduler.
+#
+# Streamlit Community Cloud puts an app to sleep after 12 hours without a visitor, and GitHub's free scheduler turned
+# out to run the hourly keep-awake jobs only every 4-16 hours. This workflow runs as a chain instead: each run waits
+# an hour on the "hourly-timer" environment's wait timer (waiting uses no runner and isn't billed), wakes both sites
+# in a headless browser, checks a real report renders, then queues the next run of itself. A workflow_dispatch made
+# with the repository's own token always creates a new run, so the chain keeps going on its own.
+#
+# The scheduled job in keep-awake.yml restarts the chain if it ever stops (for example during a GitHub outage).
+# Free for public repositories.
+name: Keep apps awake (hourly chain)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write              # only to queue the next run
+  contents: read
+
+concurrency:
+  group: keep-awake-chain     # one link of the chain at a time; a second start just waits its turn
+  cancel-in-progress: false
+
+jobs:
+  wait:
+    runs-on: ubuntu-latest
+    environment: hourly-timer # its 60-minute wait timer is the gap between wake-ups
+    steps:
+      - run: echo "An hour since the last wake-up"
+
+  wake:
+    needs: wait
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install a headless browser
+        run: |
+          pip install --quiet playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Wake both apps, check a report renders, warm popular tickers
+        run: |
+          python - <<'PYCODE'
+          import re, sys
+          from playwright.sync_api import sync_playwright
+
+          APPS = ["https://10k-forensic-auditor.streamlit.app/", "https://trade-risk-lab.streamlit.app/"]
+          AUDITOR = "https://10k-forensic-auditor.streamlit.app/~/+/?ticker="
+          CHECK = "KO"                                   # a report that must render, or the job fails (GitHub emails)
+          WARM = ["MSFT", "NVDA", "AMZN", "COST"]        # the home page's popular tickers: cached so visitors' clicks are instant
+          WAKE = re.compile(r"get this app back up", re.I)
+
+
+          def drawn(page, selector):
+              for f in page.frames:
+                  try:
+                      if f.locator(selector).count():
+                          return True
+                  except Exception:
+                      pass
+              return False
+
+
+          def visit(page, url, selector, wait_s, wake=False):
+              page.goto(url, wait_until="domcontentloaded", timeout=120_000)
+              page.wait_for_timeout(5_000)
+              if wake:
+                  for f in page.frames:
+                      btn = f.get_by_role("button", name=WAKE)
+                      if btn.count():
+                          print(f"{url} was asleep: clicking the wake button")
+                          btn.first.click()
+                          break
+              for _ in range(int(wait_s / 3)):
+                  if drawn(page, selector):
+                      return True
+                  page.wait_for_timeout(3_000)
+              return False
+
+
+          failed = []
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page()
+              for url in APPS:
+                  try:
+                      ok = visit(page, url, "[data-testid=stMainBlockContainer], [data-testid=stApp]", 240, wake=True)
+                      if ok:
+                          page.wait_for_timeout(15_000)  # stay connected so the visit counts as traffic
+                      print(f"{url}: {'awake' if ok else 'NOT confirmed awake'}")
+                      if not ok:
+                          failed.append(url)
+                  except Exception as e:
+                      print(f"{url}: error {e}")
+                      failed.append(url)
+              if not failed:
+                  good = False
+                  for attempt in (1, 2):
+                      try:
+                          good = visit(page, AUDITOR + CHECK, "[data-testid=stMetric]", 90)
+                      except Exception as e:
+                          print(f"report check attempt {attempt}: error {e}")
+                      print(f"report check ({CHECK}) attempt {attempt}: {'OK, score cards rendered' if good else 'no score cards'}")
+                      if good:
+                          break
+                  if not good:
+                      failed.append(f"report {CHECK}")
+                  for t in WARM:
+                      try:
+                          print(f"warm {t}: {'cached' if visit(page, AUDITOR + t, '[data-testid=stMetric]', 60) else 'slow (not counted as a failure)'}")
+                      except Exception as e:
+                          print(f"warm {t}: skipped ({e})")
+              browser.close()
+          if failed:
+              print("FAILED:", ", ".join(failed))
+          sys.exit(1 if failed else 0)  # a failed run makes GitHub email the repo owner
+          PYCODE
+
+  next:
+    needs: [wait, wake]
+    if: always()              # keep the chain going even if a wake-up failed
+    runs-on: ubuntu-latest
+    steps:
+      - name: Queue the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # Only if this run really waited on the timer: without it (say the environment was deleted and GitHub
+          # recreated it bare) the chain would loop non-stop, so it stops instead and the scheduled job retries later.
+          started=$(gh run view "$GITHUB_RUN_ID" --repo "$REPO" --json createdAt --jq .createdAt)
+          age=$(( $(date +%s) - $(date -d "$started" +%s) ))
+          if [ "$age" -lt 2700 ]; then
+            echo "This run took only ${age}s, so the hourly wait timer isn't in place: not queuing another run."
+            exit 0
+          fi
+          gh workflow run keep-awake-chain.yml --repo "$REPO" --ref "${{ github.ref_name }}"
+          echo "Next wake-up queued (about an hour from now)"
