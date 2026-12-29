@@ -115,6 +115,17 @@ LEADERBOARD = [
     ("LMT", "Lockheed Martin", "Industrials & energy"), ("RTX", "RTX", "Industrials & energy"),
     ("XOM", "Exxon Mobil", "Industrials & energy"), ("CVX", "Chevron", "Industrials & energy"),
 ]
+def _desc(v) -> float:
+    """Sort key for 'biggest first' with missing values last."""
+    return -v if v is not None and pd.notna(v) else float("inf")
+
+
+LB_SORTS = {
+    "Score": lambda r: (-r["score"], _desc(r.get("oe_ni"))),
+    "Cash backing": lambda r: (_desc(r.get("oe_ni")), -r["score"]),
+    "Owner-earnings yield": lambda r: (_desc(r.get("oe_yield")), -r["score"]),
+    "Fewest red flags": lambda r: (r.get("red", 0), r.get("amber", 0), -r["score"]),
+}
 LB_TTL = 6 * 3600  # rescored every six hours (statements change a few times a year; Altman moves with the price)
 # The Settings defaults, built the way settings_panel builds them, so the leaderboard and Compare share cache entries
 DEFAULT_TH = tuple(sorted(dict(accrual_limit=5 / 100, bloat_margin=5 / 100, capex_limit=80 / 100,
@@ -734,6 +745,21 @@ def _lb_run(ua: str):
         s["running"] = False
 
 
+def search_scores() -> dict:
+    """{ticker: [score, band]} for the leaderboard's companies, shown as a badge in the search suggestions.
+    Read from the shared leaderboard (never starts a scoring run); empty until it has been scored."""
+    s = _lb_state()
+    if s.get("version") != fx.SCORE_VERSION or not s["rows"]:
+        return {}
+    out = {}
+    for r in s["rows"]:
+        if not r.get("error") and r.get("score") is not None:
+            sc = float(r["score"])
+            out[r["ticker"]] = [round(sc, 1), "Strong" if sc >= 8 else "Solid" if sc >= 6 else "Mixed" if sc >= 4
+                                else "Weak"]
+    return out
+
+
 def leaderboard(ua: str) -> tuple[list | None, float, bool, int]:
     """(rows or None, when they were scored, whether a run is under way, companies done so far in that run).
     Starts a background run when the rows are missing or older than LB_TTL."""
@@ -1006,7 +1032,7 @@ def search_bar(compact: bool) -> dict:
             universe = None if ss.get("_tk_sent") else ticker_universe(secret("SEC_USER_AGENT"))
             res = _ticker_search_component()(
                 key="tk_band" if compact else "tk_hero",
-                data={"list": universe, "popular": POPULAR_SEARCH,
+                data={"list": universe, "popular": POPULAR_SEARCH, "scores": search_scores(),
                       "placeholder": "Search another company or ticker" if compact
                       else "Search a company or ticker, e.g. NVDA or Costco",
                       "compact": compact, "shortcut": True},
@@ -1114,18 +1140,23 @@ if not ss["ticker"]:
                          key=lambda r: (-r["score"], -(r["oe_ni"] if pd.notna(r.get("oe_ni")) else -9)))
         unscored = [r["ticker"] for r in rows if r.get("error") or r.get("score") is None]
         groups = ["All"] + list(dict.fromkeys(g for _, _, g in LEADERBOARD))
-        c1, c2, c3 = st.columns([4, 1.2, 1.3], vertical_alignment="center")
-        with c1:
-            grp = st.pills("Sector", groups, default="All", key="lb_group", label_visibility="collapsed") or "All"
+        grp = st.pills("Sector", groups, default="All", key="lb_group", label_visibility="collapsed") or "All"
+        c2, c_sort, c3 = st.columns([1.1, 1.9, 1.3], vertical_alignment="center")
         with c2:
             view = st.segmented_control("View", ["Table", "Map"], default="Table", key="lb_view",
                                         label_visibility="collapsed") or "Table"
+        with c_sort:
+            # Screener-style sorting (Finviz, Stockopedia): the rank column stays the score rank
+            sort_by = st.selectbox("Sort by", list(LB_SORTS), key="lb_sort", label_visibility="collapsed",
+                                   format_func=lambda k: f"Sort by: {k}", disabled=view != "Table")
         with c3:
             # always drawn (greyed out when a sector or the map already shows everything), so the switch keeps
             # its position when you change view or sector and come back
             _all_na = grp != "All" or view != "Table"
             show_all = st.toggle(f"Show all {len(ok_rows)}", key="lb_all", disabled=_all_na) or _all_na
         shown = [r for r in ok_rows if grp == "All" or group_of.get(r["ticker"]) == grp]
+        if view == "Table" and sort_by != "Score":
+            shown = sorted(shown, key=LB_SORTS[sort_by])
         if view == "Map":
             # Finviz-style map: a tile per company, sized by market value and coloured by score, grouped by sector
             chart(leaderboard_map(shown, group_of, short))
@@ -1150,7 +1181,7 @@ if not ss["ticker"]:
         mins = max(0, int((time.time() - scored) / 60))
         ago = "just now" if mins < 2 else f"{mins} minutes ago" if mins < 90 else f"{round(mins / 60)} hours ago"
         note = (f"Scored {ago} with the default settings, from each company's last four annual reports (checked "
-                "against its SEC filings). Ties share a rank. Cash backing is owner earnings ÷ net income over those "
+                "against its SEC filings). The rank is always the score rank, whatever the sort; ties share a rank. Cash backing is owner earnings ÷ net income over those "
                 "years; owner-earnings yield is owner earnings ÷ market cap. A high score means reported profit is "
                 "backed by cash, not that the stock is cheap: this is research, not investment advice.")
         if unscored:

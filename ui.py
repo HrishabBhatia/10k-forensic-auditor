@@ -199,6 +199,7 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 .ttm-note.amber {color:#8A4B00;} .ttm-note.green {color:#166534;}
 .v-score {font-size:.8rem; color:var(--muted); margin-top:6px;}
 /* Home-page leaderboard */
+.st-key-lb_group [data-testid="stButtonGroup"] > div {flex-wrap: wrap; overflow-x: visible; row-gap: 8px;}
 .lbwrap {background:#fff; border:1px solid var(--line); border-radius:14px; overflow-x:auto; -webkit-overflow-scrolling:touch;
   margin:4px 0 8px;}
 table.lb {width:100%; min-width:760px; border-collapse:collapse; font-size:.92rem;}
@@ -812,6 +813,10 @@ SEARCH_CSS = """
   place-items: center; flex: none; overflow: hidden; font-weight: 800; color: #334155; font-size: .86rem;}
 .tk-lg img {width: 26px; height: 26px; object-fit: contain;}
 .tk-lg.dark, .tk-logo.dark {background: #0F172A; border-color: #0F172A;}
+.tk-score {flex: none; font-weight: 700; font-size: 12px; line-height: 1; padding: 4px 7px; border-radius: 999px;
+  color: #fff; font-variant-numeric: tabular-nums; margin-left: 6px;}
+.tk-score.Strong {background: #039855;} .tk-score.Solid {background: #1570EF;} .tk-score.Mixed {background: #DC6803;}
+.tk-score.Weak {background: #D92D20;}
 .tk-t {font-weight: 800; min-width: 58px; font-size: .92rem; letter-spacing: .01em;}
 .tk-t mark, .tk-n mark {background: none; color: #0E66F0;}
 .tk-n {color: #5B6B7F; font-size: .9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0;}
@@ -836,6 +841,7 @@ export default function (component) {
   }
   const list = window.__tkList || d.popular || [];
   const popular = d.popular || [];
+  const scores = (d.scores && typeof d.scores === 'object') ? d.scores : {};
   const root = parentElement.querySelector('.tk-root');
   const box = root.querySelector('.tk-box');
   const input = root.querySelector('.tk-input');
@@ -926,7 +932,14 @@ export default function (component) {
       const tt = document.createElement('span'); tt.className = 'tk-t'; tt.appendChild(marked(t, q));
       const nn = document.createElement('span'); nn.className = 'tk-n'; nn.appendChild(marked(n, q));
       const ar = document.createElement('span'); ar.className = 'tk-arrow'; ar.textContent = '\\u2192';
-      li.append(logoTile(t, n), tt, nn, ar);
+      li.append(logoTile(t, n), tt, nn);
+      const sc = scores[t];
+      if (sc) {  // its leaderboard score, so people see the result before they open it
+        const b = document.createElement('span'); b.className = 'tk-score ' + sc[1];
+        b.textContent = Number(sc[0]).toFixed(1); b.title = sc[1] + ': ' + Number(sc[0]).toFixed(1) + ' out of 10';
+        li.append(b);
+      }
+      li.append(ar);
       li.addEventListener('mousedown', (e) => { e.preventDefault(); pick(t); });
       li.addEventListener('mousemove', () => { if (active !== i) { active = i; paint(); } });
       ul.appendChild(li);
