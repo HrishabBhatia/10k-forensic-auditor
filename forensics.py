@@ -2635,15 +2635,19 @@ def sic_sector(sic: int | None) -> str | None:
 
 
 def financial_kind(sector: str | None, industry: str | None, sic: int | None = None) -> str:
-    """'REIT', 'Bank', 'Insurer' or 'Financial' (asset managers, brokers, exchanges, funds), from the SEC's SIC code
+    """'REIT', 'Bank', 'Insurer', 'Life insurer' or 'Financial' (asset managers, brokers, exchanges, funds), from the SEC's SIC code
     when there is one, else Yahoo's sector and industry words."""
     if sic == 6798:
         return "REIT"
     if sic is not None and (6020 <= sic <= 6036 or sic in (6111, 6141, 6153)):
         return "Bank"
+    if sic == 6311:  # life insurers: benefits run close to premiums by design, so the claims test doesn't fit
+        return "Life insurer"
     if sic is not None and 6311 <= sic <= 6411:
         return "Insurer"
     txt = " ".join(x for x in (sector, industry) if x).lower()
+    if "insurance - life" in txt or "life insurance" in txt:
+        return "Life insurer"
     if "reit" in txt or "real estate investment" in txt or (sector or "").lower() == "real estate":
         return "REIT"
     if "bank" in txt or "savings" in txt or "credit services" in txt or "commercial banks" in txt:
@@ -2737,10 +2741,12 @@ def financial_view(m: pd.DataFrame, kind: str, extras: dict | None, ttl_years: i
             if pd.notna(g):
                 checks.append(("green" if g >= 0 else "amber", "FFO trend",
                                f"FFO grew {g:+.1%} a year from {fy_label(f_.index[0])} to {fy_label(f_.index[-1])}."))
-    elif kind == "Insurer":
+    elif kind in ("Insurer", "Life insurer"):
         prem, claims = series("premiums"), series("claims")
         if prem.notna().any():
             rows.append(("Premiums earned", prem, "money"))
+        if kind == "Life insurer":
+            prem = pd.Series(np.nan, index=idx)  # no claims test for a life insurer (see financial_kind)
         if prem.notna().any() and claims.notna().any():
             lr = claims / prem
             rows.append(("Loss ratio (claims / premiums)", lr, "pct"))
@@ -2756,7 +2762,7 @@ def financial_view(m: pd.DataFrame, kind: str, extras: dict | None, ttl_years: i
         checks.insert(0, (lvl, "Profitability", f"Return on equity {r_.iloc[-1]:.1%} in {fy_label(r_.index[-1])} "
                                                 "(10%+ is solid for a financial company)."))
     lev = (eq / ta).dropna()
-    if len(lev) and kind in ("Bank", "Insurer", "Financial"):
+    if len(lev) and kind in ("Bank", "Insurer", "Life insurer", "Financial"):
         lvl = "green" if lev.iloc[-1] >= 0.08 else "amber" if lev.iloc[-1] >= 0.05 else "red"
         checks.append((lvl, "Capital cushion", f"Equity is {lev.iloc[-1]:.1%} of assets (a thin cushion means small "
                                                "losses on assets can wipe out shareholders)."))

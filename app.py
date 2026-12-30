@@ -1730,7 +1730,8 @@ def battle_page(a: str | None, b: str | None):
          f"<tbody>{body}</tbody></table></div>")
     if fin_a != fin_b:
         fin_t = a if fin_a else b
-        _fk = {"Bank": "a bank", "REIT": "a REIT", "Insurer": "an insurer"}.get(R[fin_t].get("fin_kind"),
+        _fk = {"Bank": "a bank", "REIT": "a REIT", "Insurer": "an insurer",
+               "Life insurer": "a life insurer"}.get(R[fin_t].get("fin_kind"),
                                                                               "a financial company")
         show(f"<div class='note'>⚠ {fin_t} is {_fk}: it earns "
              "money on its balance sheet, so owner earnings and the M, Z and F scores don't describe it, and its "
@@ -2350,7 +2351,8 @@ if financial:
     if _fv and (_fv["rows"] or _fv["checks"]):
         _title = {"REIT": "REIT view: funds from operations and the dividend",
                   "Bank": "Bank view: lending, costs and capital",
-                  "Insurer": "Insurer view: underwriting and capital"}.get(_kind, "Financial company view: returns and "
+                  "Insurer": "Insurer view: underwriting and capital",
+                  "Life insurer": "Life insurer view: returns and capital"}.get(_kind, "Financial company view: returns and "
                                                                                   "capital")
         _sec(_title)
         _cols = [fx.fy_label(d) for d in m.index[-4:]]
@@ -2387,7 +2389,11 @@ if financial:
                         "sales, plus property write-downs: the standard way to see what a REIT's buildings earn. ",
                 "Bank": "A bank's raw material is money: what matters is the spread it earns on loans, what it costs "
                         "to run, how much it sets aside for bad loans, and how much capital stands behind it. ",
-                "Insurer": "An insurer earns from underwriting (premiums minus claims) and from investing the float. "
+                "Insurer": "An insurer earns from underwriting (premiums minus claims) and from investing the float. ",
+                "Life insurer": "A life insurer pays out close to what it takes in premiums by design and earns on "
+                                "investing the money over decades, so the claims-to-premiums test used for car and "
+                                "home insurers doesn't apply, and there's no score: returns and capital are shown "
+                                "instead. ",
                 }.get(_kind, "")
              + "These figures come from the company's SEC filings; a line it doesn't report is left blank. They "
                "aren't part of the score out of 10, which is built for other businesses.</div>")
