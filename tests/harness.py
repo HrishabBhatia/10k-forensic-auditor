@@ -5,7 +5,8 @@ ROOT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, ROOT]
 import fixtures as F
 fake_yf = types.ModuleType("yfinance")
-EMPTY = {"ZZZZ", "MSFTT", "BTC-USD"}  # tickers with no statements
+EMPTY = {"ZZZZ", "MSFTT", "BTC-USD", "GONEK"}  # tickers with no statements
+NOQUOTE = {"ZZZZ", "MSFTT"}  # not a symbol Yahoo knows: no price either (GONEK keeps one: taken over)
 class T:
     def __init__(s, t):
         s.t = t; bad = t == "BAD"
@@ -15,17 +16,28 @@ class T:
             return
         s.income_stmt, s.balance_sheet, s.cashflow = ((F.bad_inc, F.bad_bal, F.bad_cf) if bad else (F.inc, F.bal, F.cf))
         if t in EMPTY: s.income_stmt = s.balance_sheet = s.cashflow = F.inc.iloc[0:0, 0:0]
-    def history(s, **kw):
+    def _px(s):
+        return 4.2 if s.t == "^TNX" else 0.92 if s.t.endswith("=X") else 970.5
+    def history(s, **kw):  # daily bars: yesterday's regular-session close, then today's price
         import pandas as pd
-        if s.t == "NOTIME": return pd.DataFrame({"Close": []})  # no daily bars: stopped trading
-        return pd.DataFrame({"Close": [970.5]}, index=pd.DatetimeIndex([pd.Timestamp.now(tz="America/New_York")]))
+        if s.t == "NOTIME" or s.t in NOQUOTE: return pd.DataFrame({"Close": []})  # no daily bars
+        now = pd.Timestamp.now(tz="America/New_York")
+        prev = 955.0 if s._px() == 970.5 else s._px()
+        return pd.DataFrame({"Close": [prev, s._px()]}, index=pd.DatetimeIndex([now - pd.Timedelta(days=1), now]))
     def get_history_metadata(s):
-        if s.t == "NOTIME": return {"instrumentType": "EQUITY", "longName": "X"}  # Yahoo drops the trade time
+        if s.t in NOQUOTE: return {}
+        if s.t == "NOTIME":  # Yahoo drops the trade time; a last price survives
+            return {"instrumentType": "EQUITY", "longName": "X", "regularMarketPrice": 19.31, "currency": "USD"}
         return {"instrumentType": {"SPY": "ETF", "BTC-USD": "CRYPTOCURRENCY"}.get(s.t, "EQUITY"), "longName": "X",
+                "regularMarketPrice": s._px(), "currency": "USD",
                                           # GONE stopped trading weeks ago (acquired); everyone else traded an hour ago
                                           "regularMarketTime": (__import__("pandas").Timestamp.now(tz="UTC")
                                                                 - __import__("pandas").Timedelta(days=55 if s.t == "GONE" else 0, hours=1)
                                                                 ).tz_convert("America/New_York")}
+    def get_shares_full(s, start=None):  # share count for the market cap when the profile has none
+        import pandas as pd
+        if s.t == "NOCAP": raise KeyError("shares")  # Yahoo returns a price but its share-count lookup fails
+        return pd.Series([430e9 / 970.5])
     def get_info(s):
         if s.t in ("FORN", "USCO"): raise RuntimeError("Yahoo profile blocked")  # currency/industry unknown to Yahoo
         if s.t == "BANK": return {"longName": "Big Bank Corp", "financialCurrency": "USD", "sector": "Financial Services", "industry": "Banks - Diversified"}
@@ -48,22 +60,6 @@ class T:
         return types.SimpleNamespace(top_holdings=pd.DataFrame(
             {"Name": ["NVIDIA Corp", "Microsoft Corp", "Apple Inc", "Berkshire Hathaway Inc Class B"],
              "Holding Percent": [0.07, 0.065, 0.06, 0.02]}, index=["NVDA", "MSFT", "AAPL", "BRK.B"]))
-    @property
-    def fast_info(s):
-        if s.t == "NOTIME":  # delisted: a last price survives, the previous close doesn't
-            class _Gone:
-                last_price, currency, market_cap, previous_close = 19.31, "USD", 37e9, 19.31
-                @property
-                def regular_market_previous_close(self): raise KeyError("regularMarketPreviousClose")
-            return _Gone()
-        if s.t == "NOCAP":  # Yahoo returns a price but its share-count lookup fails
-            class _FI:
-                last_price, currency, regular_market_previous_close, previous_close = 970.5, "USD", 955.0, 900.0
-                @property
-                def market_cap(self): raise KeyError("shares")
-            return _FI()
-        return types.SimpleNamespace(last_price=4.2 if s.t=="^TNX" else 0.92 if s.t.endswith("=X") else 970.5, market_cap=430e9, currency="USD",
-                                     regular_market_previous_close=955.0, previous_close=900.0)
 fake_yf.Ticker = T
 class Industry:  # Yahoo's top companies per industry, for the Compare tab's suggestions
     def __init__(s, key): s.key = key
@@ -94,7 +90,7 @@ anthropic.Anthropic = FakeClient
 import forensics, sec_fixture
 def _fake_sec(t, ua=None):
     if t in EMPTY or t == "NOSEC":
-        raise RuntimeError(f"No SEC filer found for ticker {t}")
+        raise ValueError(f"{t} isn't in the SEC's list of US filers")  # the real message (forensics.sec_cik)
     if t == "SPY":
         raise RuntimeError("404 Client Error: Not Found for url: https://data.sec.gov/api/xbrl/companyfacts/CIK0000884394.json")
     facts = sec_fixture.load()

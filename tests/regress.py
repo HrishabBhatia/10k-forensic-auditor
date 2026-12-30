@@ -291,6 +291,15 @@ ok("Most points lost on: " in _md, "the score breakdown names where most points 
 at = fresh("USCO")
 ok("on the home page's leaderboard" not in text(at), "companies outside the leaderboard don't claim a rank")
 
+# Taken over or delisted: Yahoo keeps a quote but has no reports, and the SEC no longer lists it (Kellanova)
+def _blob(at):
+    return text(at) + " ".join(x.value for x in at.warning) + " ".join(x.value for x in at.error)
+at = fresh("GONEK")
+ok(not at.exception and "doesn't look listed any more" in _blob(at) and "Couldn't build the financials" not in _blob(at),
+   "a company that was taken over gets a plain explanation, not a generic failure")
+at = fresh("ZZZZ")
+ok(not at.exception and "Couldn't build the financials" in _blob(at), "an unknown ticker still gets the failure and suggestions")
+
 # ?lb=json: the latest complete scores, which the hourly job saves so a restarted app shows the table at once
 import json as _json
 _ex = AppTest.from_file(H, default_timeout=60); _ex.query_params["lb"] = "json"; _ex.run()
