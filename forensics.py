@@ -948,15 +948,29 @@ def _ttl_cached(key, ttl: float, fn):
         if len(_KEY_LOCKS) > 1000:
             _KEY_LOCKS.clear()
         _TTL_CACHE[key] = (time.time(), val)
-        if len(_TTL_CACHE) > 400:  # keep memory bounded on a small server
+        if len(_TTL_CACHE) > 300:  # keep memory bounded on a small server
             for k in sorted(_TTL_CACHE, key=lambda k: _TTL_CACHE[k][0])[:100]:
                 _TTL_CACHE.pop(k, None)
     return val
 
 
+_SUB_COLS = ("form", "filingDate", "items", "accessionNumber", "primaryDocument", "reportDate")
+
+
+def _slim_submissions(j: dict) -> dict:
+    """Only the parts of the SEC's submissions feed the app reads. The full feed carries a dozen columns for up
+    to 1,000 filings plus addresses and former names; kept whole for hundreds of companies it was most of the
+    server's memory."""
+    rec = (j.get("filings") or {}).get("recent") or {}
+    return {"name": j.get("name"), "sic": j.get("sic"), "sicDescription": j.get("sicDescription"),
+            "tickers": j.get("tickers"),
+            "filings": {"recent": {k: rec.get(k) or [] for k in _SUB_COLS},
+                        "files": (j.get("filings") or {}).get("files") or []}}
+
+
 def sec_submissions(cik: int, user_agent: str | None = None) -> dict:
-    return _ttl_cached(("sub", int(cik)), 3600, lambda: _sec_get(
-        f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", user_agent).json())
+    return _ttl_cached(("sub", int(cik)), 3600, lambda: _slim_submissions(_sec_get(
+        f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", user_agent).json()))
 
 
 def sec_cik(ticker: str, user_agent: str | None = None) -> int:

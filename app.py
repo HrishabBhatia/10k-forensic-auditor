@@ -392,7 +392,7 @@ def load_sec_frames(ticker: str, ua: str, facts_version: str = fx.SEC_FACTS_VERS
     return {"inc": inc, "bal": bal, "cf": cf, "name": name.title() if name.isupper() else name, **meta}
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=900, max_entries=600, show_spinner=False)
 def load_market(ticker: str) -> dict:
     """Price, market cap and Yahoo's company profile. The price (chart endpoint) and the profile (quoteSummary) are
     separate requests, so they run side by side; the profile's market cap saves a third, share-count request."""
@@ -530,7 +530,7 @@ def logo_png(ticker: str) -> bytes | None:
     return None
 
 
-@st.cache_data(ttl=7 * 86400, show_spinner=False)
+@st.cache_data(ttl=7 * 86400, max_entries=3000, show_spinner=False)
 def logo_light(ticker: str) -> bool:
     """Whether the company's logo is white on transparent (Disney, Visa, IBM, Nike), so it needs a dark tile."""
     png = logo_png(ticker)
@@ -545,7 +545,7 @@ def score_cards(company: str, ticker: str, subtitle: str, score: float, band: st
                             logo_png(ticker), logo_light(ticker), both=True)
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=86400, max_entries=3000, show_spinner=False)
 def logo_url(ticker: str) -> str | None:
     """Company logo from Financial Modeling Prep's public image endpoint; None (monogram) if it isn't there."""
     url = f"https://financialmodelingprep.com/image-stock/{ticker.upper()}.png"
@@ -560,7 +560,7 @@ def logo_url(ticker: str) -> str | None:
     return None
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=3600, max_entries=4, show_spinner=False)  # one bucket a minute
 def market_snapshot(tickers: tuple[str, ...], bucket: str) -> dict:
     """Last price, day change and one month of closes for the landing-page cards, in one request.
     `bucket` (refresh_key) makes it refetch every minute while the market is open. '_last' = date of the newest bar."""
@@ -644,7 +644,7 @@ def _ticker_search_component():
     return _register_search(hashlib.sha1((ui.SEARCH_HTML + ui.SEARCH_CSS + ui.SEARCH_JS).encode()).hexdigest())
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=86400, max_entries=3000, show_spinner=False)
 def instrument_type(ticker: str) -> str | None:
     try:
         return yf.Ticker(ticker).get_history_metadata().get("instrumentType")
@@ -652,7 +652,7 @@ def instrument_type(ticker: str) -> str | None:
         return None
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=86400, max_entries=400, show_spinner=False)
 def load_sec_revenue(ticker: str, ua: str) -> dict:
     """Revenue as reported to the SEC, by currency: the check when Yahoo can't say what currency it reports in."""
     try:
@@ -661,7 +661,7 @@ def load_sec_revenue(ticker: str, ua: str) -> dict:
         return {}
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=900, max_entries=100, show_spinner=False)
 def load_fx(pc: str, fc: str) -> float | None:
     try:
         return float(_chart(f"{pc}{fc}=X")["price"]) or None
@@ -669,7 +669,7 @@ def load_fx(pc: str, fc: str) -> float | None:
         return None
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=86400, max_entries=300, show_spinner=False)
 def fund_holdings(ticker: str) -> list[tuple[str, str]]:
     """An ETF's or fund's biggest US-listed holdings, to offer instead of the fund itself."""
     try:
@@ -712,7 +712,7 @@ def load_bench() -> pd.Series | None:
         return None
 
 
-@st.cache_data(ttl=43200, show_spinner=False)
+@st.cache_data(ttl=43200, max_entries=600, show_spinner=False)
 def load_filing_events(ticker: str, ua: str, version: int = 2) -> dict:
     """Late filings, restatements, auditor changes and amended annual reports from the SEC's submissions feed,
     plus the dates of its earnings releases (version 2)."""
@@ -722,7 +722,7 @@ def load_filing_events(ticker: str, ua: str, version: int = 2) -> dict:
         return {}
 
 
-@st.cache_data(ttl=21600, show_spinner=False)
+@st.cache_data(ttl=21600, max_entries=400, show_spinner=False)
 def load_insiders(ticker: str) -> dict:
     """Yahoo's six-month summary of insider buying and selling (taken from Form 4 filings)."""
     try:
@@ -748,7 +748,7 @@ def load_insiders(ticker: str) -> dict:
     return out if active else {}
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=86400, max_entries=500, show_spinner=False)
 def industry_peers(industry_key: str, exclude: str) -> list[tuple[str, str]]:
     """The biggest companies in the same Yahoo industry, as suggested rivals for the Compare tab."""
     try:
@@ -765,7 +765,7 @@ def industry_peers(industry_key: str, exclude: str) -> list[tuple[str, str]]:
     return out[:8]
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=86400, max_entries=500, show_spinner=False)
 def sec_peers(ticker: str, ua: str, revenue: float | None) -> list[tuple[str, str]]:
     """Rivals from the SEC: same industry (SIC) code, closest in revenue. Used when Yahoo's industry is unknown."""
     try:
@@ -788,7 +788,7 @@ def resolve_currency(t: str, mk: dict, ua: str, revenue: pd.Series | None = None
     return fc, prof
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=3600, max_entries=700, show_spinner=False)
 def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple,
                  version: str = fx.SCORE_VERSION) -> dict:
     """The headline numbers for one company, run through the same pipeline as the main report (the score model's
@@ -1008,14 +1008,14 @@ def leaderboard(ua: str) -> tuple[list | None, float, bool, int, bool]:
         return (list(s["partial"]) or None), s["scored"], s["running"], s["done"], False
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=86400, max_entries=1000, show_spinner=False)
 def load_profile(ticker: str, ua: str) -> dict:
     """SEC name, SIC industry and annual form: the fallback when Yahoo's profile endpoint is blocked. A new holding
     company with no annual report yet counts as a 10-K filer when it files US forms (8-K, 10-Q)."""
     return fx.sec_profile(ticker, ua)
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=86400, max_entries=2000, show_spinner=False)
 def search_company(query: str) -> list[tuple[str, str]]:
     """Company-name search, so people can type 'costco' instead of knowing COST."""
     try:
@@ -1026,17 +1026,17 @@ def search_company(query: str) -> list[tuple[str, str]]:
         return []
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=86400, max_entries=25, show_spinner=False)  # whole 10-Ks: a few MB each
 def load_edgar(ticker: str, ua: str, parser_version: str = fx.PARSER_VERSION) -> dict:
     return fx.edgar_latest_annual(ticker, ua)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(ttl=3600, max_entries=8, show_spinner=False)  # uploaded annual reports
 def load_pdf(data: bytes) -> str:
     return fx.pdf_to_text(data)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(ttl=86400, max_entries=30, show_spinner=False)
 def split_sections(text: str, parser_version: str = fx.PARSER_VERSION, form: str | None = "10-K") -> dict:
     return fx.extract_sections(text, form)
 
@@ -1062,7 +1062,8 @@ def looks_like_ticker(q: str) -> bool:
 
 
 def clean_ticker(s: str | None) -> str:
-    t = re.sub(r"[^A-Za-z.\-]", "", s or "").upper()[:10]
+    s = re.sub(r"^\s*([A-Za-z]{1,5})\s*[/ ]\s*([A-Za-z])\s*$", r"\1-\2", s or "")  # BRK/B, BRK B -> BRK-B
+    t = re.sub(r"[^A-Za-z.\-]", "", s).upper()[:10]
     return re.sub(r"^([A-Z]{1,5})\.([ABC])$", r"\1-\2", t)  # BRK.B -> BRK-B, the way Yahoo writes share classes
 
 
@@ -1291,8 +1292,20 @@ def resolve_side(q: str) -> str:
     return hits[0][0] if hits else t
 
 
+def _vs_from_url(v: str) -> list | None:
+    """?vs=AAPL,MSFT opens the comparison; ?vs=AAPL (or AAPL,AAPL) opens the compare page with AAPL in the
+    first box, so a half-made link still lands somewhere useful."""
+    parts = [p_.strip() for p_ in str(v or "").split(",")][:2]
+    parts = [p_ or None for p_ in parts] + [None] * (2 - len(parts))
+    if not any(parts):
+        return None
+    if parts[0] and parts[1] and parts[0].lower() == parts[1].lower():
+        parts[1] = None
+    return parts if parts[0] else [parts[1], None]
+
+
 if "vs" not in ss:
-    ss["vs"] = parse_vs(str(st.query_params.get("vs") or "").replace(",", " vs "))
+    ss["vs"] = _vs_from_url(st.query_params.get("vs"))
 
 
 def open_compare(a: str | None = None):
@@ -1794,12 +1807,17 @@ def history_sync() -> None:
         st.rerun()
 
 
+_mark("setup")
 history_sync()
+_mark("history")
 if ss.get("vs") and not ss["ticker"]:
     battle_page(*ss["vs"])
     st.stop()
 
 if not ss["ticker"]:
+    for _k in ("ticker", "vs"):  # a link with no usable ticker (?ticker=1234) lands here: tidy the address
+        if _k in st.query_params:
+            del st.query_params[_k]
     with st.container(key="hero"):
         show(ui.nav() + ui.hero_copy())
         cfg = search_bar(compact=False)
@@ -1809,6 +1827,7 @@ if not ss["ticker"]:
         show(ui.chip_logo_css({s: logo_url(s) for s in HERO_PICKS}, "chips_quick",
                               {s for s in HERO_PICKS if logo_light(s)}))
         chip_row([(s, s) for s in HERO_PICKS], "chips_quick", label="Popular:")
+    _mark("home: hero")
 
     with st.container(key="cmp_home_wrap"):
         show(ui.section_head("Head to head", "Compare any two companies",
@@ -1816,6 +1835,7 @@ if not ss["ticker"]:
                              "soon as both are chosen."))
         pick_pair("cmp_home")
         vs_row(VS_EXAMPLES, "chips_vs_try", label="Or try:", light=True)
+    _mark("home: compare")
 
     show(ui.section_head("Market snapshot", "Start with a company you know",
                          "Prices from Yahoo Finance. Pick any card to run the full audit."))
@@ -1839,6 +1859,7 @@ if not ss["ticker"]:
                         st.rerun(scope="app")
 
     market_cards()
+    _mark("home: market cards")
 
     show(ui.section_head("Leaderboard", "Whose profit is most backed by cash?",
                          f"{len(LEADERBOARD)} of the biggest S&P 500 companies, across all 11 sectors, each scored out "
@@ -1930,7 +1951,12 @@ if not ss["ticker"]:
                                mime="text/csv", icon=":material/download:", key="lb_csv", on_click="ignore")
 
     leaderboard_section()
+    _mark("home: leaderboard")
     show(ui.product_cards() + ui.research_band() + ui.how_it_works() + ui.methodology() + ui.footer())
+    if st.query_params.get("timing"):
+        st.caption("Server timing: " + " · ".join(f"{k} {v - _p:.2f}s" for (k, v), _p in
+                                                  zip(_MARKS, [0.0] + [v for _, v in _MARKS[:-1]]))
+                   + f" · total {time.perf_counter() - _T0:.2f}s")
     st.stop()
 
 # ---------------------------------------------------------------------------
