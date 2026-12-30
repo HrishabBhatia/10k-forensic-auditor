@@ -834,7 +834,7 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple,
         "years": f"{fx.fy_labels(pm)[0]}–{fx.fy_labels(pm)[-1]}",
         "oe_ni": fx.cumulative_oe_ratio(pm), "accruals": pm["accruals_ratio"].iloc[-1],
         "red": sum(f.level == "red" for f in fl), "amber": sum(f.level == "amber" for f in fl), "checks": len(fl),
-        "m": ms, "z": zs, "f": fs, "oe_yield": v.get("oe_yield") if v else None, "mcap": mcap_f,
+        "m": ms, "z": zs, "f": fs, "oe_yield": v.get("oe_yield") if v else None, "mcap": mcap_f, "cur": fc,
         "implied": fx.implied_growth(oe.iloc[-1], mcap_f, 0.09) if v and len(oe) else None,
         "rev_growth": fx.cagr(pm["revenue"]), "financial": fin_co, "capex_ocf": fx.cumulative_capex_ratio(pm),
     }
@@ -1458,11 +1458,11 @@ def battle_page(a: str, b: str):
             ("Beta vs S&P 500", "beta", "num2", 0), ("Typical earnings move", "typical_move", "pct", -1),
             ("Market cap", "mcap", "money", 0)]
 
-    def fmt(v, kind):
+    def fmt(v, kind, t):
         if v is None or (isinstance(v, float) and pd.isna(v)):
             return "<span class='muted'>n/a</span>"
         return (f"{v:.1f}" if kind == "num" else f"{v:.2f}" if kind == "num2" else f"{v:.1%}" if kind == "pct"
-                else fx.fmt_money(v, "USD") if kind == "money" else f"{int(v)}")
+                else fx.fmt_money(v, fx.currency_prefix(R[t].get("cur"))) if kind == "money" else f"{int(v)}")
     wins, body = {a: 0, b: 0}, ""
     for label, key, kind, better in spec:
         va, vb = g(a, key), g(b, key)
@@ -1470,7 +1470,7 @@ def battle_page(a: str, b: str):
         if better and va is not None and vb is not None and pd.notna(va) and pd.notna(vb) and abs(va - vb) > 1e-9:
             win = a if (va > vb) == (better > 0) else b
             wins[win] += 1
-        cell = (lambda t, v: f"<td class='num'>{'<b>✓ ' if win == t else ''}{fmt(v, kind)}{'</b>' if win == t else ''}"
+        cell = (lambda t, v: f"<td class='num'>{'<b>✓ ' if win == t else ''}{fmt(v, kind, t)}{'</b>' if win == t else ''}"
                              f"</td>")
         body += f"<tr><td>{label}</td>{cell(a, va)}{cell(b, vb)}</tr>"
     total = wins[a] + wins[b]
@@ -1663,6 +1663,8 @@ try:
     data = load_financials(ticker, cfg["src_key"], sec_ua, fx.SEC_FACTS_VERSION)
     _mark("statements")
     mkt = load_market(ticker)
+    if not mkt.get("fin_currency"):  # Yahoo's profile didn't answer: the currency check below needs SEC revenue
+        _bg(load_sec_revenue, ticker, sec_ua)
     _mark("market data")
     _backup = _alts = None
     if _f_sec is not None and data["source"].startswith("Yahoo"):
@@ -1719,27 +1721,31 @@ if load_error is not None:
                    icon=":material/info:")
         chip_row([(t, t) for t in POPULAR_SEARCH[:6]], "chips_try", label="Try:", light=True)
     else:
-        st.error(f"Couldn't build the financials for **{ticker}**.", icon=":material/error:")
+        try:
+            _listed = ticker in fx.sec_ticker_map(sec_ua)
+        except Exception:
+            _listed = False
+        _new = _listed and "isn't in the SEC's list" not in str(load_error)
+        if _new:
+            # Listed and filing, but no full year of standard annual results yet: a new listing, a SPAC, a shell
+            st.info(f"**{ticker} has nothing to audit yet.** It's listed and files with the SEC, but its filings "
+                    "don't have a full set of annual results in the standard form. That's usual for companies that "
+                    "listed in the last year or two, SPACs (blank-check companies) and shells. It can be audited once "
+                    "its annual reports carry a year of revenue, profit and cash flow.", icon=":material/schedule:")
+        else:
+            st.error(f"Couldn't build the financials for **{ticker}**.", icon=":material/error:")
         if cfg["src_key"] == "SEC":
             st.button("Switch back to Yahoo Finance data", key="back_yahoo", icon=":material/undo:",
                       on_click=_four_years, type="primary")
-        hits = search_company(ticker)
-        if not hits:  # Yahoo search found nothing: suggest close tickers from the SEC list instead
+        hits = [] if _new else search_company(ticker)
+        if not hits and not _new:  # Yahoo search found nothing: suggest close tickers from the SEC list instead
             uni = ticker_universe(sec_ua)
             names = dict(uni)
             hits = [(c, names[c]) for c in difflib.get_close_matches(ticker, list(names), n=4, cutoff=0.6)]
         if hits and hits[0][0] != ticker:
             chip_row([(s, f"{s} · {n}") for s, n in hits], "chips_dym", label="Did you mean:", light=True)
-        try:
-            _listed = ticker in fx.sec_ticker_map(sec_ua)
-        except Exception:
-            _listed = False
-        if _listed and "isn't in the SEC's list" not in str(load_error):
-            # Listed and filing, but no full year of standard annual results yet: a new listing, a SPAC, a shell
-            st.info(f"{ticker} is listed and files with the SEC, but its filings don't have a full set of annual "
-                    "results in the standard form yet, so there's nothing to audit. That's usual for companies that "
-                    "listed in the last year or two, SPACs (blank-check companies) and shells. It can be audited once "
-                    "its annual reports carry a year of revenue, profit and cash flow.")
+        if _new:
+            chip_row([(t, t) for t in POPULAR_SEARCH[:6]], "chips_try", label="Try:", light=True)
         elif "isn't in the SEC's list" in str(load_error) and "no financial statements" in str(load_error):
             # Neither source knows it: a takeover or delisting (Kellanova, bought by Mars), or a typo
             st.info(f"Yahoo has no annual reports for {ticker} and it isn't in the SEC's list of companies that "
@@ -1929,7 +1935,8 @@ if (qscore and _lbr and cfg["src_key"] == "Auto" and years == 4 and capex_basis 
         _on = ticker in LB_TICKERS
         _others = [r for r in _ok if r["ticker"] != ticker]
         _rank, _n_lb = 1 + sum(r["score"] > _me for r in _others), len(_others) + (1 if _on else 0)
-        _sector = LB_GROUP.get(ticker) or YAHOO_SECTOR.get(sector or "")
+        _sector = (LB_GROUP.get(ticker) or YAHOO_SECTOR.get(sector or "")
+                   or fx.sic_sector(profile.get("sic") if profile else None))
         _sec_rows = [r for r in _others if LB_GROUP[r["ticker"]] == _sector] if _sector else []
         _srank = 1 + sum(r["score"] > _me for r in _sec_rows)
         _sector_top = sorted(_sec_rows, key=lambda r: -r["score"])[:4]
@@ -2339,7 +2346,8 @@ def trading_section():
               help="How much the stock has moved for each 1% move in the S&P 500 over the last year of daily prices.")
     tm = tc.get("typical_move")
     t3.metric("Typical earnings move", f"±{tm:.1%}" if tm is not None else "n/a",
-              f"median of the last {len(tc['moves'])} reports" if tm is not None else "not enough reports yet",
+              f"median of the last {len(tc['moves'])} reports" if tm is not None else
+              "foreign filers' 6-Ks aren't tagged" if not (frec or {}).get("files_8k", True) else "not enough reports yet",
               delta_color="off", delta_arrow="off",
               help="The two-day move around each earnings release (close before the release day to close the day "
                    "after), from the dates of its earnings 8-Ks at the SEC. Options markets price the next one; this "

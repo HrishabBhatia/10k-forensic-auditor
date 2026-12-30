@@ -1063,12 +1063,16 @@ def sec_revenue_by_currency(ticker: str, user_agent: str | None = None) -> dict[
     Small per-concept requests (not the multi-MB company-facts file)."""
     cik = sec_cik(ticker, user_agent)
     out: dict[str, dict[str, float]] = {}
-    for concept in _REVENUE_CONCEPTS:
+
+    def one(concept: str) -> dict:
         try:
-            j = _sec_get(f"https://data.sec.gov/api/xbrl/companyconcept/CIK{cik:010d}/{concept}.json",
-                         user_agent, timeout=20).json()
+            return _sec_get(f"https://data.sec.gov/api/xbrl/companyconcept/CIK{cik:010d}/{concept}.json",
+                            user_agent, timeout=20).json()
         except Exception:
-            continue
+            return {}
+    with ThreadPoolExecutor(len(_REVENUE_CONCEPTS)) as ex:  # four small requests side by side, merged in order
+        answers = list(ex.map(one, _REVENUE_CONCEPTS))
+    for j in answers:
         for unit, facts in (j.get("units") or {}).items():
             if not re.fullmatch(r"[A-Z]{3}", unit) or not isinstance(facts, list):
                 continue
@@ -2591,6 +2595,26 @@ def cumulative_capex_ratio(m: pd.DataFrame) -> float:
     decide it). NaN when operating cash flow was negative in total."""
     ocf, cap = m["ocf"].sum(min_count=1), m["capex_used"].sum(min_count=1)
     return float(cap / ocf) if pd.notna(ocf) and pd.notna(cap) and ocf > 0 else np.nan
+
+
+def sic_sector(sic: int | None) -> str | None:
+    """The leaderboard sector for an SEC industry (SIC) code, when Yahoo's profile isn't available."""
+    if not sic:
+        return None
+    for lo, hi, sec in ((3570, 3579, "Tech"), (3600, 3699, "Tech"), (3820, 3829, "Tech"), (7370, 7379, "Tech"), (4800, 4899, "Communication"),
+                        (2710, 2741, "Communication"), (7810, 7829, "Communication"), (7900, 7999, "Communication"), (3711, 3716, "Consumer cyclical"), (5200, 5399, "Consumer cyclical"),
+                        (5500, 5599, "Consumer cyclical"), (5600, 5799, "Consumer cyclical"), (5800, 5899, "Consumer cyclical"), (5940, 5999, "Consumer cyclical"), (7000, 7099, "Consumer cyclical"),
+                        (2300, 2399, "Consumer cyclical"), (3940, 3949, "Consumer cyclical"), (2000, 2199, "Consumer staples"), (2840, 2844, "Consumer staples"), (5400, 5499, "Consumer staples"),
+                        (5912, 5912, "Consumer staples"), (2830, 2836, "Healthcare"), (3841, 3851, "Healthcare"), (8000, 8099, "Healthcare"), (8731, 8734, "Healthcare"),
+                        (1300, 1399, "Energy"), (2900, 2999, "Energy"), (4610, 4619, "Energy"), (4900, 4999, "Utilities"), (1000, 1299, "Materials"),
+                        (1400, 1499, "Materials"), (2600, 2699, "Materials"), (2800, 2829, "Materials"), (2850, 2899, "Materials"), (3200, 3399, "Materials"),
+                        (1500, 1799, "Industrials"), (3400, 3569, "Industrials"), (3580, 3599, "Industrials"), (3717, 3799, "Industrials"), (3810, 3819, "Industrials"),
+                        (4000, 4799, "Industrials"), (5000, 5199, "Industrials"), (7300, 7369, "Industrials"), (8700, 8730, "Industrials"), (8740, 8748, "Industrials"),
+                        (6500, 6599, "Real estate"), (6798, 6798, "Real estate"), (6000, 6499, "Financials")):
+        if lo <= sic <= hi:
+            return sec
+    return None
+
 
 
 def financial_kind(sector: str | None, industry: str | None, sic: int | None = None) -> str:
