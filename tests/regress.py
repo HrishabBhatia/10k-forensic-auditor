@@ -298,6 +298,9 @@ def _blob(at):
 at = fresh("GONEK")
 ok(not at.exception and "doesn't look listed any more" in _blob(at) and "Couldn't build the financials" not in _blob(at),
    "a company that was taken over gets a plain explanation, not a generic failure")
+at = fresh("FB")
+ok(not at.exception and "FB is an old ticker: Meta Platforms now trades as META" in _blob(at)
+   and "Couldn't build the financials" not in _blob(at), "an old ticker points to the new one")
 at = fresh("ZZZZ")
 ok(not at.exception and "Couldn't build the financials" in _blob(at) and "taken over or delisted" in _blob(at),
    "a ticker neither Yahoo nor the SEC knows says why (taken over, delisted or mistyped)")

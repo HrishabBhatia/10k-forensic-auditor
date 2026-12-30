@@ -5,8 +5,8 @@ ROOT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, ROOT]
 import fixtures as F
 fake_yf = types.ModuleType("yfinance")
-EMPTY = {"ZZZZ", "MSFTT", "BTC-USD", "GONEK"}  # tickers with no statements
-NOQUOTE = {"ZZZZ", "MSFTT"}  # not a symbol Yahoo knows: no price either (GONEK keeps one: taken over)
+EMPTY = {"ZZZZ", "MSFTT", "BTC-USD", "GONEK", "FB"}  # tickers with no statements (FB: renamed META)
+NOQUOTE = {"ZZZZ", "MSFTT", "FB"}  # not a symbol Yahoo knows: no price either (GONEK keeps one: taken over)
 class T:
     def __init__(s, t):
         s.t = t; bad = t == "BAD"
