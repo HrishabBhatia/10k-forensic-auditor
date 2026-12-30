@@ -2,6 +2,9 @@
 bundled Inter font. Drawn at twice the size and scaled down, so the ring and text edges come out smooth."""
 from __future__ import annotations
 
+import os as _os
+_FILE_MTIME = _os.path.getmtime(__file__)  # lets app.py spot a stale copy after a deploy
+
 import io
 import os
 from functools import lru_cache

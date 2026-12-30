@@ -533,11 +533,16 @@ def stock_card(sym: str, name: str, logo: str | None, quote: dict | None, light:
             f'<div class="{cls}">{arrow} {abs(chg):.2%}</div></div>' + sparkline(quote["series"], sym))
 
 
-def lb_loading(done: int, total: int) -> str:
+def lb_loading(done: int, total: int, partial: bool = False) -> str:
     pct = round(100 * done / total) if total else 0
-    return (f'<div class="lb-load" role="status">Scoring {total} companies with the same tests as a full audit '
-            f'({done} of {total} done). This takes about a minute after the site restarts, then stays ready for '
-            f'everyone.<div class="track"><i style="width:{max(pct, 3)}%"></i></div></div>')
+    if partial:  # the table is already showing the companies scored so far
+        msg = (f"Scoring all {total} companies with the same tests as a full audit: {done} done. The table fills in "
+               "as they finish, and the order can still change until they're all in.")
+    else:
+        msg = (f"Scoring {total} companies with the same tests as a full audit ({done} of {total} done). This only "
+               "happens after the site restarts or the score model changes; then it stays ready for everyone.")
+    return (f'<div class="lb-load" role="status">{msg}<div class="track"><i style="width:{max(pct, 3)}%"></i></div>'
+            '</div>')
 
 
 def leaderboard_table(items: list[dict]) -> str:

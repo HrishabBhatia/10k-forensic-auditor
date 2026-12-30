@@ -27,6 +27,7 @@ import yfinance as yf
 
 import filing_analyzer as fa
 import forensics as fx
+import lbsnap
 import sharecard
 import ui
 
@@ -55,6 +56,10 @@ elif _stale(fa):
     fa = importlib.reload(fa)
 if _stale(ui):
     ui = importlib.reload(ui)
+if _stale(sharecard):
+    sharecard = importlib.reload(sharecard)
+if _stale(lbsnap):
+    lbsnap = importlib.reload(lbsnap)
 
 st.set_page_config(
     page_title="10-K Forensic Auditor · Owner earnings & accounting red flags",
@@ -91,30 +96,74 @@ PRETTY_NAMES = dict(POPULAR_SEARCH) | {
     "MS": "Morgan Stanley", "BLK": "BlackRock", "C": "Citigroup", "WFC": "Wells Fargo", "QCOM": "Qualcomm",
 }
 KNOWN_LOGOS = {"MSFT", "NVDA", "AMZN", "COST", "KO", "AAPL", "TSLA", "META"}
-# The home page's leaderboard: 50 well-known US companies the score suits (no banks or insurers), each scored with
-# the default settings, exactly as its own report scores it. Groups are fixed here rather than taken from Yahoo,
-# whose profile call is often blocked on shared cloud servers.
+# The home page's leaderboard: the 200 biggest S&P 500 companies the score suits, biggest first, covering all 11
+# sectors. Left out: banks, insurers, asset managers, exchanges and REITs, which earn money on their balance sheets, so
+# owner earnings doesn't describe them (the app says "not a fit" for them). Each is scored with the default settings,
+# exactly as its own report scores it. Sectors are fixed here rather than taken from Yahoo, whose profile call is often
+# blocked on shared cloud servers. Refresh the list once or twice a year from the S&P 500 weights.
+_T, _C, _CC, _S, _H, _I = "Tech", "Communication", "Consumer cyclical", "Consumer staples", "Healthcare", "Industrials"
+_E, _M, _U, _F, _R = "Energy", "Materials", "Utilities", "Financials", "Real estate"
+LB_SECTORS = [_T, _C, _CC, _S, _H, _I, _E, _M, _U, _F, _R]
 LEADERBOARD = [
-    ("AAPL", "Apple", "Tech"), ("MSFT", "Microsoft", "Tech"), ("NVDA", "NVIDIA", "Tech"), ("AVGO", "Broadcom", "Tech"),
-    ("ORCL", "Oracle", "Tech"), ("ADBE", "Adobe", "Tech"), ("CRM", "Salesforce", "Tech"), ("AMD", "AMD", "Tech"),
-    ("INTC", "Intel", "Tech"), ("QCOM", "Qualcomm", "Tech"), ("CSCO", "Cisco", "Tech"), ("IBM", "IBM", "Tech"),
-    ("V", "Visa", "Tech"), ("MA", "Mastercard", "Tech"),
-    ("GOOGL", "Alphabet", "Internet & media"), ("META", "Meta Platforms", "Internet & media"),
-    ("NFLX", "Netflix", "Internet & media"), ("DIS", "Walt Disney", "Internet & media"),
-    ("T", "AT&T", "Internet & media"), ("VZ", "Verizon", "Internet & media"),
-    ("AMZN", "Amazon", "Consumer"), ("TSLA", "Tesla", "Consumer"), ("COST", "Costco", "Consumer"),
-    ("WMT", "Walmart", "Consumer"), ("HD", "Home Depot", "Consumer"), ("MCD", "McDonald's", "Consumer"),
-    ("NKE", "Nike", "Consumer"), ("SBUX", "Starbucks", "Consumer"), ("KO", "Coca-Cola", "Consumer"),
-    ("PEP", "PepsiCo", "Consumer"), ("PG", "Procter & Gamble", "Consumer"), ("TGT", "Target", "Consumer"),
-    ("LLY", "Eli Lilly", "Healthcare"), ("JNJ", "Johnson & Johnson", "Healthcare"), ("MRK", "Merck", "Healthcare"),
-    ("ABBV", "AbbVie", "Healthcare"), ("PFE", "Pfizer", "Healthcare"), ("TMO", "Thermo Fisher", "Healthcare"),
-    ("ABT", "Abbott", "Healthcare"), ("AMGN", "Amgen", "Healthcare"),
-    ("CAT", "Caterpillar", "Industrials & energy"), ("DE", "Deere", "Industrials & energy"),
-    ("BA", "Boeing", "Industrials & energy"), ("GE", "GE Aerospace", "Industrials & energy"),
-    ("HON", "Honeywell", "Industrials & energy"), ("UPS", "UPS", "Industrials & energy"),
-    ("LMT", "Lockheed Martin", "Industrials & energy"), ("RTX", "RTX", "Industrials & energy"),
-    ("XOM", "Exxon Mobil", "Industrials & energy"), ("CVX", "Chevron", "Industrials & energy"),
+    ("AAPL", "Apple", _T), ("MSFT", "Microsoft", _T), ("NVDA", "NVIDIA", _T), ("AMZN", "Amazon", _CC),
+    ("AVGO", "Broadcom", _T), ("META", "Meta Platforms", _C), ("GOOGL", "Alphabet", _C), ("TSLA", "Tesla", _CC),
+    ("LLY", "Eli Lilly", _H), ("WMT", "Walmart", _S), ("V", "Visa", _F), ("MU", "Micron", _T), ("AMD", "AMD", _T),
+    ("XOM", "Exxon Mobil", _E), ("JNJ", "Johnson & Johnson", _H), ("MA", "Mastercard", _F), ("CSCO", "Cisco", _T),
+    ("ABBV", "AbbVie", _H), ("PLTR", "Palantir", _T), ("COST", "Costco", _S), ("CVX", "Chevron", _E),
+    ("PANW", "Palo Alto Networks", _T), ("KO", "Coca-Cola", _S), ("PG", "Procter & Gamble", _S),
+    ("GE", "GE Aerospace", _I), ("ORCL", "Oracle", _T), ("MRK", "Merck", _H), ("HD", "Home Depot", _CC),
+    ("UNH", "UnitedHealth", _H), ("INTC", "Intel", _T), ("ANET", "Arista Networks", _T), ("PM", "Philip Morris", _S),
+    ("RTX", "RTX", _I), ("CRWD", "CrowdStrike", _T), ("TMO", "Thermo Fisher", _H), ("IBM", "IBM", _T),
+    ("CAT", "Caterpillar", _I), ("TXN", "Texas Instruments", _T), ("NFLX", "Netflix", _C), ("AMGN", "Amgen", _H),
+    ("AMAT", "Applied Materials", _T), ("LIN", "Linde", _M), ("DIS", "Walt Disney", _C), ("LRCX", "Lam Research", _T),
+    ("DELL", "Dell", _T), ("GEV", "GE Vernova", _I), ("VZ", "Verizon", _C), ("GILD", "Gilead", _H),
+    ("MCD", "McDonald's", _CC), ("APH", "Amphenol", _T), ("PEP", "PepsiCo", _S), ("ABT", "Abbott", _H),
+    ("KLAC", "KLA", _T), ("TMUS", "T-Mobile US", _C), ("NEE", "NextEra Energy", _U), ("UNP", "Union Pacific", _I),
+    ("QCOM", "Qualcomm", _T), ("ADI", "Analog Devices", _T), ("DE", "Deere", _I), ("DHR", "Danaher", _H),
+    ("T", "AT&T", _C), ("COP", "ConocoPhillips", _E), ("APP", "AppLovin", _T), ("TJX", "TJX", _CC),
+    ("FTNT", "Fortinet", _T), ("PFE", "Pfizer", _H), ("ISRG", "Intuitive Surgical", _H),
+    ("LMT", "Lockheed Martin", _I), ("MRVL", "Marvell", _T), ("STX", "Seagate", _T), ("SPGI", "S&P Global", _F),
+    ("ACN", "Accenture", _T), ("VRTX", "Vertex", _H), ("WDC", "Western Digital", _T), ("MO", "Altria", _S),
+    ("ETN", "Eaton", _I), ("MCK", "McKesson", _H), ("BA", "Boeing", _I), ("ADP", "ADP", _I),
+    ("CRM", "Salesforce", _T), ("LOW", "Lowe's", _CC), ("SBUX", "Starbucks", _CC), ("PH", "Parker-Hannifin", _I),
+    ("UBER", "Uber", _I), ("BMY", "Bristol Myers Squibb", _H), ("MDT", "Medtronic", _H), ("SYK", "Stryker", _H),
+    ("BKNG", "Booking", _CC), ("NEM", "Newmont", _M), ("SO", "Southern Co.", _U), ("REGN", "Regeneron", _H),
+    ("HCA", "HCA Healthcare", _H), ("ABNB", "Airbnb", _CC), ("VLO", "Valero", _E), ("MAR", "Marriott", _CC),
+    ("CVS", "CVS Health", _H), ("GD", "General Dynamics", _I), ("MPC", "Marathon Petroleum", _E),
+    ("MRNA", "Moderna", _H), ("PSX", "Phillips 66", _E), ("DUK", "Duke Energy", _U), ("PWR", "Quanta Services", _I),
+    ("HWM", "Howmet Aerospace", _I), ("UPS", "UPS", _I), ("MMM", "3M", _I), ("CEG", "Constellation Energy", _U),
+    ("CMCSA", "Comcast", _C), ("WM", "Waste Management", _I), ("MSI", "Motorola Solutions", _T),
+    ("WMB", "Williams", _E), ("CTAS", "Cintas", _I), ("CSX", "CSX", _I), ("GLW", "Corning", _T),
+    ("EMR", "Emerson", _I), ("MNST", "Monster Beverage", _S), ("TT", "Trane", _I), ("ECL", "Ecolab", _M),
+    ("ELV", "Elevance Health", _H), ("JCI", "Johnson Controls", _I), ("MCO", "Moody's", _F),
+    ("NOW", "ServiceNow", _T), ("SHW", "Sherwin-Williams", _M), ("NOC", "Northrop Grumman", _I),
+    ("MDLZ", "Mondelez", _S), ("RCL", "Royal Caribbean", _CC), ("ITW", "Illinois Tool Works", _I),
+    ("SNPS", "Synopsys", _T), ("HLT", "Hilton", _CC), ("ADBE", "Adobe", _T), ("EOG", "EOG Resources", _E),
+    ("CDNS", "Cadence", _T), ("CL", "Colgate-Palmolive", _S), ("GM", "General Motors", _CC),
+    ("DASH", "DoorDash", _CC), ("KMI", "Kinder Morgan", _E), ("NSC", "Norfolk Southern", _I),
+    ("HON", "Honeywell", _I), ("RSG", "Republic Services", _I), ("FDX", "FedEx", _I), ("TGT", "Target", _S),
+    ("INTU", "Intuit", _T), ("FCX", "Freeport-McMoRan", _M), ("ORLY", "O'Reilly Automotive", _CC),
+    ("TDG", "TransDigm", _I), ("VRT", "Vertiv", _I), ("DDOG", "Datadog", _T), ("CI", "Cigna", _H),
+    ("URI", "United Rentals", _I), ("SLB", "SLB", _E), ("MPWR", "Monolithic Power", _T), ("COR", "Cencora", _H),
+    ("TRGP", "Targa Resources", _E), ("AEP", "American Electric Power", _U), ("NXPI", "NXP", _T),
+    ("GWW", "Grainger", _I), ("BSX", "Boston Scientific", _H), ("APD", "Air Products", _M),
+    ("CAH", "Cardinal Health", _H), ("LNG", "Cheniere", _E), ("NUE", "Nucor", _M), ("ROST", "Ross Stores", _CC),
+    ("KMB", "Kimberly-Clark", _S), ("CMI", "Cummins", _I), ("EW", "Edwards Lifesciences", _H), ("OKE", "ONEOK", _E),
+    ("D", "Dominion Energy", _U), ("CRH", "CRH", _M), ("IDXX", "IDEXX", _H), ("BDX", "Becton Dickinson", _H),
+    ("GRMN", "Garmin", _CC), ("DAL", "Delta Air Lines", _I), ("HUM", "Humana", _H), ("OXY", "Occidental", _E),
+    ("SRE", "Sempra", _U), ("XEL", "Xcel Energy", _U), ("ETR", "Entergy", _U), ("DVN", "Devon Energy", _E),
+    ("F", "Ford", _CC), ("VST", "Vistra", _U), ("NKE", "Nike", _CC), ("FANG", "Diamondback", _E),
+    ("AZO", "AutoZone", _CC), ("KDP", "Keurig Dr Pepper", _S), ("MSCI", "MSCI", _F), ("CMG", "Chipotle", _CC),
+    ("EXC", "Exelon", _U), ("LYV", "Live Nation", _C), ("VEEV", "Veeva", _H), ("YUM", "Yum! Brands", _CC),
+    ("EBAY", "eBay", _CC), ("CBRE", "CBRE", _R), ("CSGP", "CoStar", _R), ("TTWO", "Take-Two", _C),
+    ("CHTR", "Charter", _C), ("VMC", "Vulcan Materials", _M), ("MLM", "Martin Marietta", _M), ("KR", "Kroger", _S),
+    ("HSY", "Hershey", _S), ("GIS", "General Mills", _S), ("SYY", "Sysco", _S),
 ]
+LB_TICKERS = {t for t, _, _ in LEADERBOARD}
+LB_SNAPSHOT_URL = os.environ.get(
+    "LB_SNAPSHOT_URL", "https://raw.githubusercontent.com/HrishabBhatia/10k-forensic-auditor/lb-data/leaderboard.json")
+
+
 def _desc(v) -> float:
     """Sort key for 'biggest first' with missing values last."""
     return -v if v is not None and pd.notna(v) else float("inf")
@@ -244,7 +293,8 @@ def _yahoo_statements(ticker: str):
     raise last_err
 
 
-@st.cache_data(ttl=21600, max_entries=300, show_spinner=False)  # statements change a few times a year
+@st.cache_data(ttl=21600, max_entries=320, show_spinner=False)  # statements change a few times a year
+# (320: room for the leaderboard's 200 companies plus visitors' other reports)
 def load_financials(ticker: str, source: str, ua: str, facts_version: str = fx.SEC_FACTS_VERSION) -> dict:
     errors = []
     if source in ("Auto", "Yahoo Finance"):
@@ -262,7 +312,7 @@ def load_financials(ticker: str, source: str, ua: str, facts_version: str = fx.S
         raise RuntimeError(" · ".join(errors)) from e
 
 
-@st.cache_data(ttl=21600, max_entries=200, show_spinner=False)
+@st.cache_data(ttl=21600, max_entries=280, show_spinner=False)
 def load_sec_frames(ticker: str, ua: str, facts_version: str = fx.SEC_FACTS_VERSION) -> dict:
     """The statements as filed with the SEC (XBRL company facts). Used as the data source when picked, and
     otherwise as the cross-check on Yahoo's numbers. Only the small frames are cached, not the multi-MB JSON."""
@@ -702,13 +752,21 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple,
 @st.cache_resource
 def _lb_state() -> dict:
     """The leaderboard, shared by every visitor: scored in the background, kept for LB_TTL, and served stale
-    while a fresh run is under way, so the home page never waits on it."""
-    return {"rows": None, "at": 0.0, "scored": 0.0, "running": False, "done": 0, "lock": threading.Lock()}
+    while a fresh run is under way, so the home page never waits on it. `partial` fills up during the very first
+    run (no saved copy), so the table appears company by company instead of after the whole run."""
+    return {"rows": None, "at": 0.0, "scored": 0.0, "running": False, "done": 0, "partial": [],
+            "seeded": False, "lock": threading.Lock()}
+
+
+CARRY_MAX = 36 * 3600  # a company that fails to load keeps its last good row for up to this long
 
 
 def _lb_run(ua: str):
     s = _lb_state()
     n = len(LEADERBOARD)
+    with s["lock"]:
+        prev = {r["ticker"]: r for r in (s["rows"] or [])
+                if not r.get("error") and s.get("version") == fx.SCORE_VERSION}
 
     def one(t: str) -> dict:
         args = (t, "Auto", ua, 4, "total", DEFAULT_TH, fx.SCORE_VERSION)
@@ -720,12 +778,19 @@ def _lb_run(ua: str):
                 r = peer_summary(*args)
         except Exception as e:
             r = {"ticker": t, "error": str(e)[:160]}
-        try:
-            logo_light(t)  # cached here so the leaderboard can give white logos a dark tile without waiting
-        except Exception:
-            pass
+        if r.get("error") and t in prev and time.time() - (prev[t].get("at") or 0) < CARRY_MAX:
+            r = prev[t]  # a passing Yahoo or SEC hiccup doesn't drop a company off the board
+        elif not r.get("error"):
+            try:
+                # cached here so the table can give white logos a dark tile without a request per row
+                light = logo_light(t)
+            except Exception:
+                light = False
+            r = {**r, "light": light, "at": time.time()}
         with s["lock"]:
             s["done"] += 1
+            if s["rows"] is None or s.get("version") != fx.SCORE_VERSION:
+                s["partial"].append(r)
         return r
 
     try:
@@ -741,8 +806,27 @@ def _lb_run(ua: str):
                 s["rows"], s["scored"], s["version"] = rows, time.time(), fx.SCORE_VERSION
             # a run that lost many companies (Yahoo blocking a burst) is retried in 15 minutes, not 6 hours
             s["at"] = time.time() if good >= 0.8 * n else time.time() - LB_TTL + 900
+            s["partial"] = []
     finally:
         s["running"] = False
+
+
+def _lb_seed(s: dict) -> None:
+    """Once per server start: load the saved copy (see lbsnap.py) so the table shows at once. It's rescored in the
+    background as soon as it's older than LB_TTL, like any other copy."""
+    s["seeded"] = True
+    if not LB_SNAPSHOT_URL:
+        return
+    try:
+        r = requests.get(LB_SNAPSHOT_URL, timeout=4)
+        got = lbsnap.load(r.text, fx.SCORE_VERSION, LB_TICKERS) if r.ok else None
+    except Exception:
+        got = None
+    if got:
+        rows, scored = got
+        s["rows"], s["scored"], s["version"] = rows, scored, fx.SCORE_VERSION
+        # missing a lot of today's list (it changed since the copy was saved): rescore now rather than in 6 hours
+        s["at"] = scored if len(rows) >= 0.9 * len(LEADERBOARD) else 0.0
 
 
 def search_scores() -> dict:
@@ -760,17 +844,22 @@ def search_scores() -> dict:
     return out
 
 
-def leaderboard(ua: str) -> tuple[list | None, float, bool, int]:
-    """(rows or None, when they were scored, whether a run is under way, companies done so far in that run).
-    Starts a background run when the rows are missing or older than LB_TTL."""
+def leaderboard(ua: str) -> tuple[list | None, float, bool, int, bool]:
+    """(rows, when they were scored, whether a run is under way, companies done so far in that run, complete).
+    Before the first full run finishes, rows are the companies scored so far (complete is False), or None when
+    none are. Starts a background run when the rows are missing or older than LB_TTL."""
     s = _lb_state()
     with s["lock"]:
+        if not s["seeded"]:
+            _lb_seed(s)
         stale = (s["rows"] is None or time.time() - s["at"] > LB_TTL or s.get("version") != fx.SCORE_VERSION)
         if stale and not s["running"]:
             s["running"], s["done"] = True, 0
             _pool().submit(_lb_run, ua)
         current = s.get("version") == fx.SCORE_VERSION  # never show rows scored by an older model
-        return (s["rows"] if current else None), s["scored"], s["running"], s["done"]
+        if s["rows"] is not None and current:
+            return s["rows"], s["scored"], s["running"], s["done"], True
+        return (list(s["partial"]) or None), s["scored"], s["running"], s["done"], False
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -895,8 +984,9 @@ def leaderboard_map(rows: list[dict], group_of: dict, short: dict) -> go.Figure:
         textfont=dict(family=FONT, size=15, color=["#334155" if i.startswith("g:") else "#FFFFFF" for i in ids]),
         hovertext=hover, hoverinfo="text",
         pathbar=dict(visible=False), tiling=dict(packing="squarify"), root=dict(color="rgba(0,0,0,0)")))
-    fig.update_layout(height=560, margin=dict(l=0, r=0, t=6, b=0), paper_bgcolor="rgba(0,0,0,0)",
-                      font=dict(family=FONT, size=13, color="#334155"),
+    fig.update_layout(height=560 if len(rows) <= 60 else 760, margin=dict(l=0, r=0, t=6, b=0),
+                      paper_bgcolor="rgba(0,0,0,0)", font=dict(family=FONT, size=13, color="#334155"),
+                      uniformtext=dict(minsize=9, mode="hide"),  # tiny tiles drop their label instead of a smudge
                       hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="#CBD5E1", font=dict(family=FONT, color="#0F172A")))
     return fig
 
@@ -941,6 +1031,13 @@ def badge(f: fx.Flag) -> str:
 # ---------------------------------------------------------------------------
 # State: ?ticker=NVDA in the URL makes every audit shareable
 # ---------------------------------------------------------------------------
+
+# For the hourly keep-awake job: the latest complete leaderboard scores as JSON, which it saves to the lb-data branch
+# so a restarted app can show the table at once (see lbsnap.py). Nothing is saved until a full run exists.
+if st.query_params.get("lb") == "json":
+    _r, _sc, _, _, _complete = leaderboard(secret("SEC_USER_AGENT"))
+    st.code(lbsnap.export(_r if _complete else None, fx.SCORE_VERSION, _sc, len(LEADERBOARD)), language=None)
+    st.stop()
 
 ss = st.session_state
 if "ticker" not in ss:
@@ -1120,26 +1217,34 @@ if not ss["ticker"]:
     market_cards()
 
     show(ui.section_head("Leaderboard", "Whose profit is most backed by cash?",
-                         f"{len(LEADERBOARD)} of the best-known US companies, each scored out of 10 by exactly the same "
-                         "tests as a full audit. Pick a company to see why it scored what it did.", anchor="leaderboard"))
+                         f"{len(LEADERBOARD)} of the biggest S&P 500 companies, across all 11 sectors, each scored out "
+                         "of 10 by exactly the same tests as a full audit. Pick a company to see why it scored what "
+                         "it did.", anchor="leaderboard"))
     _lb_ua = secret("SEC_USER_AGENT")
-    _lb_first = leaderboard(_lb_ua)[0]
+    _lb_complete = leaderboard(_lb_ua)[4]
 
-    # Polls every few seconds only while the very first scoring run is under way (after a restart)
-    @st.fragment(run_every=3 if _lb_first is None else None)
+    # Polls every few seconds only while the very first scoring run is under way (after a restart with no saved
+    # copy, or after a change to the score model): the table fills in as companies are scored.
+    @st.fragment(run_every=3 if not _lb_complete else None)
     def leaderboard_section():
-        rows, scored, running, done = leaderboard(_lb_ua)
+        rows, scored, running, done, complete = leaderboard(_lb_ua)
         if rows is None:
             show(ui.lb_loading(done, len(LEADERBOARD)))
             return
-        if _lb_first is None:  # the first run just finished: redraw the page once so this section stops polling
+        if complete and not _lb_complete:  # the first run just finished: redraw once so this section stops polling
             st.rerun(scope="app")
         group_of = {t: g for t, _, g in LEADERBOARD}
         short = {t: n for t, n, _ in LEADERBOARD}
-        ok_rows = sorted((r for r in rows if not r.get("error") and r.get("score") is not None),
+        ok_rows = sorted((r for r in rows if not r.get("error") and r.get("score") is not None
+                          and r["ticker"] in group_of),
                          key=lambda r: (-r["score"], -(r["oe_ni"] if pd.notna(r.get("oe_ni")) else -9)))
-        unscored = [r["ticker"] for r in rows if r.get("error") or r.get("score") is None]
-        groups = ["All"] + list(dict.fromkeys(g for _, _, g in LEADERBOARD))
+        not_fit = [r["ticker"] for r in rows if not r.get("error") and r.get("financial")]
+        unscored = [r["ticker"] for r in rows
+                    if (r.get("error") or r.get("score") is None) and r["ticker"] not in not_fit]
+        if not complete:
+            show(ui.lb_loading(done, len(LEADERBOARD), partial=True))
+        present = {group_of.get(r["ticker"]) for r in ok_rows}
+        groups = ["All"] + [g for g in LB_SECTORS if g in present]
         grp = st.pills("Sector", groups, default="All", key="lb_group", label_visibility="collapsed") or "All"
         c2, c_sort, c3 = st.columns([1.1, 1.9, 1.3], vertical_alignment="center")
         with c2:
@@ -1150,11 +1255,11 @@ if not ss["ticker"]:
             sort_by = st.selectbox("Sort by", list(LB_SORTS), key="lb_sort", label_visibility="collapsed",
                                    format_func=lambda k: f"Sort by: {k}", disabled=view != "Table")
         with c3:
-            # always drawn (greyed out when a sector or the map already shows everything), so the switch keeps
-            # its position when you change view or sector and come back
-            _all_na = grp != "All" or view != "Table"
-            show_all = st.toggle(f"Show all {len(ok_rows)}", key="lb_all", disabled=_all_na) or _all_na
-        shown = [r for r in ok_rows if grp == "All" or group_of.get(r["ticker"]) == grp]
+            # always drawn (greyed out on the map, which shows everything), so the switch keeps its position when
+            # you change view or sector and come back
+            shown = [r for r in ok_rows if grp == "All" or group_of.get(r["ticker"]) == grp]
+            _all_na = view != "Table" or len(shown) <= 10
+            show_all = st.toggle("Show all", key="lb_all", disabled=_all_na) or _all_na
         if view == "Table" and sort_by != "Score":
             shown = sorted(shown, key=LB_SORTS[sort_by])
         if view == "Map":
@@ -1171,7 +1276,8 @@ if not ss["ticker"]:
         items = [{
             "rank": 1 + sum(o["score"] > r["score"] for o in ok_rows), "ticker": r["ticker"],
             "name": short.get(r["ticker"], r["name"]), "group": group_of.get(r["ticker"], ""),
-            "logo": f"https://financialmodelingprep.com/image-stock/{r['ticker']}.png", "light": logo_light(r["ticker"]),
+            "logo": f"https://financialmodelingprep.com/image-stock/{r['ticker']}.png",
+            "light": bool(r.get("light")),  # worked out while scoring, so the table never waits on a logo
             "link": f"{APP_URL}/?ticker={r['ticker']}", "score": r["score"], "level": r["level"], "head": r["head"],
             "cash": pct(r.get("oe_ni")),
             "flags": f"{r['red']} / {r['amber']}", "years": r["years"], "yield": pct(r.get("oe_yield")),
@@ -1180,13 +1286,18 @@ if not ss["ticker"]:
             show(ui.leaderboard_table(items))
         mins = max(0, int((time.time() - scored) / 60))
         ago = "just now" if mins < 2 else f"{mins} minutes ago" if mins < 90 else f"{round(mins / 60)} hours ago"
-        note = (f"Scored {ago} with the default settings, from each company's last four annual reports (checked "
-                "against its SEC filings). The rank is always the score rank, whatever the sort; ties share a rank. Cash backing is owner earnings ÷ net income over those "
-                "years; owner-earnings yield is owner earnings ÷ market cap. A high score means reported profit is "
-                "backed by cash, not that the stock is cheap: this is research, not investment advice.")
-        if unscored:
+        note = ((f"Scored {ago}" if complete else "Being scored now")
+                + " with the default settings, from each company's last four annual reports (checked against its "
+                "SEC filings). The rank is always the score rank, whatever the sort; ties share a rank. Cash backing "
+                "is owner earnings ÷ net income over those years; owner-earnings yield is owner earnings ÷ market "
+                "cap. A high score means reported profit is backed by cash, not that the stock is cheap: this is "
+                "research, not investment advice. Banks, insurers, exchanges and REITs aren't on the list: they earn "
+                "money on their balance sheets, so owner earnings doesn't describe them.")
+        if unscored and complete:
             note += (f" Couldn't score {', '.join(unscored)} this time (their data didn't load); they're retried on "
                      "the next refresh.")
+        if not_fit:
+            note += f" Left out as not a fit for these tests: {', '.join(not_fit)}."
         show(f"<div class='note'>{html.escape(note)}</div>")
 
     leaderboard_section()
@@ -1864,16 +1975,16 @@ with tab_s:
         if _lost["max"] - _lost["points"] >= 0.5:
             _sn += (f" Most points lost on: {_lost['label'].split(' (')[0].split(':')[0]} "
                     f"({_lost['points']:.1f} of {_lost['max']:.1f}).")
-        # Its place on the home-page leaderboard, when it's one of the 50 and this report uses the same settings
+        # Its place on the home-page leaderboard, when it's on it and this report uses the same settings
         _lbr = _lb_state()["rows"] if _lb_state().get("version") == fx.SCORE_VERSION else None
-        if (_lbr and ticker in {t for t, _, _ in LEADERBOARD} and cfg["src_key"] == "Auto" and years == 4
+        if (_lbr and ticker in LB_TICKERS and cfg["src_key"] == "Auto" and years == 4
                 and capex_basis == "total" and tuple(sorted(thresholds.items())) == DEFAULT_TH):
             _scored = [r["score"] for r in _lbr if not r.get("error") and r.get("score") is not None]
             if _scored:
                 _rank = 1 + sum(x > qscore["score"] for x in _scored)
-                _rank_line = f"Ranks #{_rank} of {len(_scored)} well-known US companies"
+                _rank_line = f"Ranks #{_rank} of {len(_scored)} big S&P 500 companies"
                 _sn += (f" Ranks {_rank} of {len(_scored)} on the home "
-                        "page's leaderboard of well-known US companies.")
+                        "page's leaderboard of big S&P 500 companies.")
         show(f"<div class='note'>{html.escape(_sn)}</div>")
 
         # A picture of the score to post (Instagram, LinkedIn): same numbers as the report
