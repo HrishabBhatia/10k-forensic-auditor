@@ -136,4 +136,6 @@ forensics.sec_filing_events = _fake_events
 forensics.sec_revenue_by_currency = lambda t, ua=None: (
     {"EUR": {"2025-08-31": 275e9, "2024-09-01": 254e9, "2023-09-03": 242e9}, "USD": {"2025-08-31": 300e9}}
     if t == "FORN" else {})
+# No saved leaderboard copy from GitHub unless a test serves one itself
+os.environ.setdefault("LB_SNAPSHOT_URL", "")
 runpy.run_path(os.path.join(ROOT, "app.py"), run_name="__main__")

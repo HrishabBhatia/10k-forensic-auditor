@@ -235,17 +235,23 @@ import re as _re
 _scores = [float(x) for x in _re.findall(r"<td class='num'><b>(\d+\.\d)</b></td>", blob)]
 ok(len(_scores) >= 3 and _scores[1:] == sorted(_scores[1:], reverse=True), f"rivals are ranked by score ({_scores})")
 
-# Home-page leaderboard: scored in the background, then served to everyone from one shared copy
+# Home-page leaderboard: scored in the background, then served to everyone from one shared copy. Caches cleared first,
+# as after a restart with no saved copy, so the first run is watched from the start.
 import time as _time
+import streamlit as _st
+_st.cache_data.clear(); _st.cache_resource.clear()
 at = fresh()
 ok(not at.exception and "Whose profit is most backed by cash?" in text(at) and 'href="#leaderboard"' in text(at),
    "the home page has a leaderboard section, linked from the top bar")
-for _ in range(60):
-    if 'class="rk"' in text(at):
+_saw_partial = False
+for _ in range(90):
+    if "Scored just now" in text(at):
         break
+    _saw_partial |= 'class="rk"' in text(at) and "The table fills in as they finish" in text(at)
     _time.sleep(2)
     at = fresh()
 _lb = text(at)
+ok(_saw_partial, "during the first scoring run the table fills in company by company, with a progress line")
 ok(not at.exception and _lb.count('class="rk"') == 10, f"the leaderboard shows the top 10 ({_lb.count('class=\"rk\"')})")
 ok("Scored just now with the default settings" in _lb and "?ticker=AAPL' target" not in _lb
    and 'href="https://10k-forensic-auditor.streamlit.app/?ticker=AAPL" target="_top"' in _lb,
@@ -253,16 +259,16 @@ ok("Scored just now with the default settings" in _lb and "?ticker=AAPL' target"
 _lbs = [float(x) for x in re.findall(r'<div class="lb-sc"><b>(\d+\.\d)</b>', _lb)]
 ok(len(_lbs) == 10 and _lbs == sorted(_lbs, reverse=True), "leaderboard rows are in score order")
 at.toggle(key="lb_all").set_value(True).run()
-ok(not at.exception and text(at).count('class="rk"') == 50, "Show all lists all 50 companies")
+ok(not at.exception and text(at).count('class="rk"') == 200, "Show all lists all 200 companies")
 at.button_group(key="lb_group").set_value("Healthcare").run()
 _hc = text(at)
-ok(not at.exception and _hc.count('class="rk"') == 8 and "Eli Lilly · Healthcare" in _hc and "Apple · Tech" not in _hc,
+ok(not at.exception and _hc.count('class="rk"') == 31 and "Eli Lilly · Healthcare" in _hc and "Apple · Tech" not in _hc,
    "the sector pills filter the leaderboard")
 at.button_group(key="lb_group").set_value("All").run()
 at.selectbox(key="lb_sort").set_value("Fewest red flags").run()
 _sorted = text(at)
 _fl = [tuple(map(int, x)) for x in re.findall(r'<td class="num">(\d+) / (\d+)</td>', _sorted)]
-ok(not at.exception and _sorted.count('class="rk"') == 50 and _fl == sorted(_fl)
+ok(not at.exception and _sorted.count('class="rk"') == 200 and _fl == sorted(_fl)
    and "The rank is always the score rank" in _sorted, "the leaderboard sorts by fewest red flags")
 at.selectbox(key="lb_sort").set_value("Score").run()
 at.button_group(key="lb_view").set_value("Map").run()
@@ -272,18 +278,49 @@ ok(not at.exception and "Each tile is a company" in _mp and 'class="rk"' not in 
    and any('"treemap"' in c.proto.spec or "treemap" in c.proto.spec for c in _charts),
    "the leaderboard's Map view draws a treemap instead of the table")
 at.button_group(key="lb_view").set_value("Table").run()
-ok(not at.exception and text(at).count('class="rk"') == 50, "switching back to Table brings the rows back")
+ok(not at.exception and text(at).count('class="rk"') == 200, "switching back to Table brings the rows back")
 at = fresh("COST")
 _md = text(at)
 ok(any("scatterpolar" in c.proto.spec for c in at.get("plotly_chart")), "the Scores tab draws the score's shape (radar)")
 _rank = re.search(r"Ranks (\d+) of (\d+) on the home page", _md)
-ok(_rank is not None and _rank.group(2) == "50", "a leaderboard company's report says where it ranks")
+ok(_rank is not None and _rank.group(2) == "200", "a leaderboard company's report says where it ranks")
 _rep = re.search(r"#### Score: (\d+\.\d) out of 10", _md)
 ok(_rep is not None and _lbs and float(_rep.group(1)) == _lbs[0],
    "the report's score matches its leaderboard score (same SEC cross-check in both)")
 ok("Most points lost on: " in _md, "the score breakdown names where most points were lost")
 at = fresh("USCO")
 ok("on the home page's leaderboard" not in text(at), "companies outside the leaderboard don't claim a rank")
+
+# ?lb=json: the latest complete scores, which the hourly job saves so a restarted app shows the table at once
+import json as _json
+_ex = AppTest.from_file(H, default_timeout=60); _ex.query_params["lb"] = "json"; _ex.run()
+_snap = _json.loads(_ex.code[0].value) if _ex.code else {}
+ok(not _ex.exception and _snap.get("complete") is True and len(_snap.get("rows", [])) == 200
+   and _snap["total"] == 200 and all("light" in r and "at" in r for r in _snap["rows"]),
+   "?lb=json gives all 200 scored companies for the saved copy")
+
+# A restarted app loads the saved copy and shows it straight away (no scoring wait)
+import http.server, socketserver, threading as _th, streamlit as _st
+_src = open(os.path.join(os.path.dirname(HERE), "app.py")).read()
+_tick = re.findall(r'\("([A-Z]+)", "[^"]+", _[A-Z]+\)', _src)
+_copy = {**_snap, "scored": _time.time() - 600,
+         "rows": [{**r, "head": "From the saved copy", "score": 7.7} for r in _snap["rows"] if r["ticker"] in _tick][:190]}
+class _Srv(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = _json.dumps(_copy).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+_httpd = socketserver.TCPServer(("127.0.0.1", 0), _Srv)
+_th.Thread(target=_httpd.serve_forever, daemon=True).start()
+os.environ["LB_SNAPSHOT_URL"] = f"http://127.0.0.1:{_httpd.server_address[1]}/leaderboard.json"
+_st.cache_resource.clear()
+at = fresh()
+_t0 = text(at)
+ok(not at.exception and _t0.count('class="rk"') == 10 and "From the saved copy" in _t0 and "Scored 10 minutes ago" in _t0
+   and "fills in" not in _t0, "after a restart the leaderboard shows the saved copy at once")
+os.environ["LB_SNAPSHOT_URL"] = ""
+_httpd.shutdown()
 
 # Share card: offered on scored reports (Scores tab and Export), never on financials
 at = fresh("COST")

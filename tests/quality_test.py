@@ -794,7 +794,7 @@ import sharecard as _sc
 _png_card = _sc.render("Test Wholesale Corporation With A Very Long Legal Name Incorporated", "USCO",
                        "USCO · Discount Stores · FY2022–FY2025", 7.4, "Solid", "Cash-backed, with warnings", "amber",
                        [("99%", "of profit backed by owner cash"), ("1 / 1", "red / amber flags"),
-                        ("2.9%", "owner-earnings yield")], "Ranks #12 of 50 well-known US companies", "29 Dec 2026")
+                        ("2.9%", "owner-earnings yield")], "Ranks #12 of 200 big S&P 500 companies", "29 Dec 2026")
 _im = _Image.open(_io.BytesIO(_png_card))
 ok(_im.size == (1080, 1350) and _im.format == "PNG", "the score card is a 1080 x 1350 PNG")
 ok(isinstance(_sc._font("ExtraBold", 40), _sc.ImageFont.FreeTypeFont) and "Inter" in _sc._font("ExtraBold", 40).getname()[0],
@@ -813,6 +813,34 @@ _story = _Image.open(_io.BytesIO(_sc.render("Test Wholesale Corporation", "USCO"
 ok(_story.size == (1080, 1920), "the story version is a full-screen 1080 x 1920")
 _sp = _story.convert("RGB").getpixel((540, 1920 // 2 - 40 - 1350 // 2 + 560 - 196 + 15))
 ok(_sp[2] > 200 and _sp[0] < 100, f"the story centres the same card, ring included ({_sp})")
+
+
+
+# --- Round 15: leaderboard saved copy (lbsnap) ---
+import json as _js, time as _tm
+import lbsnap
+_rows = [{"ticker": "AAA", "score": 7.5, "head": "Profit backed by cash", "level": "green", "oe_ni": float("nan"),
+          "red": 0, "amber": 1, "mcap": np.float64(3e11), "m": None},
+         {"ticker": "BBB", "score": 5.0, "head": "Mixed", "level": "amber", "oe_ni": 0.9, "red": 1, "amber": 0},
+         {"ticker": "CCC", "error": "rate limited"}]
+_txt = lbsnap.export(_rows, "v1", _tm.time() - 60, 3)
+_d = _js.loads(_txt)
+ok(_d["complete"] and len(_d["rows"]) == 2 and _d["rows"][0]["oe_ni"] is None and _d["rows"][0]["mcap"] == 3e11,
+   "the saved copy keeps only scored companies and writes NaN as null (strict JSON)")
+ok(_js.loads(lbsnap.export(None, "v1", 0, 3))["complete"] is False, "no copy is marked complete before a full run")
+_got = lbsnap.load(_txt, "v1", {"AAA", "BBB", "CCC"})
+ok(_got is not None and [r["ticker"] for r in _got[0]] == ["AAA", "BBB"], "a fresh copy for this model loads")
+ok(lbsnap.load(_txt, "v2", {"AAA", "BBB", "CCC"}) is None, "a copy from another score model is ignored")
+ok(lbsnap.load(_txt, "v1", {"AAA", "BBB", "CCC"}, now=_tm.time() + 4 * 86400) is None, "a copy over 3 days old is ignored")
+ok(lbsnap.load(_txt, "v1", {"AAA", "XXX", "YYY", "ZZZ", "QQQ"}) is None,
+   "a copy covering under half of today's list is ignored")
+_g2 = lbsnap.load(_txt, "v1", {"AAA", "BBB"})
+ok(_g2 is not None and {r["ticker"] for r in _g2[0]} == {"AAA", "BBB"}, "companies no longer listed are dropped")
+ok(lbsnap.load("not json", "v1", {"AAA"}) is None and lbsnap.load('{"version": "v1"}', "v1", {"AAA"}) is None,
+   "a broken copy is ignored")
+_bad = _js.dumps({**_d, "rows": [{**_d["rows"][0], "score": 42}, _d["rows"][1]]})
+ok(lbsnap.load(_bad, "v1", {"AAA", "BBB"}) is not None and len(lbsnap.load(_bad, "v1", {"AAA", "BBB"})[0]) == 1,
+   "rows with an impossible score are dropped")
 
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
