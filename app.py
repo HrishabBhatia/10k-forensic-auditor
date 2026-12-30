@@ -2095,6 +2095,7 @@ with tab_s:
             _sn += f" Ranks {_rank} of {_n_lb} on the home page's leaderboard of big S&P 500 companies."
         show(f"<div class='note'>{html.escape(_sn)}</div>")
 
+        _mark("scores: table + radar")
         # A picture of the score to post (Instagram, LinkedIn): same numbers as the report. Usually drawn already,
         # in the background while the sections above were built (see _card_args).
         try:
@@ -2123,6 +2124,7 @@ with tab_s:
                 st.caption("Or share the link to this report (copy button on the right):")
                 st.code(f"{APP_URL}/?ticker={ticker}", language=None)
 
+    _mark("scores: card")
     st.markdown("#### Beneish M-Score: was profit dressed up?")
     if mscore:
         rows = "".join(
@@ -2174,6 +2176,7 @@ with tab_s:
              "the same thing for a bank, so the tests don't apply." if financial else "needs at least two years of "
              "profit, cash flow, assets and revenue.") + "</div>")
 
+    _mark("scores: M, Z, F")
     st.markdown("#### Filing record with the SEC")
     if frec:
         for f in fflags:
@@ -2203,6 +2206,7 @@ with tab_s:
                "insiders buying on the open market at once is rarer and more telling.</div>")
 
     if data_check and data_check.get("checked"):
+        _mark("scores: filings + insiders")
         st.markdown("#### Data check: Yahoo's numbers against the SEC filings")
         _yrs = [d for d in m.index if d in data_check["years"]]
         _diff = {(x["date"], x["item"]): x for x in data_check["diffs"]}
