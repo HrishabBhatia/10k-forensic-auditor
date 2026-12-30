@@ -353,6 +353,15 @@ ok(not at.exception and "Head to head: pick two companies" in text(at) and at.se
 at.button(key=[b.key for b in at.button if b.key and b.key.startswith("chips_vs_page_COST_")][0]).click().run()
 ok(not at.exception and "head-to-head checks" in text(at), "one click on a suggested rival opens the comparison")
 
+# Half-made compare links land on the compare page; BRK/B means BRK-B
+_v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "AAPL"; _v.run()
+ok(not _v.exception and "Head to head: pick two companies" in text(_v) and _v.session_state["vs"] == ["AAPL", None],
+   "?vs=AAPL opens the compare page with AAPL in the first box")
+_v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "AAPL,AAPL"; _v.run()
+ok(not _v.exception and _v.session_state["vs"] == ["AAPL", None], "?vs=AAPL,AAPL keeps one AAPL and asks for a second")
+_v = AppTest.from_file(H, default_timeout=120); _v.query_params["ticker"] = "1234"; _v.run()
+ok(not _v.exception and "ticker" not in _v.query_params, "a junk ticker lands on the home page with a tidy address")
+
 # Banks and REITs against each other use their own numbers; against an industrial, a warning
 _v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "BANK,REIT"; _v.run()
 _t = text(_v)
