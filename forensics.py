@@ -5,6 +5,7 @@ forensics.py: the accounting math and 10-K text plumbing behind the
 Nothing in here imports Streamlit, so every function can be tested on its own.
 """
 import datetime as dt
+import functools
 import io
 import itertools
 import re
@@ -1302,7 +1303,11 @@ XBRL_STATEMENT = {"revenue": "income", "gross_profit": "income", "net_income": "
 def _xbrl_annual(fact: dict, duration: bool, unit: str | None = None) -> pd.Series | None:
     """One value per fiscal year from annual reports (10-K, 20-F or 40-F), in `unit` (the reporting currency, or
     "shares"). A fact only in another unit is skipped: 20-F filers often tag a dollar convenience translation of
-    the latest year, which would otherwise get mixed into a run of yen or euro figures."""
+    the latest year, which would otherwise get mixed into a run of yen or euro figures.
+
+    Plain Python over the raw facts, with dates kept as ISO strings until the end: a big filer has tens of thousands
+    of facts, and building a Timestamp and a small DataFrame for each tag was most of the time spent reading its
+    filings."""
     units = fact.get("units", {})
     if unit is not None:
         vals = units.get(unit)
@@ -1314,15 +1319,30 @@ def _xbrl_annual(fact: dict, duration: bool, unit: str | None = None) -> pd.Seri
     for v in vals:
         if v.get("form") not in ANNUAL_XBRL_FORMS:
             continue
-        end = pd.Timestamp(v["end"])
+        end = v["end"]
         if duration:
-            if "start" not in v or not 350 <= (end - pd.Timestamp(v["start"])).days <= 380:
+            start = v.get("start")
+            if start is None or not 350 <= (_iso(end) - _iso(start)).days <= 380:
                 continue  # 12-month periods only (52/53-week years included)
-        rows.append((end, v.get("filed", ""), v["val"]))
+        rows.append((v.get("filed", ""), end, v["val"]))
     if not rows:
         return None
-    df = pd.DataFrame(rows, columns=["end", "filed", "val"]).sort_values("filed")
-    return df.groupby("end")["val"].last().astype(float)  # latest filing wins = restated figure
+    rows.sort(key=_first)  # stable: same order as the pandas sort this replaced
+    latest: dict[str, float] = {}
+    for _, end, val in rows:
+        latest[end] = val  # latest filing wins = restated figure
+    ends = sorted(latest)
+    return pd.Series([float(latest[e]) for e in ends], name="val",
+                     index=pd.DatetimeIndex([pd.Timestamp(e) for e in ends], name="end"))
+
+
+def _first(row: tuple):
+    return row[0]
+
+
+@functools.lru_cache(maxsize=4096)
+def _iso(d: str) -> dt.date:
+    return dt.date.fromisoformat(d[:10])
 
 
 def _reporting_currency(tax: dict, tags: dict[str, list[str]]) -> str | None:
@@ -1365,12 +1385,18 @@ TTM_FORMS = ANNUAL_XBRL_FORMS + ("10-Q", "10-Q/A")
 
 def _durations(fact: dict, unit: str) -> pd.Series | None:
     """Every period a fact was reported for (quarters, year-to-date, full years), latest filing winning."""
-    rows = [(pd.Timestamp(v["start"]), pd.Timestamp(v["end"]), v.get("filed", ""), float(v["val"]))
+    rows = [(v.get("filed", ""), v["start"], v["end"], v["val"])
             for v in fact.get("units", {}).get(unit) or [] if "start" in v and v.get("form") in TTM_FORMS]
     if not rows:
         return None
-    df = pd.DataFrame(rows, columns=["start", "end", "filed", "val"]).sort_values("filed")
-    return df.groupby(["start", "end"])["val"].last()
+    rows.sort(key=_first)  # stable: same order as the pandas sort this replaced
+    latest: dict[tuple, float] = {}
+    for _, s0, e0, val in rows:
+        latest[(s0, e0)] = val
+    keys = sorted(latest)
+    idx = pd.MultiIndex.from_arrays([pd.DatetimeIndex([pd.Timestamp(k[0]) for k in keys]),
+                                     pd.DatetimeIndex([pd.Timestamp(k[1]) for k in keys])], names=["start", "end"])
+    return pd.Series([float(latest[k]) for k in keys], index=idx, name="val")
 
 
 def _near(a: pd.Timestamp, b: pd.Timestamp, days: int = 10) -> bool:
@@ -1578,11 +1604,23 @@ def statements_from_companyfacts(facts: dict):
     return tuple(out)
 
 
+SEC_TIMING: dict[str, dict] = {}  # ticker -> where its last SEC load spent its time (shown at ?timing=1)
+
+
 def sec_statements(ticker: str, user_agent: str | None = None):
+    t0 = time.perf_counter()
     cik = sec_cik(ticker, user_agent)
+    t1 = time.perf_counter()
     r = _sec_get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json", user_agent, timeout=60)
+    raw = r.content
+    t2 = time.perf_counter()
     facts = r.json()
+    t3 = time.perf_counter()
     inc, bal, cf = statements_from_companyfacts(facts)
+    if len(SEC_TIMING) > 200:
+        SEC_TIMING.clear()
+    SEC_TIMING[ticker.upper()] = {"lookup": t1 - t0, "download": t2 - t1, "mb": len(raw) / 1e6, "json": t3 - t2,
+                                  "build": time.perf_counter() - t3}
     return inc, bal, cf, facts.get("entityName", ticker)
 
 

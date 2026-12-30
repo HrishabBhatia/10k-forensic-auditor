@@ -2463,3 +2463,7 @@ if st.query_params.get("timing"):
     st.caption("Server timing: " + " · ".join(f"{k} {v - _prev:.2f}s" for (k, v), _prev in
                                               zip(_MARKS, [0.0] + [v for _, v in _MARKS[:-1]]))
                + f" · total {time.perf_counter() - _T0:.2f}s")
+    _st_sec = fx.SEC_TIMING.get(ticker.upper()) if ticker else None
+    if _st_sec:  # where the SEC part went, when this server loaded the company's filings since it started
+        st.caption(f"SEC load: lookup {_st_sec['lookup']:.2f}s · download {_st_sec['download']:.2f}s "
+                   f"({_st_sec['mb']:.1f} MB) · JSON {_st_sec['json']:.2f}s · statements {_st_sec['build']:.2f}s")

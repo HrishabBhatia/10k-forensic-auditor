@@ -21,8 +21,12 @@ TRADE_RISK_LAB_URL = "https://trade-risk-lab.streamlit.app"
 AUTHOR = "Hrishab Raj Bhatia"
 ASSETS = "https://raw.githubusercontent.com/HrishabBhatia/10k-forensic-auditor/main/assets"
 # Free under the Unsplash License; credited in the footer.
-HERO_PHOTO = "https://images.unsplash.com/photo-1631216166880-9e9b51577962?w=2200&q=75&auto=format&fit=crop"
-BAND_PHOTO = "https://images.unsplash.com/photo-1560221328-12fe60f83ab8?w=2200&q=70&auto=format&fit=crop"
+# Both sit under a 55-97% dark overlay, so 1600px at quality 60 looks the same as 2200px at 75 and is half the bytes;
+# phones get a 900px copy (see the media query in CSS). auto=format serves AVIF or WebP to browsers that take them.
+HERO_PHOTO = "https://images.unsplash.com/photo-1631216166880-9e9b51577962?w=1600&q=60&auto=format&fit=crop"
+BAND_PHOTO = "https://images.unsplash.com/photo-1560221328-12fe60f83ab8?w=1600&q=55&auto=format&fit=crop"
+HERO_SMALL = HERO_PHOTO.replace("w=1600", "w=900")
+BAND_SMALL = BAND_PHOTO.replace("w=1600", "w=900")
 CREDITS = [("Tomas Eidsvold", "https://unsplash.com/photos/brown-concrete-building-during-daytime-Vhr4lk8gNBk"),
            ("Nicholas Cappello", "https://unsplash.com/photos/close-up-photo-of-monitor-displaying-graph-Wb63zqJ5gnE")]
 
@@ -66,7 +70,13 @@ CSS = """
               url(%BAND%) center / cover no-repeat, var(--navy);
   padding-bottom: 24px;
 }
-@media (max-width: 640px) {.st-key-hero {padding-bottom: 44px;}}
+@media (max-width: 640px) {
+  .st-key-hero {padding-bottom: 44px;
+    background: linear-gradient(90deg, rgba(7,12,24,.95) 0%, rgba(7,12,24,.86) 42%, rgba(7,12,24,.55) 100%),
+                url(%HERO_SMALL%) center 30% / cover no-repeat, var(--navy);}
+  .st-key-band {background: linear-gradient(90deg, rgba(7,12,24,.97) 0%, rgba(7,12,24,.9) 55%, rgba(7,12,24,.78) 100%),
+                url(%BAND_SMALL%) center / cover no-repeat, var(--navy);}
+}
 
 /* ---------- top nav ---------- */
 .topnav {display:flex; align-items:center; justify-content:space-between; gap:16px; padding:4px 0 6px;}
@@ -416,7 +426,8 @@ table.scoretbl td.num {font-variant-numeric:tabular-nums; white-space:nowrap;}
   .shot:hover .frame img {transform: none !important;}
 }
 </style>
-""".replace("%HERO%", HERO_PHOTO).replace("%BAND%", BAND_PHOTO)
+""".replace("%HERO_SMALL%", HERO_SMALL).replace("%BAND_SMALL%", BAND_SMALL).replace("%HERO%", HERO_PHOTO).replace(
+    "%BAND%", BAND_PHOTO)
 
 
 def _svg(paths: str, size: int = 20) -> str:
