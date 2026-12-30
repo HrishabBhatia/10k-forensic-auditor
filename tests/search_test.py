@@ -89,11 +89,21 @@ end = js.index("\n  }\n", start) + 4
 search_fn = js[start:end]
 script = f"""
 const list = {json.dumps(uni)};
+function fresh() {{}}
 {search_fn}
 const out = {{}};
 for (const q of ["tsm", "TSM", "tsmc", "taiwan", "taiwan semi", "qaaab", "qa"]) out[q] = search(q);
 console.log(JSON.stringify(out));
 """
+# The head-to-head pattern: tickers or multi-word names on either side of "vs"
+_vsm = re.search(r"const VS = (/.*/i);", js)
+vs_script = f"""const VS = {_vsm.group(1) if _vsm else '/x/'};
+console.log(JSON.stringify(["AAPL vs MSFT", "coca cola vs pepsi", "bank of america versus jp morgan", "apple"]
+  .map(q => {{ const r = q.match(VS); return r ? [r[1], r[2]] : null; }})));"""
+_r = subprocess.run(["node", "-e", vs_script], capture_output=True, text=True, timeout=60)
+ok(_r.returncode == 0 and json.loads(_r.stdout) == [["AAPL", "MSFT"], ["coca cola", "pepsi"],
+                                                    ["bank of america", "jp morgan"], None],
+   "the search box reads 'coca cola vs pepsi' as a head-to-head, and a plain name as a search")
 import tempfile  # noqa: E402
 with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
     f.write(script)

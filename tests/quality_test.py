@@ -867,5 +867,26 @@ ok([fx.sic_sector(c) for c in (3674, 2834, 4813, 1311, 6798, 6021, 5331, 4911, 2
    ["Tech", "Healthcare", "Communication", "Energy", "Real estate", "Financials", "Consumer cyclical", "Utilities",
     "Consumer staples", None, None], "SEC industry codes map to the leaderboard's sectors")
 
+# Round 18: a score out of 10 for banks and REITs, from their own numbers
+_ix = pd.to_datetime(["2022-12-31", "2023-12-31", "2024-12-31", "2025-12-31"])
+_bm = pd.DataFrame({"net_income": [10e9, 12e9, 14e9, 15e9], "equity": [100e9, 105e9, 110e9, 115e9],
+                    "total_assets": [1200e9, 1250e9, 1300e9, 1350e9], "dividends": [-3e9, -3.5e9, -4e9, -4.5e9],
+                    "revenue": [40e9, 44e9, 48e9, 50e9], "da": [1e9] * 4, "shares": [3e9] * 4}, index=_ix)
+_ex = {"net_interest_income": pd.Series([25e9, 28e9, 30e9, 31e9], index=_ix),
+       "noninterest_expense": pd.Series([24e9, 25e9, 26e9, 27e9], index=_ix),
+       "noninterest_income": pd.Series([15e9, 16e9, 18e9, 19e9], index=_ix),
+       "provision": pd.Series([2e9, 2e9, 2.2e9, 2.1e9], index=_ix),
+       "loans": pd.Series([600e9, 620e9, 640e9, 660e9], index=_ix),
+       "deposits": pd.Series([900e9, 920e9, 940e9, 960e9], index=_ix)}
+_fs = fx.financial_score(_bm, fx.financial_view(_bm, "Bank", _ex), "Bank")
+ok(_fs is not None and 5 <= _fs["score"] <= 10 and abs(sum(p["max"] for p in _fs["parts"]) - 10) < 0.05,
+   f"a healthy bank scores out of 10 from its own numbers ({_fs and _fs['score']})")
+_weak = _bm.assign(net_income=[1e9, 0.5e9, -2e9, 0.3e9])
+_ws = fx.financial_score(_weak, fx.financial_view(_weak, "Bank", {**_ex, "provision": _ex["provision"] * [1, 1, 3, 3]}),
+                         "Bank")
+ok(_ws is not None and _ws["score"] < _fs["score"] - 2, "a bank with thin returns and rising credit losses scores lower")
+ok(fx.financial_score(_bm.iloc[:1], {"rows": [], "checks": []}, "Bank") is None,
+   "no score when there's too little to measure")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)

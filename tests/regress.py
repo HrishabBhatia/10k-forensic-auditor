@@ -201,7 +201,9 @@ ok("#### Score:" in _md and "out of 10 (" in _md and "Profit backed by owner cas
    "the Scores tab breaks the score down part by part")
 ok("**Score:**" in _md and "out of 10" in _md.split("**Score:**")[1][:40], "the export carries the score")
 at = fresh("BANK")
-ok("out of 10</small>" not in " ".join(str(x.value) for x in at.markdown), "banks aren't scored (the tests don't fit them)")
+_bm = " ".join(str(x.value) for x in at.markdown)
+ok("out of 10</small>" in _bm and "Bank score" in _bm and "bank numbers" in _bm,
+   "banks get a bank score out of 10 (returns, capital, costs) instead of the main score's tests")
 
 at = fresh("GONE")
 _w = " ".join(w.value for w in at.warning)
@@ -330,9 +332,38 @@ _v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "AAPL,MS
 ok(not _v.exception and "Head to head: AAPL vs MSFT" in text(_v) and "head-to-head checks" in text(_v)
    and {"chips_vs_open_AAPL", "chips_vs_open_MSFT"} <= {b.key for b in _v.button}, "?vs=AAPL,MSFT opens the head-to-head")
 _v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "ZZZZ,AAPL"; _v.run()
-ok(not _v.exception and any("Couldn't load ZZZZ" in w.value for w in _v.warning), "a bad ticker in a head-to-head says so")
+ok(not _v.exception and any("Couldn't find" in w.value and "ZZZZ" in w.value for w in _v.warning)
+   and "Head to head" in text(_v), "a bad ticker in a head-to-head says it couldn't be found, and the boxes stay")
 at = fresh()
-ok({"chips_vs_try_AAPL_MSFT", "chips_vs_try_KO_PEP"} <= {b.key for b in at.button}, "the home page offers head-to-head examples")
+ok({"chips_vs_try_AAPL_MSFT", "chips_vs_try_KO_PEP"} <= {b.key for b in at.button}
+   and "Compare any two companies" in text(at) and any(b.key == "cmp_home_go" for b in at.button),
+   "the home page has a compare section: two pick boxes, a Compare button and examples")
+at.button(key="cmp_home_go").click().run()
+ok(not at.exception and any("Pick two different companies" in i.value for i in at.info),
+   "pressing Compare with empty boxes says what to do")
+
+# Names with spaces, and the compare page opened from a report
+_v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "coca cola,pepsico"; _v.run()
+ok(not _v.exception and "Head to head: KO vs PEP" in text(_v), "'coca cola vs pepsico' is read as KO vs PEP")
+at = fresh("COST")
+at.button(key="chips_recent__cmp").click().run()
+ok(not at.exception and "Head to head: pick two companies" in text(at) and at.session_state["vs"] == ["COST", None]
+   and any(b.key.startswith("chips_vs_page_COST_") for b in at.button if b.key),
+   "the report's Compare button opens the compare page with the company in the first box and rivals to try")
+at.button(key=[b.key for b in at.button if b.key and b.key.startswith("chips_vs_page_COST_")][0]).click().run()
+ok(not at.exception and "head-to-head checks" in text(at), "one click on a suggested rival opens the comparison")
+
+# Banks and REITs against each other use their own numbers; against an industrial, a warning
+_v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "BANK,REIT"; _v.run()
+_t = text(_v)
+ok(not _v.exception and "Return on equity" in _t and "Beneish" not in _t and "head-to-head checks" in _t
+   and _t.count("out of 10</small>") == 2, "two financial companies compare on returns and capital, each with a score")
+_v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "BANK,COST"; _v.run()
+ok(not _v.exception and "For a fair fight, compare it with another financial company" in text(_v),
+   "a bank against an industrial says the two scores come from different tests")
+_v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "NEWCO,COST"; _v.run()
+ok(not _v.exception and any("has nothing to compare yet" in w.value for w in _v.warning),
+   "a new listing in a head-to-head is told it's too new")
 
 # A bond, warrant or unit points to the company's shares; a new listing says it's too new
 at = fresh("TMUSZ")
