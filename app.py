@@ -2250,7 +2250,9 @@ def sector_section():
             and not r.get("error") and r.get("score") is not None and r["ticker"] != ticker]
     if len(rows) < 5:
         return
-    me_cap = mcap_fin or mkt.get("market_cap")
+    # Sizes in dollars, like the leaderboard's (TSM's statements are in TWD, its US shares price in dollars)
+    me_cap = (mkt.get("market_cap") if mkt.get("price_currency") == "USD" else mcap_fin if currency == "USD"
+              else None)
     sized = [r for r in rows if r.get("mcap")]
     peers = sorted(sized, key=lambda r: abs(np.log(r["mcap"] / me_cap)))[:3] if me_cap and me_cap > 0 else \
         sorted(sized, key=lambda r: -r["mcap"])[:3]
