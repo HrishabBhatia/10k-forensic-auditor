@@ -161,6 +161,12 @@ LEADERBOARD = [
     ("HSY", "Hershey", _S), ("GIS", "General Mills", _S), ("SYY", "Sysco", _S), ("DHI", "D.R. Horton", _CC), ("TSCO", "Tractor Supply", _CC),
 ]
 LB_TICKERS = {t for t, _, _ in LEADERBOARD}
+
+# Well-known ticker changes, so an old ticker points to the new one instead of failing. Only changes where the same
+# company kept trading under a new symbol (a takeover gets the "taken over or delisted" message instead).
+RENAMED = {"FB": ("META", "Meta Platforms"), "SQ": ("XYZ", "Block"), "ANTM": ("ELV", "Elevance Health"),
+           "ABC": ("COR", "Cencora"), "RE": ("EG", "Everest Group"), "FLT": ("CPAY", "Corpay"),
+           "PKI": ("RVTY", "Revvity"), "MMC": ("MRSH", "Marsh"), "WRK": ("SW", "Smurfit Westrock")}
 LB_SNAPSHOT_URL = os.environ.get(
     "LB_SNAPSHOT_URL", "https://raw.githubusercontent.com/HrishabBhatia/10k-forensic-auditor/lb-data/leaderboard.json")
 
@@ -311,7 +317,8 @@ def treasury_10y() -> float | None:
         return v or _TNX["v"]
 
 
-PROFILE_WAIT = 2.5  # seconds a report waits for Yahoo's company profile (see load_market)
+PROFILE_WAIT = 1.5  # seconds a report waits for Yahoo's company profile (see load_market): when it answers, it
+# answers in well under a second; slower means it's refusing this server, and the SEC has the same details
 
 
 @st.cache_resource
@@ -808,6 +815,7 @@ def _lb_state() -> dict:
 
 
 CARRY_MAX = 36 * 3600  # a company that fails to load keeps its last good row for up to this long
+LB_BOOT_GRACE = 600  # seconds after a restart before a loaded copy is rescored
 
 
 def _lb_run(ua: str):
@@ -844,15 +852,17 @@ def _lb_run(ua: str):
 
     try:
         s["done"] = 0
-        # Three at a time: each company is a few Yahoo requests plus one SEC download, and a bigger burst gets
-        # rate-limited on Streamlit's shared servers
-        with ThreadPoolExecutor(3, thread_name_prefix="leaderboard") as ex:
+        # Each company is a few Yahoo requests plus one SEC download, and a bigger burst gets rate-limited on
+        # Streamlit's shared servers. Three at a time when there's nothing to show yet; two for a refresh behind a
+        # table that's already showing, so visitors' own reports aren't slowed while it runs.
+        first = not prev
+        with ThreadPoolExecutor(3 if first else 2, thread_name_prefix="leaderboard") as ex:
             rows = list(ex.map(one, [t for t, _, _ in LEADERBOARD]))
         good = sum(not r.get("error") for r in rows)
         with s["lock"]:
             had = sum(not r.get("error") for r in s["rows"]) if s["rows"] else -1
             if good >= had or good >= 0.8 * n or s.get("version") != fx.SCORE_VERSION:
-                s["rows"], s["scored"], s["version"] = rows, time.time(), fx.SCORE_VERSION
+                s["rows"], s["scored"], s["version"], s["from_copy"] = rows, time.time(), fx.SCORE_VERSION, False
             # a run that lost many companies (Yahoo blocking a burst) is retried in 15 minutes, not 6 hours
             s["at"] = time.time() if good >= 0.8 * n else time.time() - LB_TTL + 900
             s["partial"] = []
@@ -873,9 +883,12 @@ def _lb_seed(s: dict) -> None:
         got = None
     if got:
         rows, scored = got
-        s["rows"], s["scored"], s["version"] = rows, scored, fx.SCORE_VERSION
-        # missing a lot of today's list (it changed since the copy was saved): rescore now rather than in 6 hours
-        s["at"] = scored if len(rows) >= 0.9 * len(LEADERBOARD) else 0.0
+        s["rows"], s["scored"], s["version"], s["from_copy"] = rows, scored, fx.SCORE_VERSION, True
+        # Rescored when it would have been anyway, but not in the first ten minutes after a restart, when the first
+        # visitors' reports need the server more. Missing a lot of today's list (it changed since the copy was
+        # saved): ten minutes too, rather than six hours.
+        soon = time.time() - LB_TTL + LB_BOOT_GRACE
+        s["at"] = max(scored, soon) if len(rows) >= 0.9 * len(LEADERBOARD) else soon
 
 
 def search_scores() -> dict:
@@ -903,7 +916,8 @@ def leaderboard(ua: str) -> tuple[list | None, float, bool, int, bool]:
             _lb_seed(s)
         listed = {r["ticker"] for r in s["rows"] or []}
         stale = (s["rows"] is None or time.time() - s["at"] > LB_TTL or s.get("version") != fx.SCORE_VERSION
-                 or not LB_TICKERS <= listed)  # the list changed (a deploy): rescore now, not in six hours
+                 # the list changed in a deploy: rescore now, not in six hours (a loaded copy waits its grace period)
+                 or (not LB_TICKERS <= listed and not s.get("from_copy")))
         if stale and not s["running"]:
             s["running"], s["done"] = True, 0
             _pool().submit(_lb_run, ua)
@@ -1426,6 +1440,10 @@ if load_error is not None:
         else:
             st.warning(lead + " Try a company instead:", icon=":material/info:")
             chip_row([(t, t) for t in POPULAR_SEARCH[:6]], "chips_try", light=True)
+    elif ticker.upper() in RENAMED:
+        _new, _who = RENAMED[ticker.upper()]
+        st.warning(f"**{ticker} is an old ticker: {_who} now trades as {_new}.**", icon=":material/info:")
+        chip_row([(_new, f"Audit {_new} · {_who}")], "chips_renamed", light=True)
     elif ("isn't in the SEC's list" in str(load_error) and "no financial statements" in str(load_error)
           and live_quote(ticker, refresh_key()).get("price")):
         # Yahoo still knows the symbol but has no reports, and the SEC no longer lists it: taken over or delisted
