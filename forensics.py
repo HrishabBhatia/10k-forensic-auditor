@@ -2746,6 +2746,87 @@ def financial_view(m: pd.DataFrame, kind: str, extras: dict | None, ttl_years: i
     return {"rows": [(lbl, ser, fmt) for lbl, ser, fmt in rows if ser.notna().any()], "checks": checks}
 
 
+def financial_score(m: pd.DataFrame, view: dict, kind: str) -> dict | None:
+    """A score out of 10 for a bank, REIT or insurer, from the numbers that describe it (the main score's tests
+    don't fit them). Same idea as quality_score: each part scores 0 to 1 on a straight line between a weak and a
+    strong value, parts that can't be measured are left out, and the rest are scaled up to 10."""
+    rows = {lbl: ser.dropna() for lbl, ser, _ in view.get("rows", [])}
+
+    def last(lbl):
+        s_ = rows.get(lbl)
+        return float(s_.iloc[-1]) if s_ is not None and len(s_) else None
+
+    def growth(lbl):
+        s_ = rows.get(lbl)
+        if s_ is None or len(s_) < 2 or s_.iloc[0] <= 0 or s_.iloc[-1] <= 0:
+            return None
+        return float((s_.iloc[-1] / s_.iloc[0]) ** (1 / (len(s_) - 1)) - 1)
+    got: list[tuple[str, float, float]] = []  # (what it measures, 0-1, weight)
+    lev = last("Equity / assets")
+    if kind == "REIT":
+        eq = m["equity"].reindex(rows["Funds from operations (FFO)"].index) if "Funds from operations (FFO)" in rows \
+            else None
+        ffo = rows.get("Funds from operations (FFO)")
+        if ffo is not None and eq is not None and len(ffo) and pd.notna(eq.iloc[-1]) and eq.iloc[-1] > 0:
+            got.append(("FFO return on equity (3% scores nothing, 10%+ full marks)",
+                        _lin(float(ffo.iloc[-1] / eq.iloc[-1]), 0.03, 0.10), 2.5))
+        pay = last("Dividends / FFO")
+        if pay is not None:
+            got.append(("Dividend cover: dividends / FFO (110% scores nothing, 75% or less full marks)",
+                        _lin(pay, 1.10, 0.75), 2.5))
+        g = growth("Funds from operations (FFO)")
+        if g is not None:
+            got.append(("FFO growth a year (-5% scores nothing, +5% or more full marks)", _lin(g, -0.05, 0.05), 2.0))
+        g = growth("FFO per share")
+        if g is not None:
+            got.append(("FFO per share growth a year, after new shares (-5% nothing, +5% full)",
+                        _lin(g, -0.05, 0.05), 1.5))
+        if lev is not None:
+            got.append(("Equity / assets: how little it leans on debt (25% scores nothing, 50%+ full marks)",
+                        _lin(lev, 0.25, 0.50), 1.5))
+    else:
+        roe = last("Return on equity")
+        if roe is not None:
+            got.append(("Return on equity (2% scores nothing, 15%+ full marks)", _lin(roe, 0.02, 0.15), 3.0))
+        if lev is not None:
+            got.append(("Capital cushion: equity / assets (4% scores nothing, 10%+ full marks)",
+                        _lin(lev, 0.04, 0.10), 2.0))
+        if kind == "Bank":
+            eff = last("Efficiency ratio (costs / revenue)")
+            if eff is not None:
+                got.append(("Efficiency: costs / revenue (75% scores nothing, 50% or less full marks)",
+                            _lin(eff, 0.75, 0.50), 2.0))
+            p = rows.get("Provisions / loans")
+            if p is not None and len(p) >= 2:
+                base = max(float(p.iloc[:-1].mean()), 1e-9)
+                got.append(("Credit losses: provisions against their usual level (double scores nothing)",
+                            _lin(float(p.iloc[-1]) / base, 2.0, 1.0), 2.0))
+            ld = last("Loans / deposits")
+            if ld is not None:
+                got.append(("Funding: loans / deposits (110% scores nothing, 80% or less full marks)",
+                            _lin(ld, 1.10, 0.80), 1.0))
+        elif kind == "Insurer":
+            lr = last("Loss ratio (claims / premiums)")
+            if lr is not None:
+                got.append(("Underwriting: claims / premiums (90% scores nothing, 60% or less full marks)",
+                            _lin(lr, 0.90, 0.60), 2.5))
+        pni = last("Dividends / net income")
+        if pni is not None:
+            got.append(("Dividends / net income (120% scores nothing, 60% or less full marks)",
+                        _lin(pni, 1.20, 0.60), 1.0))
+        r_ = rows.get("Return on equity")
+        if r_ is not None and len(r_) >= 3:
+            got.append(("Profitable every year shown (share of years with a profit)", float((r_ > 0).mean()), 1.0))
+    weight = sum(w for _, _, w in got)
+    if len(got) < 3 or weight < 5:
+        return None
+    scale = 10.0 / weight
+    parts = [{"label": lab, "max": round(w * scale, 2), "points": round(f * w * scale, 2)} for lab, f, w in got]
+    score = round(min(10.0, sum(p_["points"] for p_ in parts)), 1)
+    return {"score": score, "parts": parts, "kind": kind,
+            "band": "Strong" if score >= 8 else "Solid" if score >= 6 else "Mixed" if score >= 4 else "Weak"}
+
+
 # ---------------------------------------------------------------------------
 # Market context for traders: volatility, beta and how the stock moves on its results
 # ---------------------------------------------------------------------------

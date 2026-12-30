@@ -210,6 +210,8 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 .v-score {font-size:.8rem; color:var(--muted); margin-top:6px;}
 .v-rank {font-size:.8rem; font-weight:650; color:var(--blue); margin-top:4px;}
 .vs-head {display:flex; align-items:center; gap:12px; margin:6px 0 10px; font-size:1.05rem;}
+.vs-mid {text-align:center; font-weight:800; color:var(--muted); letter-spacing:.04em; text-transform:uppercase;
+  font-size:.8rem;}
 .vs-logo {width:40px; height:40px; border-radius:10px; flex:none; padding:5px; border:1px solid var(--line);
   display:grid; place-items:center; font-weight:800; color:var(--navy); background:#fff;}
 /* Home-page leaderboard */
@@ -763,7 +765,8 @@ def verdict_card(level: str, head: str, sub: str, passed: int, total: int, score
         sc = score["score"]
         lead = (f'<div class="ring" style="--p:{round(sc * 10)}" role="img" aria-label="Score {sc:.1f} out of 10">'
                 f'<div class="rv"><b>{sc:.1f}</b><small>out of 10</small></div></div>')
-        extra = (f'<div class="v-score">{e(score["band"])} · {passed} of {total} checks pass · '
+        extra = (f'<div class="v-score">{e(score["note"])}</div>' if score.get("note") else
+                 f'<div class="v-score">{e(score["band"])} · {passed} of {total} checks pass · '
                  f'breakdown under Scores &amp; filings</div>')
         if rank:
             extra += f'<div class="v-rank">{e(rank)}</div>'
@@ -860,10 +863,11 @@ export default function (component) {
   if (Array.isArray(d.list) && d.list.length) window.__tkList = d.list;
   else if (!window.__tkList && (window.__tkAsked || 0) < 3) {
     // The full list is sent once per session; if this page never got it, ask the server for it again.
+    // Several boxes can share one page (the compare boxes): only ask if none of them has the list by then.
     window.__tkAsked = (window.__tkAsked || 0) + 1;
-    setTimeout(() => setTriggerValue('need', Date.now()), 0);
+    setTimeout(() => { if (!window.__tkList) setTriggerValue('need', Date.now()); }, 400);
   }
-  const list = window.__tkList || d.popular || [];
+  let list = window.__tkList || d.popular || [];
   const popular = d.popular || [];
   const scores = (d.scores && typeof d.scores === 'object') ? d.scores : {};
   const root = parentElement.querySelector('.tk-root');
@@ -876,11 +880,15 @@ export default function (component) {
   root.classList.toggle('compact', !!d.compact);
   input.placeholder = d.placeholder || 'Search a company or ticker';
   const LOGO = (t) => 'https://financialmodelingprep.com/image-stock/' + encodeURIComponent(t) + '.png';
-  const bySymbol = new Map(list.map((r) => [r[0], r[1]]));
+  let bySymbol = new Map(list.map((r) => [r[0], r[1]]));
+  function fresh() {  // another box on the page may have received the full list after this one was drawn
+    if (window.__tkList && list !== window.__tkList) { list = window.__tkList; bySymbol = new Map(list.map((r) => [r[0], r[1]])); }
+  }
   let results = [], active = -1;
   const ac = new AbortController(), on = (el, ev, fn) => el.addEventListener(ev, fn, { signal: ac.signal });
 
   function search(raw) {
+    fresh();
     const q = raw.trim().toLowerCase();
     if (!q) return [];
     const hits = [];
@@ -938,15 +946,17 @@ export default function (component) {
     return tile;
   }
 
-  const VS = /^\\s*([A-Za-z&']{1,15}(?:[.\\-][A-Za-z]{1,2})?)\\s+(?:vs\\.?|v\\.?|versus)\\s+([A-Za-z&']{1,15}(?:[.\\-][A-Za-z]{1,2})?)\\s*$/i;
+  const VS = /^\\s*([A-Za-z0-9&'.\\- ]{1,40}?)\\s+(?:vs\\.?|v\\.?|versus)\\s+([A-Za-z0-9&'.\\- ]{1,40}?)\\s*$/i;
+  const PICK = d.mode === 'pick';  // a compare box: picking fills it instead of opening the report
+  const side = (x) => { x = x.trim().replace(/\\s+/g, ' '); return /^[A-Za-z]{1,5}([.\\-][A-Za-z]{1,2})?$/.test(x) ? x.toUpperCase() : x; };
 
   function render() {
     const q = input.value.trim();
-    const vs = q.match(VS);
+    const vs = PICK ? null : q.match(VS);
     if (vs) {  // 'AAPL vs MSFT': a head-to-head, not a company search
       results = []; ul.textContent = '';
       const li = document.createElement('li'); li.className = 'tk-empty'; li.setAttribute('role', 'presentation');
-      li.textContent = 'Press Enter to compare ' + vs[1].toUpperCase() + ' and ' + vs[2].toUpperCase() + ' head to head.';
+      li.textContent = 'Press Enter to compare ' + side(vs[1]) + ' and ' + side(vs[2]) + ' head to head.';
       ul.appendChild(li); ul.hidden = false; input.setAttribute('aria-expanded', 'true');
       return;
     }
@@ -992,6 +1002,7 @@ export default function (component) {
   function close() { ul.hidden = true; active = -1; input.setAttribute('aria-expanded', 'false'); }
 
   function showLogo() {
+    fresh();
     const t = input.value.trim().toUpperCase();
     if (t && bySymbol.has(t)) {
       logo.onerror = () => { logo.hidden = true; ico.hidden = false; };
@@ -1004,7 +1015,7 @@ export default function (component) {
 
   function submit() {
     const q0 = input.value.trim();
-    if (VS.test(q0)) { close(); return setTriggerValue('submitted', q0); }
+    if (!PICK && VS.test(q0)) { close(); return setTriggerValue('submitted', q0); }
     if (active >= 0 && results[active]) return pick(results[active][0]);
     const q = input.value.trim();
     if (!q) { input.focus(); return; }
@@ -1031,6 +1042,10 @@ export default function (component) {
       e.preventDefault(); input.focus();
     }
   });
+  if (PICK) {  // show the pick the server holds (it changes when the page's pair changes), not over typing
+    const v = d.value || '';
+    if (root.dataset.v !== v) { input.value = v; root.dataset.v = v; }
+  }
   showLogo();
   return () => ac.abort();
 }

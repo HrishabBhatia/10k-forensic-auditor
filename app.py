@@ -793,7 +793,7 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple,
     try:
         d = load_financials(t, src, ua, fx.SEC_FACTS_VERSION)
         mk = load_market(t)
-        backup = alts = None
+        backup = alts = sd = None
         if d["source"].startswith("Yahoo"):
             # The same SEC cross-check the main report runs (it completes a half-loaded year and fills missing
             # lines), so a company's score here matches the one on its own report.
@@ -828,7 +828,26 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple,
     zs = None if fin_co else fx.altman_z(pm, mcap_f)
     fs = None if fin_co else fx.piotroski_f(pm)
     qs = None if fin_co else fx.quality_score(pm, fl, ms, zs, fs, lvl)
-    return {
+    fin: dict = {}
+    if fin_co:  # banks, REITs and insurers: their own score and numbers, for head-to-heads between them
+        try:
+            kind = fx.financial_kind(mk.get("sector"), mk.get("industry") or prof.get("industry"), prof.get("sic"))
+            extras = d.get("fin") or (sd.get("fin") if isinstance(sd, dict) else None)
+            if extras is None and kind != "Financial":
+                extras = (load_sec_frames(t, ua, fx.SEC_FACTS_VERSION) or {}).get("fin")
+            view = fx.financial_view(pm, kind, extras)
+            fsc = fx.financial_score(pm, view, kind)
+            vals = {lbl: float(ser.dropna().iloc[-1]) for lbl, ser, fmt in view["rows"]
+                    if fmt == "pct" and ser.notna().any()}
+            ffo = next((ser.dropna() for lbl, ser, _ in view["rows"] if lbl.startswith("Funds from")), None)
+            if ffo is not None and len(ffo) >= 2 and ffo.iloc[0] > 0 and ffo.iloc[-1] > 0:
+                vals["FFO growth a year"] = float((ffo.iloc[-1] / ffo.iloc[0]) ** (1 / (len(ffo) - 1)) - 1)
+            fin = {"fin_kind": kind, "fin_score": fsc["score"] if fsc else None,
+                   "fin_band": fsc["band"] if fsc else None, "fin_vals": vals,
+                   "fin_checks": [(lv, ti) for lv, ti, _ in view["checks"]]}
+        except Exception:
+            fin = {}
+    return {**fin,
         "score": qs["score"] if qs else None, "ticker": t, "name": mk.get("name") or d.get("name") or (prof.get("name") or t).title(), "level": lvl,
         "head": head,
         "years": f"{fx.fy_labels(pm)[0]}–{fx.fy_labels(pm)[-1]}",
@@ -1177,22 +1196,24 @@ def set_ticker(t: str):
         del st.query_params["vs"]
 
 
-def set_vs(a: str, b: str):
-    """Head-to-head view of two companies (typed as 'AAPL vs MSFT', or ?vs=AAPL,MSFT)."""
-    ss["vs"], ss["ticker"] = [a.upper(), b.upper()], None
+def set_vs(a: str | None, b: str | None):
+    """Head-to-head view of two companies (typed as 'AAPL vs MSFT' or 'coca cola vs pepsi', picked in the compare
+    boxes, or opened as ?vs=AAPL,MSFT). Names are turned into tickers on the page itself (resolve_side)."""
+    ss["vs"], ss["ticker"] = [(a or "").strip() or None, (b or "").strip() or None], None
     ss.pop("search_q", None)
     if "ticker" in st.query_params:
         del st.query_params["ticker"]
 
 
 def parse_vs(q: str) -> list[str] | None:
-    """'AAPL vs MSFT', 'aapl v. msft', 'AAPL versus MSFT' -> ['AAPL', 'MSFT'] (two different tickers), else None."""
-    mt = re.fullmatch(r"\s*([A-Za-z&']{1,15}(?:[.\-][A-Za-z]{1,2})?)\s+(?:vs\.?|v\.?|versus)\s+"
-                      r"([A-Za-z&']{1,15}(?:[.\-][A-Za-z]{1,2})?)\s*", q or "", re.I)
+    """'AAPL vs MSFT', 'aapl v. msft', 'coca cola versus pepsi' -> the two sides as typed (tickers or names, up to
+    40 characters each), else None. A side that names the same thing as the other gives None."""
+    mt = re.fullmatch(r"\s*([A-Za-z0-9&'.\- ]{1,40}?)\s+(?:vs\.?|v\.?|versus)\s+([A-Za-z0-9&'.\- ]{1,40}?)\s*",
+                      q or "", re.I)
     if not mt:
         return None
-    a, b = (re.sub(r"[^A-Za-z.\-]", "", g).upper() for g in (mt.group(1), mt.group(2)))
-    return [a, b] if a and b and a != b else None
+    a, b = (" ".join(g.split()) for g in (mt.group(1), mt.group(2)))
+    return [a, b] if a and b and a.lower() != b.lower() else None
 
 
 SECURITY_KIND = {"W": "warrants", "WT": "warrants", "WS": "warrants", "U": "units", "UN": "units", "R": "rights",
@@ -1220,20 +1241,62 @@ def other_security(t: str) -> tuple[str, str, str] | None:
     return main, nice_name(name), kind
 
 
-def resolve_side(q: str) -> str:
-    """A ticker as typed, or a company name ('apple', 'costco') turned into its ticker."""
-    t = clean_ticker(q)
-    try:
-        if t in fx.sec_ticker_map(secret("SEC_USER_AGENT")):
+@st.cache_data(ttl=86400, show_spinner=False, max_entries=2000)
+def name_to_ticker(q: str, first_word: bool = False) -> str | None:
+    """A company name ('coca cola', 'bank of america', 'jp morgan') to its ticker, from the SEC's list (well-known
+    names first, then roughly largest first). With first_word, only a name whose first word is exactly `q` counts:
+    'ford' means Ford Motor (F), but 'dis' isn't Discover, so DIS stays Disney."""
+    words = re.findall(r"[a-z0-9]+", (q or "").lower())
+    key = "".join(words)
+    if len(key) < 3:
+        return None
+    uni = ticker_universe(secret("SEC_USER_AGENT"))
+    loose = None
+    for t, n in uni:
+        nw = re.findall(r"[a-z0-9]+", str(n).lower())
+        if not nw:
+            continue
+        if first_word:
+            if nw[0] == key:
+                return t
+            continue
+        if "".join(nw).startswith(key) and nw[0].startswith(words[0]):
             return t
+        if loose is None and len(words) > 1 and all(any(w_.startswith(x) for w_ in nw) for x in words):
+            loose = t  # every word typed starts a word of the name ('morgan stanley' in any order)
+    return loose
+
+
+def resolve_side(q: str) -> str:
+    """A ticker as typed ('AAPL', 'aapl'), or a company name ('apple', 'coca cola', 'costco') turned into its
+    ticker. A bond, warrant or unit (TMUSZ) becomes the company's shares."""
+    raw = " ".join(str(q or "").split())
+    t = clean_ticker(raw)
+    try:
+        smap = fx.sec_ticker_map(secret("SEC_USER_AGENT"))
     except Exception:
-        return t
-    hits = search_company(q)
+        smap = {}
+    if looks_like_ticker(raw) and t in smap:
+        if not raw.isupper():  # typed in lower case: 'ford' is Ford Motor, not the FORD ticker
+            t = name_to_ticker(raw, first_word=True) or t
+        o = other_security(t) if (len(t) == 5 and t[-1] in "WURZ") or "-" in t else None
+        return o[0] if o else t
+    hit = name_to_ticker(raw)
+    if hit:
+        return hit
+    hits = search_company(raw)
     return hits[0][0] if hits else t
 
 
 if "vs" not in ss:
     ss["vs"] = parse_vs(str(st.query_params.get("vs") or "").replace(",", " vs "))
+
+
+def open_compare(a: str | None = None):
+    """The compare page with its two pick boxes; `a` (the company being viewed) fills the first."""
+    set_vs(a, None)
+    for k in ("cmp_page_a", "cmp_page_b", "cmp_page_sync"):
+        ss.pop(k, None)
 
 
 def go_home():
@@ -1349,11 +1412,14 @@ def _pill(zone: str, text: str) -> str:
 
 
 def chip_row(items: list[tuple[str, str]], key: str, label: str | None = None, center: bool = False,
-             home: bool = False, light: bool = False):
+             home: bool = False, light: bool = False, compare: bool = True):
     with st.container(horizontal=True, horizontal_alignment="center" if center else "left", key=key,
                       gap="small", vertical_alignment="center"):
         if home:
             st.button("Home", key=f"{key}__home", icon=":material/home:", on_click=go_home)
+            if compare:
+                st.button("Compare", key=f"{key}__cmp", icon=":material/compare_arrows:", on_click=open_compare,
+                          args=(ss.get("ticker"),), help="Put this company head to head with any other")
         if label:
             st.markdown(f"<span class='chip-label{' light' if light else ''}'>{html.escape(label)}</span>",
                         unsafe_allow_html=True,
@@ -1362,13 +1428,65 @@ def chip_row(items: list[tuple[str, str]], key: str, label: str | None = None, c
             st.button(text, key=f"{key}_{sym}", on_click=set_ticker, args=(sym,))
 
 
-def vs_row(pairs: list[tuple[str, str]], key: str, label: str | None = None, light: bool = False):
+def vs_row(pairs: list[tuple[str, str]], key: str, label: str | None = None, light: bool = False,
+           pick_for: str | None = None):
     with st.container(horizontal=True, key=key, gap="small", vertical_alignment="center"):
         if label:
             st.markdown(f"<span class='chip-label{' light' if light else ''}'>{html.escape(label)}</span>",
                         unsafe_allow_html=True, width="content")
         for a, b in pairs:
             st.button(f"{a} vs {b}", key=f"{key}_{a}_{b}", on_click=set_vs, args=(a, b))
+        if pick_for:  # any other company, picked in the compare page's boxes
+            st.button(f"{pick_for} vs any company…", key=f"{key}__pick", icon=":material/compare_arrows:",
+                      on_click=open_compare, args=(pick_for,))
+
+
+def side_picker(state_key: str, placeholder: str) -> bool:
+    """One of the compare page's two boxes: the same live search as the main bar (names, tickers, logos), but
+    picking a company fills the box instead of opening its report. True when this run changed the pick."""
+    universe = None if ss.get("_tk_sent") else ticker_universe(secret("SEC_USER_AGENT"))
+    res = _ticker_search_component()(
+        key=f"{state_key}_box",
+        data={"list": universe, "popular": POPULAR_SEARCH, "scores": search_scores(), "placeholder": placeholder,
+              "compact": True, "shortcut": False, "mode": "pick", "value": ss.get(state_key) or ""},
+        on_picked_change=_noop, on_submitted_change=_noop, on_need_change=_resend_list,
+    )
+    if universe and len(universe) > len(PRETTY_NAMES):
+        ss["_tk_sent"] = True
+    picked, sub = getattr(res, "picked", None), getattr(res, "submitted", None)
+    if picked:
+        ss[state_key] = clean_ticker(picked)
+        return True
+    if sub and sub.strip():
+        ss[state_key] = resolve_side(sub)
+        return True
+    return False
+
+
+def pick_pair(key: str, a: str | None = None, b: str | None = None) -> None:
+    """Two pick boxes and a Compare button. Once both boxes hold a company the comparison opens by itself, so
+    picking the second one is enough; the button is there for people who look for one."""
+    sa, sb, sync = f"{key}_a", f"{key}_b", f"{key}_sync"
+    if ss.get(sync) != (a, b):  # the page's pair changed (or first draw): show it in the boxes
+        ss[sa], ss[sb], ss[sync] = a, b, (a, b)
+    with st.container(key=key):
+        c1, cm, c2, c3 = st.columns([5, 0.6, 5, 2], vertical_alignment="center", gap="small")
+        with c1:
+            ch_a = side_picker(sa, "First company: name or ticker")
+        with cm:
+            show("<div class='vs-mid'>vs</div>")
+        with c2:
+            ch_b = side_picker(sb, "Second company: name or ticker")
+        with c3:
+            go = st.button("Compare", key=f"{key}_go", type="primary", icon=":material/compare_arrows:",
+                           width="stretch")
+    pa, pb = ss.get(sa), ss.get(sb)
+    if (go or ch_a or ch_b) and pa and pb and pa != pb:
+        set_vs(pa, pb)
+        st.rerun()
+    elif go:
+        st.info("Pick two different companies: type a name or ticker in each box and choose from the list.",
+                icon=":material/info:")
 
 
 def search_hits(center: bool = False):
@@ -1386,19 +1504,87 @@ def search_hits(center: bool = False):
 # Landing page
 # ---------------------------------------------------------------------------
 
-def battle_page(a: str, b: str):
+VS_EXAMPLES = [("AAPL", "MSFT"), ("KO", "PEP"), ("NVDA", "AMD"), ("JPM", "BAC"), ("COST", "WMT")]
+FIN_VS_SPEC = [  # label in the financial view, better (+1 higher, -1 lower, 0 neither)
+    ("Return on equity", +1), ("Return on assets", +1), ("Equity / assets", +1),
+    ("Net interest income / assets", +1), ("Efficiency ratio (costs / revenue)", -1), ("Provisions / loans", -1),
+    ("Loans / deposits", 0), ("Loss ratio (claims / premiums)", -1), ("Dividends / FFO", -1),
+    ("FFO growth a year", +1), ("Dividends / net income", 0)]
+
+
+def vs_suggestions(t: str) -> list[str]:
+    """Up to four rivals to suggest for `t`: leaderboard companies in its sector, closest in market cap."""
+    rows = _lb_state().get("rows") or []
+    grp = LB_GROUP.get(t)
+    if not grp:
+        return []
+    me = next((r for r in rows if r.get("ticker") == t), None)
+    peers = [r for r in rows if r.get("ticker") != t and LB_GROUP.get(r.get("ticker")) == grp and r.get("mcap")]
+    if me and me.get("mcap"):
+        peers.sort(key=lambda r: abs(np.log(r["mcap"] / me["mcap"])))
+    else:
+        peers.sort(key=lambda r: -r["mcap"])
+    return [r["ticker"] for r in peers[:4]]
+
+
+def side_problem(raw: str | None, t: str, err: str) -> tuple[str, list[tuple[str, str]]]:
+    """Why one side of a head-to-head couldn't load, in plain words, with close matches to pick instead."""
+    ua = secret("SEC_USER_AGENT")
+    try:
+        listed = t in fx.sec_ticker_map(ua)
+    except Exception:
+        listed = False
+    shown = raw if raw and raw.upper() != t else t
+    if listed and "isn't in the SEC's list" not in err:
+        return (f"**{t} has nothing to compare yet.** It's listed, but its filings don't have a full year of results "
+                "in the standard form (usual for new listings, SPACs and shells).", [])
+    names = dict(ticker_universe(ua))
+    close = difflib.get_close_matches(t, list(names), n=3, cutoff=0.6)
+    if raw and not looks_like_ticker(raw):
+        lw = raw.lower()
+        close = [c for c, n in names.items() if lw[:4] in str(n).lower()][:3] or close
+    sugg = [(c, f"{c} · {names[c]}") for c in close if c != t]
+    if looks_like_ticker(t) and "no financial statements" in err and not listed:
+        return (f"**Couldn't find {shown}.** It isn't in the SEC's list of companies that file now, so it was "
+                "probably taken over or delisted, or the ticker is mistyped.", sugg)
+    return f"**Couldn't find a company called “{html.escape(shown)}”.** Try its ticker or another spelling.", sugg
+
+
+def battle_page(a: str | None, b: str | None):
     """Two companies side by side on every check, with a tally of who wins each. Uses the same summaries as the
-    leaderboard (cached for the 200 there), so a pair of big names opens almost at once."""
-    a, b = resolve_side(a), resolve_side(b)
+    leaderboard (cached for the 200 there), so a pair of big names opens almost at once. Either side can be empty:
+    the page then shows its two pick boxes and waits."""
+    raw = {"a": a, "b": b}
+    a = resolve_side(a) if a else None
+    b = resolve_side(b) if b else None
+    same = bool(a and b and a == b)
+    if same:
+        b = None
+    raw_of = {a: raw["a"], b: raw["b"]}
     ss["vs"] = [a, b]
-    st.query_params["vs"] = f"{a},{b}"
+    if a and b:
+        st.query_params["vs"] = f"{a},{b}"
+    elif "vs" in st.query_params:
+        del st.query_params["vs"]
     if "ticker" in st.query_params:
         del st.query_params["ticker"]
     with st.container(key="band"):
         show(ui.nav())
         search_bar(compact=True)
         search_hits()
-        chip_row([], "chips_vs_nav", home=True)
+        chip_row([], "chips_vs_nav", home=True, compare=False)
+    show(ui.sec("01", f"Head to head: {a} vs {b}" if a and b else "Head to head: pick two companies"))
+    pick_pair("cmp_page", a, b)
+    if same:
+        st.info("That's the same company twice. Pick a different one for the second box.", icon=":material/info:")
+    if not (a and b):
+        show("<p class='muted'>Type a company name or ticker in each box and pick it from the list. The comparison "
+             "opens as soon as both are chosen: scores, cash backing, red flags, valuation and how each stock moves, "
+             "line by line, with a ✓ on the better number.</p>")
+        vs_row(([(a, x) for x in vs_suggestions(a)] if a else []) or VS_EXAMPLES, "chips_vs_page",
+               label="Or try:")
+        show(ui.footer())
+        return
     ua = secret("SEC_USER_AGENT")
 
     def args(t):
@@ -1418,16 +1604,30 @@ def battle_page(a: str, b: str):
             R[t] = {"ticker": t, "error": str(e)[:160]}
     T = {}
     for t in (a, b):
+        if R[t].get("error"):
+            T[t] = {}
+            continue
         cl = load_closes(t)
         T[t] = (fx.trading_context(cl, load_bench(), (load_filing_events(t, ua) or {}).get("earnings"))
                 if cl is not None and len(cl) >= 30 else {})
     loading.empty()
-    show(ui.sec("01", f"Head to head: {a} vs {b}"))
     bad = [t for t in (a, b) if R[t].get("error")]
     if bad:
-        st.warning(f"Couldn't load {' or '.join(bad)} (" + "; ".join(R[t]["error"][:90] for t in bad) + "). Check "
-                   "the ticker, or open it on its own for the full explanation.", icon=":material/info:")
-        chip_row([(t, f"Open {t}") for t in (a, b)], "chips_vs_open", light=True)
+        for t in bad:
+            msg, sugg = side_problem(raw_of.get(t), t, R[t]["error"])
+            st.warning(msg, icon=":material/info:")
+            if sugg:
+                other = b if t == a else a
+                with st.container(horizontal=True, key=f"vs_fix_{t}", gap="small", vertical_alignment="center"):
+                    st.markdown("<span class='chip-label'>Did you mean:</span>", unsafe_allow_html=True,
+                                width="content")
+                    for c, lab in sugg:
+                        st.button(lab, key=f"vs_fix_{t}_{c}", on_click=set_vs,
+                                  args=((c, other) if t == a else (other, c)))
+        show("<p class='muted'>Or pick another company in the boxes above.</p>")
+        with st.expander("Technical details"):
+            st.code("\n".join(f"{t}: {R[t]['error']}" for t in bad), language=None)
+        show(ui.footer())
         return
     cols = st.columns(2)
     for col, t in zip(cols, (a, b)):
@@ -1435,12 +1635,25 @@ def battle_page(a: str, b: str):
         with col:
             show(f"<div class='vs-head'>{ui.logo_tag(logo_url(t), r.get('name') or t, 'vs-logo', logo_light(t))}"
                  f"<div><b>{html.escape(r.get('name') or t)}</b> <span class='muted'>{t}</span></div></div>")
-            sc = r.get("score")
+            sc, fsc = r.get("score"), r.get("fin_score")
+            if sc is None and fsc is not None:  # a bank, REIT or insurer: its own score, on the same 0-10 scale
+                chk = r.get("fin_checks") or []
+                fp = sum(lv == "green" for lv, _ in chk)
+                lvl = "green" if fsc >= 6.5 else "amber" if fsc >= 4 else "red"
+                kw = {"Bank": "bank", "REIT": "REIT", "Insurer": "insurer"}.get(r.get("fin_kind"), "financial-company")
+                show(ui.verdict_card(lvl, f"{r.get('fin_band')} {kw} numbers", r.get("years") or "", fp,
+                                     max(len(chk), 1), {"score": fsc, "band": r.get("fin_band"),
+                                                        "note": f"{r.get('fin_band')} · {r.get('fin_kind')} score · "
+                                                                f"{fp} of {len(chk)} checks pass"}))
+                continue
             band = (None if sc is None else "Strong" if sc >= 8 else "Solid" if sc >= 6 else "Mixed" if sc >= 4
                     else "Weak")
             show(ui.verdict_card(r.get("level") or "gray", r.get("head") or "", r.get("years") or "",
                                  max(0, (r.get("checks") or 0) - (r.get("red") or 0) - (r.get("amber") or 0)),
                                  r.get("checks") or 0, {"score": sc, "band": band} if sc is not None else None))
+
+    fin_a, fin_b = bool(R[a].get("financial")), bool(R[b].get("financial"))
+    both_fin = fin_a and fin_b
 
     def g(t, key):
         r, tc = R[t], T[t]
@@ -1448,15 +1661,24 @@ def battle_page(a: str, b: str):
             return tc.get(key)
         if key in ("m", "z", "f"):
             return (r.get(key) or {}).get("score")
+        if key == "score":
+            return r.get("score") if r.get("score") is not None else r.get("fin_score")
+        if key.startswith("fin:"):
+            return (r.get("fin_vals") or {}).get(key[4:])
         return r.get(key)
-    spec = [("Score out of 10", "score", "num", +1), ("Profit backed by owner cash", "oe_ni", "pct", +1),
-            ("Accruals ratio, latest year", "accruals", "pct", -1), ("CapEx / operating cash flow", "capex_ocf", "pct", -1),
-            ("Red flags", "red", "int", -1), ("Owner-earnings yield", "oe_yield", "pct", +1),
-            ("Growth the price needs", "implied", "pct", -1), ("Revenue growth a year", "rev_growth", "pct", +1),
-            ("Beneish M-Score (lower is safer)", "m", "num2", -1), ("Altman Z-Score", "z", "num", +1),
-            ("Piotroski F-Score", "f", "int", +1), ("Volatility, last 30 days", "hv30", "pct", -1),
-            ("Beta vs S&P 500", "beta", "num2", 0), ("Typical earnings move", "typical_move", "pct", -1),
-            ("Market cap", "mcap", "money", 0)]
+    spec = [("Score out of 10", "score", "num", +1)]
+    if both_fin:
+        spec += [(lbl, "fin:" + lbl, "pct", better) for lbl, better in FIN_VS_SPEC]
+    else:
+        spec += [("Profit backed by owner cash", "oe_ni", "pct", +1),
+                 ("Accruals ratio, latest year", "accruals", "pct", -1),
+                 ("CapEx / operating cash flow", "capex_ocf", "pct", -1), ("Red flags", "red", "int", -1),
+                 ("Owner-earnings yield", "oe_yield", "pct", +1), ("Growth the price needs", "implied", "pct", -1),
+                 ("Beneish M-Score (lower is safer)", "m", "num2", -1), ("Altman Z-Score", "z", "num", +1),
+                 ("Piotroski F-Score", "f", "int", +1)]
+    spec += [("Revenue growth a year", "rev_growth", "pct", +1), ("Volatility, last 30 days", "hv30", "pct", -1),
+             ("Beta vs S&P 500", "beta", "num2", 0), ("Typical earnings move", "typical_move", "pct", -1),
+             ("Market cap", "mcap", "money", 0)]
 
     def fmt(v, kind, t):
         if v is None or (isinstance(v, float) and pd.isna(v)):
@@ -1466,21 +1688,37 @@ def battle_page(a: str, b: str):
     wins, body = {a: 0, b: 0}, ""
     for label, key, kind, better in spec:
         va, vb = g(a, key), g(b, key)
+        if va is None and vb is None:
+            continue  # neither company has this line (a bank's line for two industrials): leave it out
         win = None
-        if better and va is not None and vb is not None and pd.notna(va) and pd.notna(vb) and abs(va - vb) > 1e-9:
+        # A bank's score and an industrial's (or a REIT's) come from different tests, and a REIT's equity / assets
+        # means something else than a bank's: only lines that mean the same for both get a ✓
+        same_kind = fin_a == fin_b and R[a].get("fin_kind") == R[b].get("fin_kind")
+        fair = same_kind or (key not in ("score",) and not key.startswith("fin:")) or key in (
+            "fin:Return on equity", "fin:Return on assets")
+        if (better and fair and va is not None and vb is not None and pd.notna(va) and pd.notna(vb)
+                and abs(va - vb) > 1e-9):
             win = a if (va > vb) == (better > 0) else b
             wins[win] += 1
         cell = (lambda t, v: f"<td class='num'>{'<b>✓ ' if win == t else ''}{fmt(v, kind, t)}{'</b>' if win == t else ''}"
                              f"</td>")
-        body += f"<tr><td>{label}</td>{cell(a, va)}{cell(b, vb)}</tr>"
+        lab = label + (" <span class='muted'>(bank/REIT score for financials)</span>"
+                       if key == "score" and fin_a != fin_b else "")
+        body += f"<tr><td>{lab}</td>{cell(a, va)}{cell(b, vb)}</tr>"
     total = wins[a] + wins[b]
     lead = (f"<b>{a} wins {wins[a]} of {total}</b> head-to-head checks" if wins[a] > wins[b] else
             f"<b>{b} wins {wins[b]} of {total}</b> head-to-head checks" if wins[b] > wins[a] else
             f"<b>Even</b> on the head-to-head checks ({wins[a]} each)")
     show(f"<p>{lead}. A ✓ marks the better number on each line (where higher or lower is clearly better).</p>"
          f"<div class='tblwrap'><table class='scoretbl'><thead><tr><th>Check</th><th>{a}</th><th>{b}</th></tr></thead>"
-         f"<tbody>{body}</tbody></table></div>"
-         "<div class='note'>Default settings for both (last four annual reports, total CapEx), so the numbers line up "
+         f"<tbody>{body}</tbody></table></div>")
+    if fin_a != fin_b:
+        fin_t = a if fin_a else b
+        show(f"<div class='note'>⚠ {fin_t} is a {(R[fin_t].get('fin_kind') or 'financial company').lower()}: it earns "
+             "money on its balance sheet, so owner earnings and the M, Z and F scores don't describe it, and its "
+             "score comes from bank-style tests instead. For a fair fight, compare it with another financial "
+             "company.</div>")
+    show("<div class='note'>Default settings for both (last four annual reports, total CapEx), so the numbers line up "
          "with the leaderboard. Research, not investment advice.</div>")
     chip_row([(a, f"Full audit of {a}"), (b, f"Full audit of {b}")], "chips_vs_open")
     st.caption("Share this comparison:")
@@ -1502,7 +1740,13 @@ if not ss["ticker"]:
         show(ui.chip_logo_css({s: logo_url(s) for s in HERO_PICKS}, "chips_quick",
                               {s for s in HERO_PICKS if logo_light(s)}))
         chip_row([(s, s) for s in HERO_PICKS], "chips_quick", label="Popular:")
-        vs_row([("AAPL", "MSFT"), ("KO", "PEP"), ("NVDA", "AMD")], "chips_vs_try", label="Head to head:")
+
+    with st.container(key="cmp_home_wrap"):
+        show(ui.section_head("Head to head", "Compare any two companies",
+                             "Type a name or ticker in each box and pick it from the list. The comparison opens as "
+                             "soon as both are chosen."))
+        pick_pair("cmp_home")
+        vs_row(VS_EXAMPLES, "chips_vs_try", label="Or try:")
 
     show(ui.section_head("Market snapshot", "Start with a company you know",
                          "Prices from Yahoo Finance. Pick any card to run the full audit."))
@@ -1911,11 +2155,30 @@ if (not financial and isinstance(_sd, dict) and _sd.get("currency") == currency 
     show(ui.ttm_card(f"Latest 12 months · to {ttm['end']:%-d %b %Y} · from the 10-Q filings since {_base}",
                      _items, _note, _lvl))
 
+_fv = _fscore = None
+_kind = "Financial"
 if financial:
     v_level, v_head, v_sub = ("gray", "Not a fit for this framework",
                               "Banks, insurers, brokers and REITs earn money on their balance sheet, so operating cash "
                               "flow, CapEx and working capital don't mean what they mean elsewhere. Treat the flags "
                               "below as noise, not warnings.")
+    # Their own numbers and score instead (returns, costs, credit losses, capital; FFO and dividend cover for REITs)
+    _fin_extra = data.get("fin") or (_sd.get("fin") if isinstance(_sd, dict) else None) or {}
+    _kind = fx.financial_kind(sector, industry, profile.get("sic") if profile else None)
+    try:
+        _fv = fx.financial_view(m, _kind, _fin_extra)
+        _fscore = fx.financial_score(m, _fv, _kind)
+    except Exception:
+        _fv = _fscore = None
+    if _fscore and _fv and _fv["checks"]:
+        _kw = {"Bank": "bank", "REIT": "REIT", "Insurer": "insurer"}.get(_kind, "financial-company")
+        v_level = "green" if _fscore["score"] >= 6.5 else "amber" if _fscore["score"] >= 4 else "red"
+        v_head = f"{_fscore['band']} {_kw} numbers"
+        v_sub = (f"Scored as a {_kw}: on returns, capital"
+                 + {"Bank": ", costs, credit losses and funding", "REIT": " and how well FFO covers the dividend",
+                    "Insurer": " and underwriting"}.get(_kind, "") +
+                 ". Owner earnings and the cash-flow flags further down don't describe a balance-sheet business, so "
+                 "read them as background, not warnings.")
 else:
     v_level, v_head, v_sub = fx.verdict(flags, m)
 mscore = None if financial else fx.beneish_m(m)
@@ -1956,7 +2219,14 @@ def _sec(title: str) -> None:
 
 
 _sec("Verdict")
-show(ui.verdict_card(v_level, v_head, v_sub, n_pass, len(flags), qscore, rank=_rank_verdict))
+if _fscore and _fv and _fv["checks"]:
+    _fp = sum(lv == "green" for lv, _, _ in _fv["checks"])
+    show(ui.verdict_card(v_level, v_head, v_sub, _fp, len(_fv["checks"]), {
+        "score": _fscore["score"], "band": _fscore["band"],
+        "note": f"{_fscore['band']} · {_kind} score · {_fp} of {len(_fv['checks'])} checks pass · breakdown in the "
+                f"{_kind} view below"}))
+else:
+    show(ui.verdict_card(v_level, v_head, v_sub, n_pass, len(flags), qscore, rank=_rank_verdict))
 if not financial:
     show(ui.plain_box(fx.plain_english(m, flags, company, val, cur)))
     # Car makers with a lending arm (Toyota, Ford, GM) put customer loans in receivables and leased cars in CapEx,
@@ -1972,12 +2242,6 @@ if not financial:
 
 # Banks, insurers and REITs: owner earnings doesn't describe them, so show the numbers that do
 if financial:
-    _fin_extra = data.get("fin") or (_sd.get("fin") if isinstance(_sd, dict) else None) or {}
-    _kind = fx.financial_kind(sector, industry, profile.get("sic") if profile else None)
-    try:
-        _fv = fx.financial_view(m, _kind, _fin_extra)
-    except Exception:
-        _fv = None
     if _fv and (_fv["rows"] or _fv["checks"]):
         _title = {"REIT": "REIT view: funds from operations and the dividend",
                   "Bank": "Bank view: lending, costs and capital",
@@ -2003,6 +2267,16 @@ if financial:
         for _lvl, _t, _d in _fv["checks"]:
             show(f"<p>{_pill(_lvl, {'green': 'Fine', 'amber': 'Watch', 'red': 'Red flag'}[_lvl])} "
                  f"<b>{html.escape(_t)}</b><br><span class='muted'>{html.escape(_d)}</span></p>")
+        if _fscore:
+            with st.expander(f"How the {_kind} score of {_fscore['score']:.1f} out of 10 is built"):
+                show("<div class='tblwrap'><table class='scoretbl'><thead><tr><th>Part</th><th>Points</th>"
+                     "<th>Out of</th></tr></thead><tbody>"
+                     + "".join(f"<tr><td>{html.escape(p_['label'])}</td><td class='num'>{p_['points']:.1f}</td>"
+                               f"<td class='num'>{p_['max']:.1f}</td></tr>" for p_ in _fscore["parts"])
+                     + "</tbody></table></div><div class='note'>Each part scores on a straight line between a weak "
+                       "and a strong value, using the latest year. Parts the filings don't report are left out and "
+                       "the rest are scaled up to 10, the same way the main score works. It's a different set of "
+                       "tests from the main score, so compare it with other financial companies.</div>")
         show("<div class='note'>"
              + {"REIT": "FFO (funds from operations) is net income plus property depreciation, minus gains on property "
                         "sales, plus property write-downs: the standard way to see what a REIT's buildings earn. ",
@@ -2313,7 +2587,7 @@ def sector_section():
                               f"against a median of {med:.0%}.")
     for n_ in notes_:
         show(f"<div class='note'>{n_}</div>")
-    vs_row([(ticker, p["ticker"]) for p in peers], "chips_vs", label="Head to head:")
+    vs_row([(ticker, p["ticker"]) for p in peers], "chips_vs", label="Head to head:", pick_for=ticker)
 
 
 sector_section()
