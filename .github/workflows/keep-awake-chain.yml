@@ -6,6 +6,9 @@
 # in a headless browser, checks a real report renders, then queues the next run of itself. A workflow_dispatch made
 # with the repository's own token always creates a new run, so the chain keeps going on its own.
 #
+# It also saves the home-page leaderboard's latest complete scores (the app's ?lb=json page) to the lb-data branch,
+# so a restarted app shows the table at once instead of rescoring 200 companies first (see lbsnap.py).
+#
 # The scheduled job in keep-awake.yml restarts the chain if it ever stops (for example during a GitHub outage).
 # Free for public repositories.
 name: Keep apps awake (hourly chain)
@@ -32,6 +35,8 @@ jobs:
     needs: wait
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: write         # only to save the leaderboard copy to the lb-data branch
     steps:
       - uses: actions/setup-python@v6
         with:
@@ -45,7 +50,7 @@ jobs:
       - name: Wake both apps, check a report renders, warm popular tickers
         run: |
           python - <<'PYCODE'
-          import re, sys
+          import json, re, sys
           from playwright.sync_api import sync_playwright
 
           APPS = ["https://10k-forensic-auditor.streamlit.app/", "https://trade-risk-lab.streamlit.app/"]
@@ -53,6 +58,7 @@ jobs:
           CHECK = "KO"                                   # a report that must render, or the job fails (GitHub emails)
           WARM = ["MSFT", "NVDA", "AMZN", "COST"]        # the home page's popular tickers: cached so visitors' clicks are instant
           WAKE = re.compile(r"get this app back up", re.I)
+          SNAPSHOT = "https://10k-forensic-auditor.streamlit.app/~/+/?lb=json"
 
 
           def drawn(page, selector):
@@ -63,6 +69,23 @@ jobs:
                   except Exception:
                       pass
               return False
+
+
+          def read_json(page, url, wait_s=90):
+              """The JSON the app prints in a code block at ?lb=json, or None."""
+              page.goto(url, wait_until="domcontentloaded", timeout=120_000)
+              for _ in range(int(wait_s / 3)):
+                  for f in page.frames:
+                      try:
+                          loc = f.locator("[data-testid=stCode] code, pre code")
+                          if loc.count():
+                              txt = loc.first.inner_text().strip()
+                              if txt.startswith("{"):
+                                  return json.loads(txt)
+                      except Exception:
+                          pass
+                  page.wait_for_timeout(3_000)
+              return None
 
 
           def visit(page, url, selector, wait_s, wake=False):
@@ -114,11 +137,42 @@ jobs:
                           print(f"warm {t}: {'cached' if visit(page, AUDITOR + t, '[data-testid=stMetric]', 60) else 'slow (not counted as a failure)'}")
                       except Exception as e:
                           print(f"warm {t}: skipped ({e})")
+                  # The leaderboard copy: saved only when it's a complete run with most companies scored
+                  try:
+                      snap = read_json(page, SNAPSHOT)
+                      rows = (snap or {}).get("rows") or []
+                      if snap and snap.get("complete") and len(rows) >= 0.8 * (snap.get("total") or 1e9):
+                          with open("leaderboard.json", "w") as fh:
+                              json.dump(snap, fh, separators=(",", ":"))
+                          print(f"leaderboard copy: {len(rows)} of {snap['total']} companies, model {snap['version']}")
+                      else:
+                          print("leaderboard copy: not saved (scoring still under way or too few companies)")
+                  except Exception as e:
+                      print(f"leaderboard copy: skipped ({e})")
               browser.close()
           if failed:
               print("FAILED:", ", ".join(failed))
           sys.exit(1 if failed else 0)  # a failed run makes GitHub email the repo owner
           PYCODE
+
+      - name: Save the leaderboard copy to the lb-data branch
+        if: always() && hashFiles('leaderboard.json') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # One commit, replaced each time, so the branch never grows. Skipped when nothing changed.
+          if curl -fsSL "https://raw.githubusercontent.com/$REPO/lb-data/leaderboard.json" -o old.json \
+              && cmp -s old.json leaderboard.json; then
+            echo "Leaderboard copy unchanged"; exit 0
+          fi
+          mkdir snap && cp leaderboard.json snap/ && cd snap
+          git init -q -b lb-data
+          git add leaderboard.json
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898099+github-actions[bot]@users.noreply.github.com" commit -qm "Leaderboard copy"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" lb-data
+          echo "Leaderboard copy saved"
 
   next:
     needs: [wait, wake]
