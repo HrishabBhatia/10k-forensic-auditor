@@ -293,12 +293,14 @@ ok("on the home page's leaderboard" not in text(at), "companies outside the lead
 
 # Taken over or delisted: Yahoo keeps a quote but has no reports, and the SEC no longer lists it (Kellanova)
 def _blob(at):
-    return text(at) + " ".join(x.value for x in at.warning) + " ".join(x.value for x in at.error)
+    return (text(at) + " ".join(x.value for x in at.warning) + " ".join(x.value for x in at.error)
+            + " ".join(x.value for x in at.info))
 at = fresh("GONEK")
 ok(not at.exception and "doesn't look listed any more" in _blob(at) and "Couldn't build the financials" not in _blob(at),
    "a company that was taken over gets a plain explanation, not a generic failure")
 at = fresh("ZZZZ")
-ok(not at.exception and "Couldn't build the financials" in _blob(at), "an unknown ticker still gets the failure and suggestions")
+ok(not at.exception and "Couldn't build the financials" in _blob(at) and "taken over or delisted" in _blob(at),
+   "a ticker neither Yahoo nor the SEC knows says why (taken over, delisted or mistyped)")
 
 # ?lb=json: the latest complete scores, which the hourly job saves so a restarted app shows the table at once
 import json as _json
