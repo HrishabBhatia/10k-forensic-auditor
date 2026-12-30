@@ -25,12 +25,35 @@ try:
 except ImportError:  # older Streamlit
     from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
 import yfinance as yf
+import importlib
+import os
+import sys
 
-import filing_analyzer as fa
-import forensics as fx
-import lbsnap
-import sharecard
-import ui
+
+def _load(name: str, force: bool = False):
+    """Import one of the app's own modules, reloading it when Streamlit Cloud kept an old copy after a git pull
+    (spotted by file time). Streamlit also clears changed modules out of sys.modules right after a pull, and a
+    visitor's run importing at that moment used to crash with KeyError: 'lbsnap'; a short retry rides that out."""
+    for attempt in range(6):
+        try:
+            mod = importlib.import_module(name)
+            if force or getattr(mod, "_FILE_MTIME", None) != os.path.getmtime(mod.__file__):
+                mod = importlib.reload(mod)
+            return mod
+        except (KeyError, ImportError, ModuleNotFoundError):
+            if attempt == 5:
+                raise
+            sys.modules.pop(name, None)  # a half-removed entry: import it afresh
+            time.sleep(0.15 * (attempt + 1))
+
+
+_fx_was = getattr(sys.modules.get("forensics"), "_FILE_MTIME", None)
+fx = _load("forensics")
+# filing_analyzer copies names out of forensics (Flag and friends), so a new forensics means reloading it too
+fa = _load("filing_analyzer", force=_fx_was != fx._FILE_MTIME and "filing_analyzer" in sys.modules)
+lbsnap = _load("lbsnap")
+sharecard = _load("sharecard")
+ui = _load("ui")
 
 _T0 = time.perf_counter()
 _MARKS: list[tuple[str, float]] = []
@@ -41,26 +64,6 @@ def _mark(step: str) -> None:
     _MARKS.append((step, time.perf_counter() - _T0))
 
 import hashlib
-import importlib
-import os
-
-
-def _stale(mod) -> bool:
-    """Streamlit Cloud can keep an old copy of a module after a git pull; detect it by file time."""
-    return getattr(mod, "_FILE_MTIME", None) != os.path.getmtime(mod.__file__)
-
-
-if _stale(fx):
-    fx = importlib.reload(fx)
-    fa = importlib.reload(fa)
-elif _stale(fa):
-    fa = importlib.reload(fa)
-if _stale(ui):
-    ui = importlib.reload(ui)
-if _stale(sharecard):
-    sharecard = importlib.reload(sharecard)
-if _stale(lbsnap):
-    lbsnap = importlib.reload(lbsnap)
 
 st.set_page_config(
     page_title="10-K Forensic Auditor · Owner earnings & accounting red flags",
@@ -870,7 +873,7 @@ def _lb_state() -> dict:
 
 CARRY_MAX = 36 * 3600  # a company that fails to load keeps its last good row for up to this long
 LB_BOOT_GRACE = 600  # seconds after a restart before a loaded copy is rescored
-LB_FIELDS = ("capex_ocf",)  # newest row field; rows without it are refreshed once
+LB_FIELDS = ("capex_ocf", "cur")  # newest row field; rows without it are refreshed once
 
 
 def _lb_run(ua: str):
@@ -1383,7 +1386,7 @@ def search_bar(compact: bool) -> dict:
                 data={"list": universe, "popular": POPULAR_SEARCH, "scores": search_scores(),
                       "placeholder": "Search another company or ticker" if compact
                       else "Search a company or ticker, e.g. NVDA or Costco",
-                      "compact": compact, "shortcut": True},
+                      "compact": compact, "shortcut": True, "current": ss.get("ticker") or ""},
                 on_picked_change=_noop, on_submitted_change=_noop, on_need_change=_resend_list,
             )
             if universe and len(universe) > len(PRETTY_NAMES):
@@ -1554,13 +1557,12 @@ def battle_page(a: str | None, b: str | None):
     """Two companies side by side on every check, with a tally of who wins each. Uses the same summaries as the
     leaderboard (cached for the 200 there), so a pair of big names opens almost at once. Either side can be empty:
     the page then shows its two pick boxes and waits."""
-    raw = {"a": a, "b": b}
-    a = resolve_side(a) if a else None
+    raw_of = dict(ss.get("vs_raw") or {})  # what was typed for each side, for the messages below
+    a = resolve_side(a) if a else None  # already tickers when routed below; names when called directly
     b = resolve_side(b) if b else None
     same = bool(a and b and a == b)
     if same:
         b = None
-    raw_of = {a: raw["a"], b: raw["b"]}
     ss["vs"] = [a, b]
     if a and b:
         st.query_params["vs"] = f"{a},{b}"
@@ -1657,7 +1659,7 @@ def battle_page(a: str | None, b: str | None):
 
     def g(t, key):
         r, tc = R[t], T[t]
-        if key in ("hv30", "beta", "typical_move"):
+        if key in ("hv30", "beta", "typical_move", "ret_1y", "off_high"):
             return tc.get(key)
         if key in ("m", "z", "f"):
             return (r.get(key) or {}).get("score")
@@ -1676,7 +1678,8 @@ def battle_page(a: str | None, b: str | None):
                  ("Owner-earnings yield", "oe_yield", "pct", +1), ("Growth the price needs", "implied", "pct", -1),
                  ("Beneish M-Score (lower is safer)", "m", "num2", -1), ("Altman Z-Score", "z", "num", +1),
                  ("Piotroski F-Score", "f", "int", +1)]
-    spec += [("Revenue growth a year", "rev_growth", "pct", +1), ("Volatility, last 30 days", "hv30", "pct", -1),
+    spec += [("Revenue growth a year", "rev_growth", "pct", +1), ("Price change, past year", "ret_1y", "pct", 0),
+             ("Below its 52-week high", "off_high", "pct", 0), ("Volatility, last 30 days", "hv30", "pct", -1),
              ("Beta vs S&P 500", "beta", "num2", 0), ("Typical earnings move", "typical_move", "pct", -1),
              ("Market cap", "mcap", "money", 0)]
 
@@ -1714,7 +1717,9 @@ def battle_page(a: str | None, b: str | None):
          f"<tbody>{body}</tbody></table></div>")
     if fin_a != fin_b:
         fin_t = a if fin_a else b
-        show(f"<div class='note'>⚠ {fin_t} is a {(R[fin_t].get('fin_kind') or 'financial company').lower()}: it earns "
+        _fk = {"Bank": "a bank", "REIT": "a REIT", "Insurer": "an insurer"}.get(R[fin_t].get("fin_kind"),
+                                                                              "a financial company")
+        show(f"<div class='note'>⚠ {fin_t} is {_fk}: it earns "
              "money on its balance sheet, so owner earnings and the M, Z and F scores don't describe it, and its "
              "score comes from bank-style tests instead. For a fair fight, compare it with another financial "
              "company.</div>")
@@ -1726,6 +1731,70 @@ def battle_page(a: str | None, b: str | None):
     show(ui.footer())
 
 
+# Browser history: Streamlit rewrites the address in place, so Back used to leave the app instead of returning to
+# the previous company. This invisible helper adds a history step for each company or comparison and, on Back or
+# Forward, tells the app which one to show.
+HISTORY_JS = """
+export default function (component) {
+  const { data, setTriggerValue } = component;
+  const w = window, q = String((data && data.q) || '');
+  const urlFor = (s) => {
+    const u = new URL(w.location.href), p = new URLSearchParams(u.search);
+    p.delete('ticker'); p.delete('vs');
+    if (s) { const i = s.indexOf('='); p.set(s.slice(0, i), s.slice(i + 1)); }
+    const qs = p.toString(); u.search = qs ? '?' + qs : ''; return u.toString();
+  };
+  w.__hsNav = (s) => setTriggerValue('nav', s + '|' + Date.now());
+  if (!w.__hsInit) {
+    w.__hsInit = true; w.__hsLast = q;
+    w.addEventListener('popstate', () => {
+      const p = new URLSearchParams(w.location.search);
+      const s = p.get('ticker') ? 'ticker=' + p.get('ticker') : p.get('vs') ? 'vs=' + p.get('vs') : '';
+      if (s === w.__hsLast) return;
+      w.__hsLast = s; w.__hsNav(s);
+    });
+    return;
+  }
+  if (q !== w.__hsLast) {  // a new company or comparison: keep the last one as its own step, then add this one
+    const prev = w.__hsLast; w.__hsLast = q;
+    try { w.history.replaceState(w.history.state, '', urlFor(prev)); w.history.pushState(w.history.state, '', urlFor(q)); }
+    catch (e) { /* history API unavailable: Back just behaves as before */ }
+  }
+}
+"""
+
+
+@st.cache_resource
+def _register_history(version: str):
+    return st.components.v2.component("history_sync", html="<div></div>", js=HISTORY_JS)
+
+
+def history_sync() -> None:
+    """One history step per company (?ticker=) or comparison (?vs=); Back and Forward reopen them."""
+    if ss.get("vs") and not ss["ticker"] and any(ss["vs"]):
+        raw = list(ss["vs"])  # names typed in ('coca cola'): resolve once here, so the step records the tickers
+        ss["vs"] = [resolve_side(x) if x else None for x in raw]
+        ss["vs_raw"] = {t: r for t, r in zip(ss["vs"], raw) if t}
+    q = (f"ticker={ss['ticker']}" if ss.get("ticker") else
+         f"vs={ss['vs'][0]},{ss['vs'][1]}" if ss.get("vs") and all(ss["vs"]) else "")
+    with st.container(key="hist_sync"):
+        res = _register_history(hashlib.sha1(HISTORY_JS.encode()).hexdigest()[:12])(
+            key="hist", data={"q": q}, on_nav_change=_noop)
+    nav = str(getattr(res, "nav", None) or "")
+    if nav:
+        target = nav.rsplit("|", 1)[0]
+        k, _, v = target.partition("=")
+        pair = parse_vs(v.replace(",", " vs ")) if k == "vs" else None
+        if k == "ticker" and clean_ticker(v):
+            set_ticker(v)
+        elif pair:
+            set_vs(*pair)
+        else:
+            go_home()
+        st.rerun()
+
+
+history_sync()
 if ss.get("vs") and not ss["ticker"]:
     battle_page(*ss["vs"])
     st.stop()
@@ -2064,6 +2133,16 @@ if mkt.get("market_cap") and ccy_verified:
     mcap_fin = mkt["market_cap"] if price_ccy == currency else (
         mkt["market_cap"] * mkt["fx_to_fin"] if mkt.get("fx_to_fin") else None)
 financial = fx.is_financial(m, sector, industry) or bool(profile.get("financial"))
+if financial and instrument_type(ticker) in ("ETF", "MUTUALFUND"):
+    # Commodity and bitcoin trusts (SLV, GLD, IBIT) file 10-Ks, so their statements load, but they're funds holding
+    # one asset, not businesses: say so instead of calling them a bank
+    st.warning(f"**{ticker} is an exchange-traded fund, not an operating company.** It files annual reports, but it's "
+               "a trust that holds an asset (silver, gold, bitcoin and the like) rather than running a business, so "
+               "there are no owner earnings or accounting red flags to audit. Try a company instead:",
+               icon=":material/info:")
+    chip_row([(t, t) for t in POPULAR_SEARCH[:6]], "chips_try", light=True)
+    show(ui.footer())
+    st.stop()
 val = {} if financial else fx.valuation(m, mcap_fin, mkt.get("treasury_10y"))
 
 # ---------------------------------------------------------------------------
@@ -2174,7 +2253,7 @@ if financial:
         _kw = {"Bank": "bank", "REIT": "REIT", "Insurer": "insurer"}.get(_kind, "financial-company")
         v_level = "green" if _fscore["score"] >= 6.5 else "amber" if _fscore["score"] >= 4 else "red"
         v_head = f"{_fscore['band']} {_kw} numbers"
-        v_sub = (f"Scored as a {_kw}: on returns, capital"
+        v_sub = (f"Scored as {'an' if _kw[0] in 'aeiou' else 'a'} {_kw}: on returns, capital"
                  + {"Bank": ", costs, credit losses and funding", "REIT": " and how well FFO covers the dividend",
                     "Insurer": " and underwriting"}.get(_kind, "") +
                  ". Owner earnings and the cash-flow flags further down don't describe a balance-sheet business, so "
@@ -2634,6 +2713,13 @@ def trading_section():
               if nxt else None, delta_color="off", delta_arrow="off",
               help="Its last earnings release plus its usual gap between releases. Companies confirm the date on their "
                    "investor-relations site a few weeks ahead.")
+    if tc.get("hi52") is not None:  # where the price sits in its past year, as stock pages show it
+        _pc = fx.currency_prefix(price_ccy)
+        _bits = [f"<b>{tc['ret_1y']:+.0%}</b> over the past year"] if tc.get("ret_1y") is not None else []
+        _bits.append(f"{abs(tc['off_high']):.0%} below its 52-week high of {_pc}{tc['hi52']:,.2f}"
+                     if tc["off_high"] < -0.005 else f"at its 52-week high of {_pc}{tc['hi52']:,.2f}")
+        _bits.append(f"52-week low {_pc}{tc['lo52']:,.2f}")
+        show(f"<div class='note'>Price: {' · '.join(_bits)}.</div>")
     oe_s = m["owner_earnings"].dropna()
     implied = (fx.implied_growth(oe_s.iloc[-1], mcap_fin, 0.09) if val and len(oe_s) and mcap_fin else None)
     lvl, head, reasons = fx.priced_for_perfection(val.get("oe_yield") if val else None, implied, tm, hv30,

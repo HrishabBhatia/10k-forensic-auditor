@@ -1102,8 +1102,10 @@ def match_currency(rev_by_ccy: dict[str, dict[str, float]], revenue: pd.Series, 
 
 
 def sic_is_financial(sic: int | None) -> bool:
-    """SIC 6000-6411 covers banks, savings institutions, credit, brokers and insurers; 6798 is REITs."""
-    return bool(sic) and (6000 <= sic <= 6411 or sic == 6798)
+    """SIC 6000-6411 covers banks, savings institutions, credit, brokers and insurers; 6798 is REITs. Health plans
+    (6324: UnitedHealth, Elevance, Cigna, Humana) are left out: Yahoo files them under healthcare, they hold little
+    besides receivables and cash against huge revenue, and owner earnings describes them well."""
+    return bool(sic) and sic != 6324 and (6000 <= sic <= 6411 or sic == 6798)
 
 
 def sec_profile(ticker: str, user_agent: str | None = None) -> dict:
@@ -2610,7 +2612,8 @@ def sic_sector(sic: int | None) -> str | None:
                         (1400, 1499, "Materials"), (2600, 2699, "Materials"), (2800, 2829, "Materials"), (2850, 2899, "Materials"), (3200, 3399, "Materials"),
                         (1500, 1799, "Industrials"), (3400, 3569, "Industrials"), (3580, 3599, "Industrials"), (3717, 3799, "Industrials"), (3810, 3819, "Industrials"),
                         (4000, 4799, "Industrials"), (5000, 5199, "Industrials"), (7300, 7369, "Industrials"), (8700, 8730, "Industrials"), (8740, 8748, "Industrials"),
-                        (6500, 6599, "Real estate"), (6798, 6798, "Real estate"), (6000, 6499, "Financials")):
+                        (6500, 6599, "Real estate"), (6798, 6798, "Real estate"), (6324, 6324, "Healthcare"),
+                        (6000, 6499, "Financials")):
         if lo <= sic <= hi:
             return sec
     return None
@@ -2818,7 +2821,11 @@ def financial_score(m: pd.DataFrame, view: dict, kind: str) -> dict | None:
         if r_ is not None and len(r_) >= 3:
             got.append(("Profitable every year shown (share of years with a profit)", float((r_ > 0).mean()), 1.0))
     weight = sum(w for _, _, w in got)
-    if len(got) < 3 or weight < 5:
+    # Only with at least one test that's specific to the kind (a bank's costs or credit losses, a REIT's dividend
+    # cover, an insurer's underwriting): returns and capital alone gave brokers and asset managers easy 10s.
+    specific = {"Bank": ("Efficiency", "Credit losses", "Funding"), "REIT": ("Dividend cover", "FFO growth"),
+                "Insurer": ("Underwriting",)}.get(kind, ())
+    if len(got) < 3 or weight < 5 or not any(lab.startswith(specific) for lab, _, _ in got if specific):
         return None
     scale = 10.0 / weight
     parts = [{"label": lab, "max": round(w * scale, 2), "points": round(f * w * scale, 2)} for lab, f, w in got]
@@ -2842,6 +2849,15 @@ def trading_context(close: pd.Series, bench: pd.Series | None, earnings: list[st
         return out
     r = np.log(c).diff().dropna()
     out["hv30"] = float(r.tail(21).std() * np.sqrt(252))
+    # The past year's range and change, as stock pages show it (Simply Wall St, GuruFocus): where the price sits
+    last_day = c.index[-1]
+    yr = c[c.index > last_day - pd.Timedelta(days=365)]
+    if len(yr) >= 200:  # most of a year of trading days
+        out["hi52"], out["lo52"] = float(yr.max()), float(yr.min())
+        out["off_high"] = float(c.iloc[-1] / yr.max() - 1)
+        start = c[c.index <= last_day - pd.Timedelta(days=365)]
+        if len(start):
+            out["ret_1y"] = float(c.iloc[-1] / start.iloc[-1] - 1)
     if len(r) >= 120:
         out["hv1y"] = float(r.tail(252).std() * np.sqrt(252))
     if bench is not None and len(bench.dropna()) > 60:

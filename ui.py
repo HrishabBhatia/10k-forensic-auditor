@@ -210,6 +210,7 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 .v-score {font-size:.8rem; color:var(--muted); margin-top:6px;}
 .v-rank {font-size:.8rem; font-weight:650; color:var(--blue); margin-top:4px;}
 .vs-head {display:flex; align-items:center; gap:12px; margin:6px 0 10px; font-size:1.05rem;}
+.st-key-hist_sync {position:absolute !important; width:0; height:0; overflow:hidden; margin:0; padding:0;}
 .vs-mid {text-align:center; font-weight:800; color:var(--muted); letter-spacing:.04em; text-transform:uppercase;
   font-size:.8rem;}
 .vs-logo {width:40px; height:40px; border-radius:10px; flex:none; padding:5px; border:1px solid var(--line);
@@ -915,6 +916,20 @@ export default function (component) {
     return hits.slice(0, 8).map((h) => [h[2], h[3]]);
   }
 
+  // Companies this browser looked at recently, kept between visits (Alpha Spread's "Recently viewed"), shown
+  // above the popular ones when the box is empty. Browser storage can be missing or blocked: then there are none.
+  const RKEY = 'tk_recent_v1';
+  function getRecent() {
+    try { const v = JSON.parse(localStorage.getItem(RKEY) || '[]');
+      return Array.isArray(v) ? v.filter((x) => typeof x === 'string' && /^[A-Z.\\-]{1,10}$/.test(x)).slice(0, 6) : []; }
+    catch (e) { return []; }
+  }
+  function addRecent(t) {
+    try { localStorage.setItem(RKEY, JSON.stringify([t, ...getRecent().filter((x) => x !== t)].slice(0, 6))); }
+    catch (e) { /* private mode or storage blocked */ }
+  }
+  if (d.current) addRecent(String(d.current).toUpperCase());
+
   function marked(text, q) {
     const span = document.createElement('span');
     const i = q ? text.toLowerCase().indexOf(q.toLowerCase()) : -1;
@@ -972,16 +987,23 @@ export default function (component) {
       ul.appendChild(li); ul.hidden = false; input.setAttribute('aria-expanded', 'true');
       return;
     }
-    results = q ? search(q) : popular.slice(0, 8);
+    fresh();
+    const rec = q ? [] : getRecent().filter((t) => t !== String(d.current || '').toUpperCase())
+      .map((t) => [t, bySymbol.get(t) || t]).slice(0, 4);
+    results = q ? search(q) : [...rec, ...popular.filter((p) => !rec.some((r) => r[0] === p[0]))].slice(0, 8);
     ul.textContent = '';
     if (!q && !results.length) { close(); return; }
     const head = document.createElement('li'); head.className = 'tk-head'; head.setAttribute('role', 'presentation');
-    head.textContent = q ? 'Companies' : 'Popular'; ul.appendChild(head);
+    head.textContent = q ? 'Companies' : (rec.length ? 'Recently viewed' : 'Popular'); ul.appendChild(head);
     if (!results.length) {
       const li = document.createElement('li'); li.className = 'tk-empty'; li.setAttribute('role', 'presentation');
       li.textContent = 'No match in the US list. Press Enter to search by name.'; ul.appendChild(li);
     }
     results.forEach(([t, n], i) => {
+      if (!q && rec.length && i === rec.length) {
+        const h2 = document.createElement('li'); h2.className = 'tk-head'; h2.setAttribute('role', 'presentation');
+        h2.textContent = 'Popular'; ul.appendChild(h2);
+      }
       const li = document.createElement('li');
       li.className = 'tk-opt'; li.id = 'tk-opt-' + i; li.setAttribute('role', 'option');
       li.setAttribute('aria-selected', i === active ? 'true' : 'false');
@@ -1023,7 +1045,7 @@ export default function (component) {
     } else { logo.hidden = true; ico.hidden = false; }
   }
 
-  function pick(t) { input.value = t; showLogo(); close(); setTriggerValue('picked', t); }
+  function pick(t) { input.value = t; showLogo(); close(); addRecent(t); setTriggerValue('picked', t); }
 
   function submit() {
     const q0 = input.value.trim();
