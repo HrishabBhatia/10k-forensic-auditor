@@ -122,7 +122,12 @@ def _fake_sec(t, ua=None):
 forensics.sec_statements = _fake_sec
 _FORN = {"form": "20-F", "name": "FOREIGN CO NV", "industry": "Semiconductors", "sic": 3674, "financial": False}
 _USCO = {"form": "10-K", "name": "US WHOLESALE CO", "industry": "Retail-Variety Stores", "sic": 5331, "financial": False}
-forensics.sec_profile = lambda t, ua=None: dict(_FORN) if t == "FORN" else dict(_USCO) if t == "USCO" else {}
+_SECP = {"FORN": _FORN, "USCO": _USCO,  # banks and REITs carry their SEC industry codes, as the real ones do
+         "BANK": {"form": "10-K", "name": "BANK CORP", "industry": "National Commercial Banks", "sic": 6021,
+                  "financial": True},
+         "REIT": {"form": "10-K", "name": "REIT INC", "industry": "Real Estate Investment Trusts", "sic": 6798,
+                  "financial": forensics.sic_is_financial(6798)}}
+forensics.sec_profile = lambda t, ua=None: dict(_SECP.get(t, {}))
 # Peers by SEC industry code, for companies Yahoo can't place in an industry
 forensics.sec_sic_peers = lambda t, ua=None, n=8, subject_revenue=None: (
     [("WMT", "Walmart Inc."), ("TGT", "Target Corp"), ("BJ", "BJ's Wholesale Club"), ("USCO", "US Wholesale")]
@@ -136,6 +141,8 @@ def _fake_events(t, ua=None):
             {"kind": "late", "form": "NT 10-K", "date": "2026-02-27", "url": "https://www.sec.gov/y"}]}
     if t in EMPTY or t == "SPY":
         raise RuntimeError("not an SEC filer")
+    if t == "FORN":  # a foreign filer: results come on 6-K, which carries no item numbers
+        return {"since": "2021-12-21", "files_8k": False, "events": [], "earnings": []}
     import pandas as pd  # earnings releases (8-K Item 2.02) every quarter
     _last = pd.Timestamp.now().normalize() - pd.Timedelta(days=40)
     return {"since": "2021-12-21", "files_8k": True, "events": [],

@@ -862,5 +862,10 @@ _d = fx._durations(_f, "USD")
 ok(_d is not None and len(_d) == 5 and _d[(pd.Timestamp("2023-01-01"), pd.Timestamp("2023-12-31"))] == 110.0,
    "every reported period kept for the latest twelve months, restatements winning")
 
+# Round 17: a sector from the SEC's industry code, for companies Yahoo has no profile for
+ok([fx.sic_sector(c) for c in (3674, 2834, 4813, 1311, 6798, 6021, 5331, 4911, 2080, None, 9999)] ==
+   ["Tech", "Healthcare", "Communication", "Energy", "Real estate", "Financials", "Consumer cyclical", "Utilities",
+    "Consumer staples", None, None], "SEC industry codes map to the leaderboard's sectors")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)

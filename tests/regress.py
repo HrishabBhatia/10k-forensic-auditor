@@ -83,6 +83,8 @@ ok(not at.exception and "EUR " in blob and "$275" not in blob, "foreign filer wi
 ok("Couldn't confirm the reporting currency" not in blob and "converted from USD to EUR" in blob,
    "currency confirmed from SEC revenue, so the valuation row shows (converted to EUR)")
 ok(len(at.metric) == 16, f"FORN: valuation and trading rows present ({len(at.metric)} metrics)")
+_tm = [m for m in at.metric if m.label == "Typical earnings move"]
+ok(bool(_tm) and "6-K" in str(_tm[0].delta), "foreign filer: the earnings-move tile says why it's blank (6-K)")
 
 at = fresh("COST")
 b10 = [b for b in at.button if b.key == "go_10y"]
@@ -299,6 +301,10 @@ ok("Ranks " not in _md.split("would rank")[0] and "on the home page&#x27;s leade
    "rank" in _md and 'class="v-rank">Would rank #' in _md,
    "a company off the leaderboard says where it would rank, without claiming a place on it")
 
+at = fresh("FORN")
+ok(not at.exception and "Against its sector: Tech" in text(at),
+   "Yahoo blocked: the SEC industry code (3674) still places it in Tech for the sector comparison")
+
 # Trading context, sector comparison, filing alerts (COST is on the leaderboard: Consumer staples)
 at = fresh("COST")
 _md = text(at)
@@ -333,8 +339,8 @@ at = fresh("TMUSZ")
 ok(not at.exception and any("not its ordinary shares" in i.value for i in at.info)
    and "chips_main_TMUS" in {b.key for b in at.button}, "a company's notes (TMUSZ) point to its shares (TMUS)")
 at = fresh("NEWCO")
-ok(not at.exception and any("is listed and files with the SEC" in i.value for i in at.info),
-   "a listed company with no full year of results yet is told it's too new, not that it doesn't exist")
+ok(not at.exception and any("listed and files with the SEC" in i.value for i in at.info) and not at.error,
+   "a listed company with no full year of results yet is told it's too new, with no error box")
 
 # The whole leaderboard as a spreadsheet
 at = fresh()
