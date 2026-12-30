@@ -1582,7 +1582,7 @@ def battle_page(a: str | None, b: str | None):
              "opens as soon as both are chosen: scores, cash backing, red flags, valuation and how each stock moves, "
              "line by line, with a ✓ on the better number.</p>")
         vs_row(([(a, x) for x in vs_suggestions(a)] if a else []) or VS_EXAMPLES, "chips_vs_page",
-               label="Or try:")
+               label="Or try:", light=True)
         show(ui.footer())
         return
     ua = secret("SEC_USER_AGENT")
@@ -1746,7 +1746,7 @@ if not ss["ticker"]:
                              "Type a name or ticker in each box and pick it from the list. The comparison opens as "
                              "soon as both are chosen."))
         pick_pair("cmp_home")
-        vs_row(VS_EXAMPLES, "chips_vs_try", label="Or try:")
+        vs_row(VS_EXAMPLES, "chips_vs_try", label="Or try:", light=True)
 
     show(ui.section_head("Market snapshot", "Start with a company you know",
                          "Prices from Yahoo Finance. Pick any card to run the full audit."))

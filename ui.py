@@ -850,6 +850,14 @@ SEARCH_CSS = """
 .tk-arrow {color: #0E66F0; opacity: 0; flex: none; font-weight: 700;}
 .tk-opt[aria-selected="true"] .tk-arrow {opacity: 1;}
 .tk-empty {padding: 12px 10px; color: #5B6B7F; font-size: .9rem;}
+/* Compare boxes sit on the light page: a plain white field, no Analyze button, no "/" hint */
+.tk-root.pick .tk-box {background: #fff; border-color: #CBD5E1;}
+.tk-root.pick .tk-box:focus-within {background: #fff; border-color: #0E66F0; box-shadow: 0 0 0 3px rgba(14,102,240,.15);}
+.tk-root.pick .tk-ico {color: #64748B;}
+.tk-root.pick .tk-input {color: #0F172A; font-weight: 600;}
+.tk-root.pick .tk-input::placeholder {color: #94A3B8; font-weight: 400;}
+.tk-root.pick .tk-go, .tk-root.pick .tk-kbd {display: none;}
+.tk-root.pick .tk-logo {border: 1px solid #E3E8EF;}
 @media (max-width: 640px) {.tk-row {flex-direction: column;} .tk-kbd {display: none;} .tk-list {top: calc(var(--h) + 8px);}
   .tk-root.compact .tk-row {flex-direction: row;} .tk-root.compact .tk-go {padding: 0 15px;}
   .tk-root.compact .tk-go-t {display: none;} .tk-root.compact .tk-list {top: calc(var(--h) + 6px);}}
@@ -878,6 +886,8 @@ export default function (component) {
   const go = root.querySelector('.tk-go');
   const ul = root.querySelector('.tk-list');
   root.classList.toggle('compact', !!d.compact);
+  root.classList.toggle('pick', d.mode === 'pick');
+  if (d.mode === 'pick') input.setAttribute('aria-label', d.placeholder || 'Pick a company');
   input.placeholder = d.placeholder || 'Search a company or ticker';
   const LOGO = (t) => 'https://financialmodelingprep.com/image-stock/' + encodeURIComponent(t) + '.png';
   let bySymbol = new Map(list.map((r) => [r[0], r[1]]));
@@ -891,11 +901,13 @@ export default function (component) {
     fresh();
     const q = raw.trim().toLowerCase();
     if (!q) return [];
+    const qc = q.replace(/[^a-z0-9]/g, '');  // 'coca cola' finds 'Coca-Cola': spaces and punctuation don't count
     const hits = [];
     for (let i = 0; i < list.length; i++) {  // ~8,000 rows: a full pass per keystroke is well under 1 ms
       const t = list[i][0], n = list[i][1], tl = t.toLowerCase(), nl = n.toLowerCase();
       let s = -1;
-      if (tl === q) s = 0; else if (tl.startsWith(q) || nl.startsWith(q)) s = 1;
+      if (tl === q) s = 0;
+      else if (tl.startsWith(q) || nl.startsWith(q) || (qc.length > 2 && nl.replace(/[^a-z0-9]/g, '').startsWith(qc))) s = 1;
       else if ((' ' + nl).includes(' ' + q)) s = 3; else if (q.length > 2 && nl.includes(q)) s = 4;
       if (s >= 0) hits.push([s, i, t, n]);
     }
