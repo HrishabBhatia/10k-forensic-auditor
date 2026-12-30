@@ -842,5 +842,25 @@ _bad = _js.dumps({**_d, "rows": [{**_d["rows"][0], "score": 42}, _d["rows"][1]]}
 ok(lbsnap.load(_bad, "v1", {"AAA", "BBB"}) is not None and len(lbsnap.load(_bad, "v1", {"AAA", "BBB"})[0]) == 1,
    "rows with an impossible score are dropped")
 
+
+# --- Round 16: the fast SEC fact reader keeps the old rules ---
+_f = {"units": {"USD": [
+    {"start": "2023-01-01", "end": "2023-12-31", "val": 100, "form": "10-K", "filed": "2024-02-10"},
+    {"start": "2023-01-01", "end": "2023-12-31", "val": 110, "form": "10-K", "filed": "2025-02-10"},  # restated
+    {"start": "2024-01-01", "end": "2024-12-29", "val": 200, "form": "10-K", "filed": "2025-02-10"},  # 52-week year
+    {"start": "2024-07-01", "end": "2024-12-29", "val": 90, "form": "10-K", "filed": "2025-02-10"},   # half year
+    {"start": "2024-01-01", "end": "2024-09-30", "val": 150, "form": "10-Q", "filed": "2024-10-30"},  # not annual
+    {"start": "2022-01-01", "end": "2022-12-31", "val": 70, "form": "20-F", "filed": "2023-04-01"}]},
+    }
+_f["units"]["EUR"] = [{"start": "2024-01-01", "end": "2024-12-31", "val": 999, "form": "10-K", "filed": "2025-02-10"}]
+_a = fx._xbrl_annual(_f, True, "USD")
+ok(_a is not None and list(_a.index.strftime("%Y-%m-%d")) == ["2022-12-31", "2023-12-31", "2024-12-29"]
+   and list(_a.values) == [70.0, 110.0, 200.0] and _a.dtype == float,
+   "annual facts: 12-month periods only, the latest filing wins, 20-F counts, 10-Q doesn't")
+ok(fx._xbrl_annual(_f, True, "JPY") is None, "a currency the company didn't use gives nothing")
+_d = fx._durations(_f, "USD")
+ok(_d is not None and len(_d) == 5 and _d[(pd.Timestamp("2023-01-01"), pd.Timestamp("2023-12-31"))] == 110.0,
+   "every reported period kept for the latest twelve months, restatements winning")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
