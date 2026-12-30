@@ -208,6 +208,7 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 .ttm-note {font-size:.84rem; margin-top:8px; color:var(--muted);}
 .ttm-note.amber {color:#8A4B00;} .ttm-note.green {color:#166534;}
 .v-score {font-size:.8rem; color:var(--muted); margin-top:6px;}
+.v-rank {font-size:.8rem; font-weight:650; color:var(--blue); margin-top:4px;}
 /* Home-page leaderboard */
 .st-key-lb_group [data-testid="stButtonGroup"] > div {flex-wrap: wrap; overflow-x: visible; row-gap: 8px;}
 .lbwrap {background:#fff; border:1px solid var(--line); border-radius:14px; overflow-x:auto; -webkit-overflow-scrolling:touch;
@@ -745,8 +746,10 @@ def sec(num: str, title: str) -> str:
     return f'<div class="sec"><span class="num">{num}</span>{e(title)}</div>'
 
 
-def verdict_card(level: str, head: str, sub: str, passed: int, total: int, score: dict | None = None) -> str:
-    """The verdict, with the company's score out of 10 in the ring (the same scale for every company)."""
+def verdict_card(level: str, head: str, sub: str, passed: int, total: int, score: dict | None = None,
+                 rank: str | None = None) -> str:
+    """The verdict, with the company's score out of 10 in the ring (the same scale for every company) and, when
+    given, its place on the home-page leaderboard."""
     if level == "gray" or total == 0 or not score:
         lead = ('<div class="v-icon" aria-hidden="true">i</div>' if level == "gray" or total == 0 else
                 f'<div class="ring" style="--p:{round(100 * passed / total)}" role="img" '
@@ -759,6 +762,8 @@ def verdict_card(level: str, head: str, sub: str, passed: int, total: int, score
                 f'<div class="rv"><b>{sc:.1f}</b><small>out of 10</small></div></div>')
         extra = (f'<div class="v-score">{e(score["band"])} · {passed} of {total} checks pass · '
                  f'breakdown under Scores &amp; filings</div>')
+        if rank:
+            extra += f'<div class="v-rank">{e(rank)}</div>'
     return (f'<div class="verdict v-{level}" role="status">{lead}<div><div class="v-label">Verdict</div>'
             f'<div class="v-head">{e(head)}</div><div class="v-sub">{e(sub)}</div>{extra}</div></div>')
 

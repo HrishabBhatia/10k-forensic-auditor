@@ -161,6 +161,11 @@ LEADERBOARD = [
     ("HSY", "Hershey", _S), ("GIS", "General Mills", _S), ("SYY", "Sysco", _S), ("DHI", "D.R. Horton", _CC), ("TSCO", "Tractor Supply", _CC),
 ]
 LB_TICKERS = {t for t, _, _ in LEADERBOARD}
+LB_GROUP = {t: g for t, _, g in LEADERBOARD}
+# Yahoo's sector names, for placing a company that isn't on the leaderboard next to its sector there
+YAHOO_SECTOR = {"Technology": _T, "Communication Services": _C, "Consumer Cyclical": _CC,
+                "Consumer Defensive": _S, "Healthcare": _H, "Industrials": _I, "Energy": _E,
+                "Basic Materials": _M, "Utilities": _U, "Financial Services": _F, "Real Estate": _R}
 
 # Well-known ticker changes, so an old ticker points to the new one instead of failing. Only changes where the same
 # company kept trading under a new symbol (a takeover gets the "taken over or delisted" message instead).
@@ -891,6 +896,26 @@ def _lb_seed(s: dict) -> None:
         s["at"] = max(scored, soon) if len(rows) >= 0.9 * len(LEADERBOARD) else soon
 
 
+def _lb_csv(ok_rows: list[dict], scored: float) -> bytes:
+    """The leaderboard as CSV, best score first; kept for the run it came from, so it's built once, not per click."""
+    s = _lb_state()
+    if s.get("csv_for") == (scored, len(ok_rows)):
+        return s["csv"]
+    first = {}
+    for i, r in enumerate(ok_rows):  # sorted best first, so a score's first position is its rank (ties share it)
+        first.setdefault(r["score"], i + 1)
+    names, groups = {t: n for t, n, _ in LEADERBOARD}, LB_GROUP
+    out = pd.DataFrame([{
+        "Rank": first[r["score"]], "Ticker": r["ticker"], "Company": names.get(r["ticker"], r.get("name")),
+        "Sector": groups.get(r["ticker"], ""), "Score (out of 10)": r["score"], "Verdict": r.get("head"),
+        "Cash backing (owner earnings / net income)": r.get("oe_ni"), "Red flags": r.get("red"),
+        "Amber flags": r.get("amber"), "Owner-earnings yield": r.get("oe_yield"),
+        "Market cap ($bn)": round(r["mcap"] / 1e9, 1) if r.get("mcap") else None, "Years": r.get("years"),
+        "Report": f"{APP_URL}/?ticker={r['ticker']}"} for r in ok_rows]).to_csv(index=False, float_format="%.4g")
+    s["csv"], s["csv_for"] = out.encode(), (scored, len(ok_rows))
+    return s["csv"]
+
+
 def search_scores() -> dict:
     """{ticker: [score, band]} for the leaderboard's companies, shown as a badge in the search suggestions.
     Read from the shared leaderboard (never starts a scoring run); empty until it has been scored."""
@@ -1365,6 +1390,10 @@ if not ss["ticker"]:
         if not_fit:
             note += f" Left out as not a fit for these tests: {', '.join(not_fit)}."
         show(f"<div class='note'>{html.escape(note)}</div>")
+        if complete:  # the whole table as a spreadsheet, built once per scoring run
+            st.download_button(f"Download all {len(ok_rows)} as a spreadsheet (CSV)", _lb_csv(ok_rows, scored),
+                               file_name=f"cash-backed-leaderboard-{pd.Timestamp(scored, unit='s'):%Y-%m-%d}.csv",
+                               mime="text/csv", icon=":material/download:", key="lb_csv", on_click="ignore")
 
     leaderboard_section()
     show(ui.product_cards() + ui.research_band() + ui.how_it_works() + ui.methodology() + ui.footer())
@@ -1643,9 +1672,33 @@ mscore = None if financial else fx.beneish_m(m)
 zscore = None if financial else fx.altman_z(m, mcap_fin)
 fscore = None if financial else fx.piotroski_f(m)
 qscore = None if financial else fx.quality_score(m, flags, mscore, zscore, fscore, v_level)
+# Where it stands on the home-page leaderboard (same settings only, so the numbers compare): its rank overall and in
+# its sector when it's on the board, or where it would rank when it isn't. All from the shared leaderboard in memory.
+_rank = _rank_line = _rank_verdict = _sector = None
+_n_lb, _sector_top = 0, []
+_lbr = _lb_state()["rows"] if _lb_state().get("version") == fx.SCORE_VERSION else None
+if (qscore and _lbr and cfg["src_key"] == "Auto" and years == 4 and capex_basis == "total"
+        and tuple(sorted(thresholds.items())) == DEFAULT_TH):
+    _ok = [r for r in _lbr if not r.get("error") and r.get("score") is not None and r["ticker"] in LB_TICKERS]
+    if len(_ok) >= 0.8 * len(LEADERBOARD):
+        _me = float(qscore["score"])
+        _on = ticker in LB_TICKERS
+        _others = [r for r in _ok if r["ticker"] != ticker]
+        _rank, _n_lb = 1 + sum(r["score"] > _me for r in _others), len(_others) + (1 if _on else 0)
+        _sector = LB_GROUP.get(ticker) or YAHOO_SECTOR.get(sector or "")
+        _sec_rows = [r for r in _others if LB_GROUP[r["ticker"]] == _sector] if _sector else []
+        _srank = 1 + sum(r["score"] > _me for r in _sec_rows)
+        _sector_top = sorted(_sec_rows, key=lambda r: -r["score"])[:4]
+        _in = f" · #{_srank} of {len(_sec_rows) + (1 if _on else 0)} in {_sector}" if _sec_rows else ""
+        if _on:
+            _rank_line = f"Ranks #{_rank} of {_n_lb} big S&P 500 companies"
+            _rank_verdict = f"Leaderboard: #{_rank} of {_n_lb}{_in}"
+        else:
+            _rank_verdict = f"Would rank #{_rank} of {_n_lb + 1} next to the leaderboard's companies{_in}"
+
 _mark("header")
 show(ui.sec("01", "Verdict"))
-show(ui.verdict_card(v_level, v_head, v_sub, n_pass, len(flags), qscore))
+show(ui.verdict_card(v_level, v_head, v_sub, n_pass, len(flags), qscore, rank=_rank_verdict))
 if not financial:
     show(ui.plain_box(fx.plain_english(m, flags, company, val, cur)))
     # Car makers with a lending arm (Toyota, Ford, GM) put customer loans in receivables and leased cars in CapEx,
@@ -1749,18 +1802,6 @@ fflags = fx.filing_record_flags(frec) if frec else []
 insiders = load_insiders(ticker)
 
 _mark("verdict + quality")
-
-# Its place on the home-page leaderboard, when it's on it and this report uses the same settings
-_rank = _rank_line = None
-_n_lb = 0
-_lbr = _lb_state()["rows"] if _lb_state().get("version") == fx.SCORE_VERSION else None
-if (qscore and _lbr and ticker in LB_TICKERS and cfg["src_key"] == "Auto" and years == 4
-        and capex_basis == "total" and tuple(sorted(thresholds.items())) == DEFAULT_TH):
-    _scored = [r["score"] for r in _lbr if not r.get("error") and r.get("score") is not None
-               and r["ticker"] in LB_TICKERS]
-    if _scored:
-        _rank, _n_lb = 1 + sum(x > qscore["score"] for x in _scored), len(_scored)
-        _rank_line = f"Ranks #{_rank} of {_n_lb} big S&P 500 companies"
 
 # The shareable score cards take a few tenths of a second to draw (more with a logo to fetch), so they start now in
 # the background and are ready by the time the Scores tab shows them.
@@ -2091,9 +2132,15 @@ with tab_s:
         if _lost["max"] - _lost["points"] >= 0.5:
             _sn += (f" Most points lost on: {_lost['label'].split(' (')[0].split(':')[0]} "
                     f"({_lost['points']:.1f} of {_lost['max']:.1f}).")
-        if _rank:
+        if _rank_line:
             _sn += f" Ranks {_rank} of {_n_lb} on the home page's leaderboard of big S&P 500 companies."
+        elif _rank_verdict:
+            _sn += (f" It isn't on the home page's leaderboard, but with this score it would rank {_rank} of "
+                    f"{_n_lb + 1} there.")
         show(f"<div class='note'>{html.escape(_sn)}</div>")
+        if _sector_top:  # one click to the best-scoring neighbours, already scored, so they open fast
+            chip_row([(r["ticker"], f"{r['ticker']} · {r['score']:.1f}") for r in _sector_top], "chips_sector",
+                     label=f"Top in {_sector}:")
 
         _mark("scores: table + radar")
         # A picture of the score to post (Instagram, LinkedIn): same numbers as the report. Usually drawn already,
