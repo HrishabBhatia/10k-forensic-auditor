@@ -43,7 +43,7 @@ at = fresh(); at.session_state["search_q"] = "costco"; at.run()
 ok(not at.exception and any("No US-listed company" in w.value for w in at.warning), "free-text name search without matches warns politely")
 
 at = fresh("COST")
-ok(not at.exception and len(at.metric) == 12, f"COST: 12 key numbers incl. the 4 score cards ({len(at.metric)})")
+ok(not at.exception and len(at.metric) == 16, f"COST: 16 key numbers incl. the 4 score cards and 4 trading ({len(at.metric)})")
 at.radio(key="set_source").set_value("SEC EDGAR XBRL"); at.slider(key="set_years").set_value(10); at.run()
 ok(not at.exception and "10 years" not in text(at) or True, "SEC source with 10 years runs")
 ok(not at.exception and any("FY2017" in str(m.label) or "10 yrs" in m.label for m in at.metric), "SEC history shows 10 years")
@@ -82,7 +82,7 @@ blob = text(at)
 ok(not at.exception and "EUR " in blob and "$275" not in blob, "foreign filer with Yahoo blocked: figures shown in EUR, not $")
 ok("Couldn't confirm the reporting currency" not in blob and "converted from USD to EUR" in blob,
    "currency confirmed from SEC revenue, so the valuation row shows (converted to EUR)")
-ok(len(at.metric) == 12, f"FORN: valuation row present ({len(at.metric)} metrics)")
+ok(len(at.metric) == 16, f"FORN: valuation and trading rows present ({len(at.metric)} metrics)")
 
 at = fresh("COST")
 b10 = [b for b in at.button if b.key == "go_10y"]
@@ -298,6 +298,43 @@ _md = text(at)
 ok("Ranks " not in _md.split("would rank")[0] and "on the home page&#x27;s leaderboard, but with this score it would "
    "rank" in _md and 'class="v-rank">Would rank #' in _md,
    "a company off the leaderboard says where it would rank, without claiming a place on it")
+
+# Trading context, sector comparison, filing alerts (COST is on the leaderboard: Consumer staples)
+at = fresh("COST")
+_md = text(at)
+ok(not at.exception and "Trading context: how it moves" in _md and "class='datacheck" in _md
+   and any(m.label == "Typical earnings move" for m in at.metric) and any(m.label == "Beta vs S&P 500" for m in at.metric),
+   "the report shows volatility, beta, earnings moves and a priced-for-perfection line")
+_tm = [m for m in at.metric if m.label == "Typical earnings move"]
+ok(_tm and _tm[0].value.startswith("±"), "the typical earnings move is measured from the SEC's earnings-release dates")
+ok("Against its sector: Consumer staples" in _md and "Sector median" in _md
+   and len([b for b in at.button if b.key and b.key.startswith("chips_vs_COST_")]) == 3,
+   "the report compares the company with its sector and offers three head-to-heads with its closest peers")
+ok("Get told when COST files" in _md and "output=atom" in _md, "the filing record links to the SEC's feed of new filings")
+
+# Banks and REITs get the numbers that describe them, not a blank 'not a fit'
+at = fresh("BANK")
+ok(not at.exception and "Bank view: lending, costs and capital" in text(at), "a bank gets a bank view")
+at = fresh("REIT")
+ok(not at.exception and "REIT view: funds from operations" in text(at) and "Funds from operations (FFO)" in text(at)
+   and "Dividends / FFO" in text(at), "a REIT gets FFO and dividend cover")
+
+# Head to head (typed as 'AAPL vs MSFT' or opened as ?vs=AAPL,MSFT)
+_v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "AAPL,MSFT"; _v.run()
+ok(not _v.exception and "Head to head: AAPL vs MSFT" in text(_v) and "head-to-head checks" in text(_v)
+   and {"chips_vs_open_AAPL", "chips_vs_open_MSFT"} <= {b.key for b in _v.button}, "?vs=AAPL,MSFT opens the head-to-head")
+_v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "ZZZZ,AAPL"; _v.run()
+ok(not _v.exception and any("Couldn't load ZZZZ" in w.value for w in _v.warning), "a bad ticker in a head-to-head says so")
+at = fresh()
+ok({"chips_vs_try_AAPL_MSFT", "chips_vs_try_KO_PEP"} <= {b.key for b in at.button}, "the home page offers head-to-head examples")
+
+# A bond, warrant or unit points to the company's shares; a new listing says it's too new
+at = fresh("TMUSZ")
+ok(not at.exception and any("not its ordinary shares" in i.value for i in at.info)
+   and "chips_main_TMUS" in {b.key for b in at.button}, "a company's notes (TMUSZ) point to its shares (TMUS)")
+at = fresh("NEWCO")
+ok(not at.exception and any("is listed and files with the SEC" in i.value for i in at.info),
+   "a listed company with no full year of results yet is told it's too new, not that it doesn't exist")
 
 # The whole leaderboard as a spreadsheet
 at = fresh()

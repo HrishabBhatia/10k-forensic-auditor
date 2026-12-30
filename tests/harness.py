@@ -5,7 +5,7 @@ ROOT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, ROOT]
 import fixtures as F
 fake_yf = types.ModuleType("yfinance")
-EMPTY = {"ZZZZ", "MSFTT", "BTC-USD", "GONEK", "FB"}  # tickers with no statements (FB: renamed META)
+EMPTY = {"ZZZZ", "MSFTT", "BTC-USD", "GONEK", "FB", "NEWCO"}  # tickers with no statements (FB: renamed META)
 NOQUOTE = {"ZZZZ", "MSFTT", "FB"}  # not a symbol Yahoo knows: no price either (GONEK keeps one: taken over)
 class T:
     def __init__(s, t):
@@ -21,6 +21,12 @@ class T:
     def history(s, **kw):  # daily bars: yesterday's regular-session close, then today's price
         import pandas as pd
         if s.t == "NOTIME" or s.t in NOQUOTE: return pd.DataFrame({"Close": []})  # no daily bars
+        if kw.get("period") == "2y":  # two years of trading days: the market (SPY) plus 1.1x it and some noise
+            import numpy as np, zlib
+            days = pd.bdate_range(end=pd.Timestamp.now().normalize() - pd.Timedelta(days=1), periods=504)
+            mkt = np.random.default_rng(7).normal(0.0004, 0.010, len(days))
+            ret = mkt if s.t == "SPY" else 1.1 * mkt + np.random.default_rng(zlib.crc32(s.t.encode())).normal(0, 0.012, len(days))
+            return pd.DataFrame({"Close": 100 * np.exp(np.cumsum(ret))}, index=days.tz_localize("America/New_York"))
         now = pd.Timestamp.now(tz="America/New_York")
         prev = 955.0 if s._px() == 970.5 else s._px()
         return pd.DataFrame({"Close": [prev, s._px()]}, index=pd.DatetimeIndex([now - pd.Timedelta(days=1), now]))
@@ -41,6 +47,7 @@ class T:
     def get_info(s):
         if s.t in ("FORN", "USCO"): raise RuntimeError("Yahoo profile blocked")  # currency/industry unknown to Yahoo
         if s.t == "BANK": return {"longName": "Big Bank Corp", "financialCurrency": "USD", "sector": "Financial Services", "industry": "Banks - Diversified"}
+        if s.t == "REIT": return {"longName": "Shopping Center Trust", "financialCurrency": "USD", "sector": "Real Estate", "industry": "REIT - Retail"}
         if s.t == "INFOCAP":  # the profile carries the whole company's market cap (all share classes)
             return {"longName": "Two Class Corp", "financialCurrency": "USD", "sector": "Consumer Defensive",
                     "industry": "Discount Stores", "industryKey": "discount-stores", "marketCap": 612e9, "currency": "USD"}
@@ -89,6 +96,8 @@ CAPTURE = {}
 anthropic.Anthropic = FakeClient
 import forensics, sec_fixture
 def _fake_sec(t, ua=None):
+    if t == "NEWCO":  # listed and filing, but no full year of standard annual results yet (a new listing)
+        raise ValueError("SEC filings don't tag annual net income and operating cash flow in a standard way")
     if t in EMPTY or t == "NOSEC":
         raise ValueError(f"{t} isn't in the SEC's list of US filers")  # the real message (forensics.sec_cik)
     if t == "SPY":
@@ -127,8 +136,18 @@ def _fake_events(t, ua=None):
             {"kind": "late", "form": "NT 10-K", "date": "2026-02-27", "url": "https://www.sec.gov/y"}]}
     if t in EMPTY or t == "SPY":
         raise RuntimeError("not an SEC filer")
-    return {"since": "2021-12-21", "files_8k": True, "events": []}
+    import pandas as pd  # earnings releases (8-K Item 2.02) every quarter
+    _last = pd.Timestamp.now().normalize() - pd.Timedelta(days=40)
+    return {"since": "2021-12-21", "files_8k": True, "events": [],
+            "earnings": [(_last - pd.Timedelta(days=91 * k)).date().isoformat() for k in range(8)]}
 forensics.sec_filing_events = _fake_events
+# The SEC's ticker file: TMUSZ is T-Mobile's notes (same company as TMUS); NEWCO is listed but new; COST for the
+# filing-alert link
+_MAP = {"TMUS": 1283699, "TMUSZ": 1283699, "NEWCO": 9, "COST": 909832, "AAPL": 320193, "MSFT": 789019}
+forensics.sec_ticker_map = lambda ua=None: _MAP
+forensics.sec_cik_tickers = lambda ua=None: {1283699: ("TMUS", "T-MOBILE US, INC."), 9: ("NEWCO", "NEWCO INC"),
+                                             909832: ("COST", "COSTCO WHOLESALE CORP /NEW"),
+                                             320193: ("AAPL", "Apple Inc."), 789019: ("MSFT", "MICROSOFT CORP")}
 forensics.sec_revenue_by_currency = lambda t, ua=None: (
     {"EUR": {"2025-08-31": 275e9, "2024-09-01": 254e9, "2023-09-03": 242e9}, "USD": {"2025-08-31": 300e9}}
     if t == "FORN" else {})
