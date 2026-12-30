@@ -209,6 +209,9 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 .ttm-note.amber {color:#8A4B00;} .ttm-note.green {color:#166534;}
 .v-score {font-size:.8rem; color:var(--muted); margin-top:6px;}
 .v-rank {font-size:.8rem; font-weight:650; color:var(--blue); margin-top:4px;}
+.vs-head {display:flex; align-items:center; gap:12px; margin:6px 0 10px; font-size:1.05rem;}
+.vs-logo {width:40px; height:40px; border-radius:10px; flex:none; padding:5px; border:1px solid var(--line);
+  display:grid; place-items:center; font-weight:800; color:var(--navy); background:#fff;}
 /* Home-page leaderboard */
 .st-key-lb_group [data-testid="stButtonGroup"] > div {flex-wrap: wrap; overflow-x: visible; row-gap: 8px;}
 .lbwrap {background:#fff; border:1px solid var(--line); border-radius:14px; overflow-x:auto; -webkit-overflow-scrolling:touch;
@@ -935,8 +938,18 @@ export default function (component) {
     return tile;
   }
 
+  const VS = /^\\s*([A-Za-z&']{1,15}(?:[.\\-][A-Za-z]{1,2})?)\\s+(?:vs\\.?|v\\.?|versus)\\s+([A-Za-z&']{1,15}(?:[.\\-][A-Za-z]{1,2})?)\\s*$/i;
+
   function render() {
     const q = input.value.trim();
+    const vs = q.match(VS);
+    if (vs) {  // 'AAPL vs MSFT': a head-to-head, not a company search
+      results = []; ul.textContent = '';
+      const li = document.createElement('li'); li.className = 'tk-empty'; li.setAttribute('role', 'presentation');
+      li.textContent = 'Press Enter to compare ' + vs[1].toUpperCase() + ' and ' + vs[2].toUpperCase() + ' head to head.';
+      ul.appendChild(li); ul.hidden = false; input.setAttribute('aria-expanded', 'true');
+      return;
+    }
     results = q ? search(q) : popular.slice(0, 8);
     ul.textContent = '';
     if (!q && !results.length) { close(); return; }
@@ -990,6 +1003,8 @@ export default function (component) {
   function pick(t) { input.value = t; showLogo(); close(); setTriggerValue('picked', t); }
 
   function submit() {
+    const q0 = input.value.trim();
+    if (VS.test(q0)) { close(); return setTriggerValue('submitted', q0); }
     if (active >= 0 && results[active]) return pick(results[active][0]);
     const q = input.value.trim();
     if (!q) { input.focus(); return; }

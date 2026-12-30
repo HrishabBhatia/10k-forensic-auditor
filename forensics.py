@@ -989,7 +989,7 @@ def sec_filing_events(ticker: str, user_agent: str | None = None, years: int = 5
                     blocks.append(_sec_get(f"https://data.sec.gov/submissions/{f['name']}", user_agent).json())
                 except Exception:
                     pass
-    events, annual = [], set()
+    events, annual, earnings = [], set(), set()
     for b in blocks:
         n = len(b["form"])
         items = b.get("items") or [""] * n
@@ -1000,6 +1000,8 @@ def sec_filing_events(ticker: str, user_agent: str | None = None, years: int = 5
             if form in ("10-K", "20-F", "40-F"):
                 annual.add(form)
             it = str(items[i] or "")
+            if form == "8-K" and "2.02" in it:
+                earnings.add(d)  # results of operations: the earnings release
             kind = ("late" if form.startswith("NT ") else
                     "amend" if form in ("10-K/A", "20-F/A", "40-F/A", "10-KT/A") else
                     "restate" if form in ("8-K", "8-K/A") and "4.02" in it else
@@ -1009,7 +1011,8 @@ def sec_filing_events(ticker: str, user_agent: str | None = None, years: int = 5
                 events.append({"kind": kind, "form": form, "date": d,
                                "url": f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/{b['primaryDocument'][i]}"})
     events.sort(key=lambda e: e["date"], reverse=True)
-    return {"events": events, "since": cutoff, "files_8k": "10-K" in annual or not annual}
+    return {"events": events, "since": cutoff, "files_8k": "10-K" in annual or not annual,
+            "earnings": sorted(earnings)}
 
 
 def filing_record_flags(rec: dict) -> list[Flag]:
@@ -1617,6 +1620,10 @@ def sec_statements(ticker: str, user_agent: str | None = None):
     facts = r.json()
     t3 = time.perf_counter()
     inc, bal, cf = statements_from_companyfacts(facts)
+    try:
+        inc.attrs["fin"] = fin_extras(facts, inc.attrs.get("currency"))
+    except Exception:
+        inc.attrs["fin"] = {}
     if len(SEC_TIMING) > 200:
         SEC_TIMING.clear()
     SEC_TIMING[ticker.upper()] = {"lookup": t1 - t0, "download": t2 - t1, "mb": len(raw) / 1e6, "json": t3 - t2,
@@ -2535,3 +2542,263 @@ def build_report(ticker: str, company: str, m: pd.DataFrame, flags: list[Flag],
         "Educational research tool. Not investment advice.",
     ]
     return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Banks, insurers and REITs: the numbers that describe them (owner earnings doesn't)
+# ---------------------------------------------------------------------------
+
+# us-gaap tags for the lines a bank or REIT is judged on, tried in order. Duration = flow over the year.
+FIN_TAGS: dict[str, tuple[bool, list[str]]] = {
+    "net_interest_income": (True, ["InterestIncomeExpenseNet", "InterestIncomeExpenseAfterProvisionForLoanLoss",
+                                   "NetInterestIncome"]),
+    "interest_income": (True, ["InterestAndDividendIncomeOperating", "InterestIncomeOperating"]),
+    "provision": (True, ["ProvisionForLoanLeaseAndOtherLosses", "ProvisionForCreditLosses",
+                         "ProvisionForLoanAndLeaseLosses", "CreditLossExpenseReversal"]),
+    "noninterest_expense": (True, ["NoninterestExpense"]),
+    "noninterest_income": (True, ["NoninterestIncome"]),
+    "loans": (False, ["LoansAndLeasesReceivableNetReportedAmount", "LoansAndLeasesReceivableNetOfDeferredIncome",
+                      "FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss"]),
+    "deposits": (False, ["Deposits"]),
+    "re_gains": (True, ["GainLossOnSaleOfRealEstateInvestmentProperty", "GainsLossesOnSalesOfInvestmentRealEstate",
+                        "GainLossOnSaleOfPropertiesNetOfApplicableIncomeTaxes", "GainLossOnSaleOfProperties",
+                        "GainLossOnDispositionOfAssets1"]),
+    "re_impairment": (True, ["ImpairmentOfRealEstate", "RealEstateImpairment"]),
+    "re_depreciation": (True, ["DepreciationAndAmortizationOfRealEstate", "RealEstateDepreciationAndAmortization",
+                               "DepreciationDepletionAndAmortization", "DepreciationAndAmortization"]),
+    "premiums": (True, ["PremiumsEarnedNet"]),
+    "claims": (True, ["PolicyholderBenefitsAndClaimsIncurredNet", "IncurredClaimsPropertyCasualtyAndLiability"]),
+}
+
+
+def fin_extras(facts: dict, currency: str | None = None) -> dict[str, pd.Series]:
+    """Annual series for FIN_TAGS (first tag with data wins), in the company's reporting currency."""
+    gaap = facts.get("facts", {}).get("us-gaap", {})
+    unit = currency or "USD"
+    out = {}
+    for key, (duration, tags) in FIN_TAGS.items():
+        for tag in tags:
+            if tag in gaap:
+                ser = _xbrl_annual(gaap[tag], duration, unit)
+                if ser is not None and len(ser):
+                    out[key] = ser
+                    break
+    return out
+
+
+def cumulative_capex_ratio(m: pd.DataFrame) -> float:
+    """CapEx over the whole window as a share of operating cash flow over the same years (one lumpy year doesn't
+    decide it). NaN when operating cash flow was negative in total."""
+    ocf, cap = m["ocf"].sum(min_count=1), m["capex_used"].sum(min_count=1)
+    return float(cap / ocf) if pd.notna(ocf) and pd.notna(cap) and ocf > 0 else np.nan
+
+
+def financial_kind(sector: str | None, industry: str | None, sic: int | None = None) -> str:
+    """'REIT', 'Bank', 'Insurer' or 'Financial' (asset managers, brokers, exchanges, funds), from the SEC's SIC code
+    when there is one, else Yahoo's sector and industry words."""
+    if sic == 6798:
+        return "REIT"
+    if sic is not None and (6020 <= sic <= 6036 or sic in (6111, 6141, 6153)):
+        return "Bank"
+    if sic is not None and 6311 <= sic <= 6411:
+        return "Insurer"
+    txt = " ".join(x for x in (sector, industry) if x).lower()
+    if "reit" in txt or "real estate investment" in txt or (sector or "").lower() == "real estate":
+        return "REIT"
+    if "bank" in txt or "savings" in txt or "credit services" in txt or "commercial banks" in txt:
+        return "Bank"
+    if "insurance" in txt or "insurer" in txt or "reinsur" in txt:
+        return "Insurer"
+    return "Financial"
+
+
+def _div(a, b):
+    try:
+        return a / b if a is not None and b is not None and pd.notna(a) and pd.notna(b) and b != 0 else np.nan
+    except TypeError:
+        return np.nan
+
+
+def financial_view(m: pd.DataFrame, kind: str, extras: dict | None, ttl_years: int = 4) -> dict:
+    """The metrics that describe a bank, REIT or insurer, year by year, with a few plain checks.
+
+    Returns {"rows": [(label, {fy: value}, fmt)], "checks": [(level, title, detail)]}. Built only from what the
+    filings provide; a line the company doesn't report is left out rather than guessed."""
+    ex = extras or {}
+    idx = m.index[-ttl_years:]
+    def series(key):
+        s_ = ex.get(key)
+        if s_ is None:
+            return pd.Series(np.nan, index=idx)
+        return s_.reindex(idx, method="nearest", tolerance=pd.Timedelta(days=20))
+    ni, eq, ta = m["net_income"].reindex(idx), m["equity"].reindex(idx), m["total_assets"].reindex(idx)
+    rows, checks = [], []
+    avg_eq = (eq + eq.shift(1)) / 2
+    roe = ni / avg_eq.fillna(eq)
+    roa = ni / ((ta + ta.shift(1)) / 2).fillna(ta)
+    rows.append(("Return on equity", roe, "pct"))
+    rows.append(("Return on assets", roa, "pct"))
+    rows.append(("Equity / assets", eq / ta, "pct"))
+    div_paid = m["dividends"].reindex(idx).abs() if "dividends" in m else pd.Series(np.nan, index=idx)
+    if kind == "Bank":
+        nii, prov, nie, nonii = (series(k) for k in ("net_interest_income", "provision", "noninterest_expense",
+                                                   "noninterest_income"))
+        loans, deps = series("loans"), series("deposits")
+        rev = nii + nonii.fillna(0) if nii.notna().any() else m["revenue"].reindex(idx)
+        if nii.notna().any():
+            rows.append(("Net interest income", nii, "money"))
+            rows.append(("Net interest income / assets", nii / ta, "pct"))
+        if nie.notna().any() and rev.notna().any():
+            rows.append(("Efficiency ratio (costs / revenue)", nie / rev, "pct"))
+        if prov.notna().any():
+            rows.append(("Credit-loss provisions", prov, "money"))
+            if loans.notna().any():
+                rows.append(("Provisions / loans", prov / loans, "pct"))
+        if loans.notna().any() and deps.notna().any():
+            rows.append(("Loans / deposits", loans / deps, "pct"))
+        p = (prov / loans).dropna()
+        if len(p) >= 2:
+            lvl = "red" if p.iloc[-1] > 2 * max(p.iloc[:-1].mean(), 1e-9) and p.iloc[-1] > 0.005 else \
+                "amber" if p.iloc[-1] > 1.3 * max(p.iloc[:-1].mean(), 1e-9) and p.iloc[-1] > 0.003 else "green"
+            checks.append((lvl, "Credit losses", f"Provisions at {p.iloc[-1]:.2%} of loans in {fy_label(p.index[-1])} "
+                                                 f"(earlier years averaged {p.iloc[:-1].mean():.2%})."))
+        e = (nie / rev).dropna()
+        if len(e):
+            lvl = "green" if e.iloc[-1] < 0.6 else "amber" if e.iloc[-1] < 0.7 else "red"
+            checks.append((lvl, "Efficiency", f"Costs took {e.iloc[-1]:.0%} of revenue in {fy_label(e.index[-1])} "
+                                              "(under 60% is lean for a bank)."))
+        ld = (loans / deps).dropna()
+        if len(ld):
+            lvl = "green" if ld.iloc[-1] <= 0.9 else "amber" if ld.iloc[-1] <= 1.0 else "red"
+            checks.append((lvl, "Funding", f"Loans are {ld.iloc[-1]:.0%} of deposits (above 100% means it leans on "
+                                           "less stable funding than deposits)."))
+    elif kind == "REIT":
+        dep = series("re_depreciation")
+        dep = dep.where(dep.notna(), m["da"].reindex(idx))
+        gains, imp = series("re_gains").fillna(0), series("re_impairment").fillna(0)
+        ffo = ni + dep - gains + imp
+        rows.append(("Funds from operations (FFO)", ffo, "money"))
+        rows.append(("Dividends paid", div_paid, "money"))
+        payout = div_paid / ffo.where(ffo > 0)
+        rows.append(("Dividends / FFO", payout, "pct"))
+        if "shares" in m:
+            sh = m["shares"].reindex(idx)
+            rows.append(("FFO per share", ffo / sh, "per_share"))
+        pay = payout.dropna()
+        if len(pay):
+            lvl = "green" if pay.iloc[-1] <= 0.9 else "amber" if pay.iloc[-1] <= 1.0 else "red"
+            checks.append((lvl, "Dividend cover", f"Dividends took {pay.iloc[-1]:.0%} of FFO in "
+                                                  f"{fy_label(pay.index[-1])} (over 100% means paying out more than "
+                                                  "the properties earn)."))
+        f_ = ffo.dropna()
+        if len(f_) >= 2 and f_.iloc[0] > 0:
+            g = (f_.iloc[-1] / f_.iloc[0]) ** (1 / (len(f_) - 1)) - 1 if f_.iloc[-1] > 0 else np.nan
+            if pd.notna(g):
+                checks.append(("green" if g >= 0 else "amber", "FFO trend",
+                               f"FFO grew {g:+.1%} a year from {fy_label(f_.index[0])} to {fy_label(f_.index[-1])}."))
+    elif kind == "Insurer":
+        prem, claims = series("premiums"), series("claims")
+        if prem.notna().any():
+            rows.append(("Premiums earned", prem, "money"))
+        if prem.notna().any() and claims.notna().any():
+            lr = claims / prem
+            rows.append(("Loss ratio (claims / premiums)", lr, "pct"))
+            l_ = lr.dropna()
+            if len(l_):
+                checks.append(("green" if l_.iloc[-1] < 0.7 else "amber" if l_.iloc[-1] < 0.85 else "red",
+                               "Underwriting", f"Claims took {l_.iloc[-1]:.0%} of premiums in "
+                                               f"{fy_label(l_.index[-1])}."))
+    rows.append(("Dividends / net income", div_paid / ni.where(ni > 0), "pct"))
+    r_ = roe.dropna()
+    if len(r_):
+        lvl = "green" if r_.iloc[-1] >= 0.10 else "amber" if r_.iloc[-1] >= 0.06 else "red"
+        checks.insert(0, (lvl, "Profitability", f"Return on equity {r_.iloc[-1]:.1%} in {fy_label(r_.index[-1])} "
+                                                "(10%+ is solid for a financial company)."))
+    lev = (eq / ta).dropna()
+    if len(lev) and kind in ("Bank", "Insurer", "Financial"):
+        lvl = "green" if lev.iloc[-1] >= 0.08 else "amber" if lev.iloc[-1] >= 0.05 else "red"
+        checks.append((lvl, "Capital cushion", f"Equity is {lev.iloc[-1]:.1%} of assets (a thin cushion means small "
+                                               "losses on assets can wipe out shareholders)."))
+    return {"rows": [(lbl, ser, fmt) for lbl, ser, fmt in rows if ser.notna().any()], "checks": checks}
+
+
+# ---------------------------------------------------------------------------
+# Market context for traders: volatility, beta and how the stock moves on its results
+# ---------------------------------------------------------------------------
+
+def trading_context(close: pd.Series, bench: pd.Series | None, earnings: list[str] | None,
+                    today: pd.Timestamp | None = None) -> dict:
+    """30-day and 1-year volatility, beta against the S&P 500, the two-day move around each recent earnings
+    release (8-K Item 2.02 dates from the SEC) and an estimate of the next one. Daily closes, any index tz-naive."""
+    out: dict = {}
+    c = close.dropna()
+    c = c[c > 0]
+    if len(c) < 30:
+        return out
+    r = np.log(c).diff().dropna()
+    out["hv30"] = float(r.tail(21).std() * np.sqrt(252))
+    if len(r) >= 120:
+        out["hv1y"] = float(r.tail(252).std() * np.sqrt(252))
+    if bench is not None and len(bench.dropna()) > 60:
+        rb = np.log(bench.dropna()[bench.dropna() > 0]).diff().dropna()
+        j = pd.concat([r.rename("s"), rb.rename("b")], axis=1, join="inner").tail(252)
+        if len(j) >= 120 and j["b"].var() > 0:
+            out["beta"] = float(j["s"].cov(j["b"]) / j["b"].var())
+    moves = []
+    idx = c.index
+    for d in sorted(set(earnings or [])):
+        t = pd.Timestamp(d)
+        before, after = idx[idx < t], idx[idx > t]
+        if len(before) == 0 or len(after) == 0 or (t - before[-1]).days > 7:
+            continue
+        moves.append((t.date().isoformat(), float(c[after[0]] / c[before[-1]] - 1)))
+    moves = moves[-8:]
+    if len(moves) >= 3:
+        out["moves"] = moves
+        out["typical_move"] = float(np.median([abs(x) for _, x in moves]))
+    ds = sorted(pd.Timestamp(d) for d in set(earnings or []))
+    if len(ds) >= 3:
+        gaps = [(b - a).days for a, b in zip(ds[-9:], ds[-8:])]
+        gap = float(np.median(gaps)) if gaps else 0
+        if 70 <= gap <= 200:
+            nxt = ds[-1] + pd.Timedelta(days=round(gap))
+            today = pd.Timestamp.today().normalize() if today is None else today
+            out["next_est"] = nxt.date().isoformat()
+            out["next_overdue"] = bool(nxt < today - pd.Timedelta(days=10))
+        out["last_report"] = ds[-1].date().isoformat()
+    return out
+
+
+def priced_for_perfection(oe_yield, implied_growth, typical_move, hv30, n_red: int, cash_backing) -> tuple[str, str, list]:
+    """Valuation + how violently it moves + accounting strain, in one plain line. (level, headline, reasons)."""
+    rich_r, jumpy_r, weak_r = [], [], []
+    if oe_yield is not None and pd.notna(oe_yield) and oe_yield < 0.02:
+        rich_r.append(f"owner-earnings yield only {oe_yield:.1%}" if oe_yield > 0 else "no owner earnings to pay for "
+                                                                                     "the price")
+    if implied_growth is not None and pd.notna(implied_growth) and implied_growth > 0.15:
+        rich_r.append(f"the price needs {implied_growth:.0%} a year of cash-flow growth")
+    if typical_move is not None and pd.notna(typical_move) and typical_move >= 0.07:
+        jumpy_r.append(f"moves about {typical_move:.0%} on a typical earnings release")
+    if hv30 is not None and pd.notna(hv30) and hv30 >= 0.45:
+        jumpy_r.append(f"{hv30:.0%} annualised volatility over the last month")
+    if n_red:
+        weak_r.append(f"{n_red} red flag{'s' if n_red > 1 else ''} in the accounting")
+    if cash_backing is not None and pd.notna(cash_backing) and cash_backing < 0.6:
+        weak_r.append(f"only {cash_backing:.0%} of profit backed by owner cash")
+    rich, jumpy, weak = bool(rich_r), bool(jumpy_r), bool(weak_r)
+    reasons = rich_r + jumpy_r + weak_r
+    if rich and jumpy and weak:
+        return "red", "Priced for perfection, with cracks underneath", reasons
+    if rich and weak:
+        return "red", "Expensive while the accounting shows strain", reasons
+    if rich and jumpy:
+        return "amber", "Priced for perfection: big moves on results, though the accounting holds up", reasons
+    if weak and jumpy:
+        return "amber", "Jumpy, with accounting strain", reasons
+    if rich:
+        return "amber", "Expensive, but steady and cash-backed", reasons
+    if weak:
+        return "amber", "Not priced for perfection, but the accounting needs a look", reasons
+    if jumpy:
+        return "amber", "Sound accounting, fair price, but it moves a lot", reasons
+    return "green", "Room for error: fair price, steady trading and cash-backed profit", reasons

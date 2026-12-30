@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import requests
@@ -384,7 +385,7 @@ def load_sec_frames(ticker: str, ua: str, facts_version: str = fx.SEC_FACTS_VERS
     """The statements as filed with the SEC (XBRL company facts). Used as the data source when picked, and
     otherwise as the cross-check on Yahoo's numbers. Only the small frames are cached, not the multi-MB JSON."""
     inc, bal, cf, name = fx.sec_statements(ticker, ua)
-    meta = {k: inc.attrs.pop(k, None) for k in ("currency", "taxonomy", "alts", "ttm")}
+    meta = {k: inc.attrs.pop(k, None) for k in ("currency", "taxonomy", "alts", "ttm", "fin")}
     return {"inc": inc, "bal": bal, "cf": cf, "name": name.title() if name.isupper() else name, **meta}
 
 
@@ -680,9 +681,38 @@ def fund_holdings(ticker: str) -> list[tuple[str, str]]:
     return out[:6]
 
 
+def _daily_closes(symbol: str) -> pd.Series | None:
+    h = yf.Ticker(symbol).history(period="2y", interval="1d", auto_adjust=True)
+    c = h["Close"].dropna() if h is not None and not h.empty else None
+    if c is None or c.empty:
+        return None
+    idx = pd.DatetimeIndex(c.index)
+    c.index = (idx.tz_localize(None) if idx.tz is not None else idx).normalize()
+    return c[~c.index.duplicated(keep="last")]
+
+
+@st.cache_data(ttl=1800, max_entries=300, show_spinner=False)
+def load_closes(ticker: str) -> pd.Series | None:
+    """Two years of daily closes (one chart request), for volatility, beta and the moves around earnings."""
+    try:
+        return _daily_closes(ticker)
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_bench() -> pd.Series | None:
+    """The S&P 500 (SPY) over two years, shared by every report for beta."""
+    try:
+        return _daily_closes("SPY")
+    except Exception:
+        return None
+
+
 @st.cache_data(ttl=43200, show_spinner=False)
-def load_filing_events(ticker: str, ua: str) -> dict:
-    """Late filings, restatements, auditor changes and amended annual reports from the SEC's submissions feed."""
+def load_filing_events(ticker: str, ua: str, version: int = 2) -> dict:
+    """Late filings, restatements, auditor changes and amended annual reports from the SEC's submissions feed,
+    plus the dates of its earnings releases (version 2)."""
     try:
         return fx.sec_filing_events(ticker, ua)
     except Exception:
@@ -806,7 +836,7 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple,
         "red": sum(f.level == "red" for f in fl), "amber": sum(f.level == "amber" for f in fl), "checks": len(fl),
         "m": ms, "z": zs, "f": fs, "oe_yield": v.get("oe_yield") if v else None, "mcap": mcap_f,
         "implied": fx.implied_growth(oe.iloc[-1], mcap_f, 0.09) if v and len(oe) else None,
-        "rev_growth": fx.cagr(pm["revenue"]), "financial": fin_co,
+        "rev_growth": fx.cagr(pm["revenue"]), "financial": fin_co, "capex_ocf": fx.cumulative_capex_ratio(pm),
     }
 
 
@@ -821,6 +851,7 @@ def _lb_state() -> dict:
 
 CARRY_MAX = 36 * 3600  # a company that fails to load keeps its last good row for up to this long
 LB_BOOT_GRACE = 600  # seconds after a restart before a loaded copy is rescored
+LB_FIELDS = ("capex_ocf",)  # newest row field; rows without it are refreshed once
 
 
 def _lb_run(ua: str):
@@ -942,7 +973,10 @@ def leaderboard(ua: str) -> tuple[list | None, float, bool, int, bool]:
         listed = {r["ticker"] for r in s["rows"] or []}
         stale = (s["rows"] is None or time.time() - s["at"] > LB_TTL or s.get("version") != fx.SCORE_VERSION
                  # the list changed in a deploy: rescore now, not in six hours (a loaded copy waits its grace period)
-                 or (not LB_TICKERS <= listed and not s.get("from_copy")))
+                 or (not LB_TICKERS <= listed and not s.get("from_copy"))
+                 # rows from before a field was added (a deploy): refresh behind the table that's showing
+                 or (not s.get("from_copy") and s["rows"] is not None
+                     and not any(LB_FIELDS[-1] in r for r in s["rows"] if not r.get("error"))))
         if stale and not s["running"]:
             s["running"], s["done"] = True, 0
             _pool().submit(_lb_run, ua)
@@ -1137,14 +1171,78 @@ ss.setdefault("recent", [])
 
 def set_ticker(t: str):
     ss["ticker"] = clean_ticker(t)
+    ss["vs"] = None
     ss.pop("search_q", None)
+    if "vs" in st.query_params:
+        del st.query_params["vs"]
+
+
+def set_vs(a: str, b: str):
+    """Head-to-head view of two companies (typed as 'AAPL vs MSFT', or ?vs=AAPL,MSFT)."""
+    ss["vs"], ss["ticker"] = [a.upper(), b.upper()], None
+    ss.pop("search_q", None)
+    if "ticker" in st.query_params:
+        del st.query_params["ticker"]
+
+
+def parse_vs(q: str) -> list[str] | None:
+    """'AAPL vs MSFT', 'aapl v. msft', 'AAPL versus MSFT' -> ['AAPL', 'MSFT'] (two different tickers), else None."""
+    mt = re.fullmatch(r"\s*([A-Za-z&']{1,15}(?:[.\-][A-Za-z]{1,2})?)\s+(?:vs\.?|v\.?|versus)\s+"
+                      r"([A-Za-z&']{1,15}(?:[.\-][A-Za-z]{1,2})?)\s*", q or "", re.I)
+    if not mt:
+        return None
+    a, b = (re.sub(r"[^A-Za-z.\-]", "", g).upper() for g in (mt.group(1), mt.group(2)))
+    return [a, b] if a and b and a != b else None
+
+
+SECURITY_KIND = {"W": "warrants", "WT": "warrants", "WS": "warrants", "U": "units", "UN": "units", "R": "rights",
+                 "RT": "rights", "Z": "notes or other securities", "P": "preferred shares"}
+
+
+def other_security(t: str) -> tuple[str, str, str] | None:
+    """(main ticker, company name, what this one is) when `t` is a warrant, unit, right, note or preferred share
+    listed under a company whose main ticker is different (from the SEC's ticker file)."""
+    try:
+        ua = secret("SEC_USER_AGENT")
+        cik = fx.sec_ticker_map(ua).get(t)
+        main, name = fx.sec_cik_tickers(ua).get(cik, (None, None)) if cik is not None else (None, None)
+    except Exception:
+        return None
+    if not main or main == t:
+        return None
+    md = re.fullmatch(r"[A-Z]{1,5}-(P[A-Z]?|WT|WS|UN?|RT?)", t)
+    if md:
+        kind = SECURITY_KIND["P" if md.group(1).startswith("P") else md.group(1)]
+    elif len(t) == 5 and t[-1] in "WURZ" and (main.startswith(t[:4]) or t.startswith(main)):
+        kind = SECURITY_KIND[t[-1]]
+    else:
+        return None
+    return main, nice_name(name), kind
+
+
+def resolve_side(q: str) -> str:
+    """A ticker as typed, or a company name ('apple', 'costco') turned into its ticker."""
+    t = clean_ticker(q)
+    try:
+        if t in fx.sec_ticker_map(secret("SEC_USER_AGENT")):
+            return t
+    except Exception:
+        return t
+    hits = search_company(q)
+    return hits[0][0] if hits else t
+
+
+if "vs" not in ss:
+    ss["vs"] = parse_vs(str(st.query_params.get("vs") or "").replace(",", " vs "))
 
 
 def go_home():
     ss["ticker"] = None
+    ss["vs"] = None
     ss.pop("search_q", None)
-    if "ticker" in st.query_params:
-        del st.query_params["ticker"]
+    for k in ("ticker", "vs"):
+        if k in st.query_params:
+            del st.query_params[k]
 
 
 def settings_panel() -> dict:
@@ -1235,12 +1333,19 @@ def search_bar(compact: bool) -> dict:
         set_ticker(picked)
         st.rerun()
     elif submitted:
-        if looks_like_ticker(submitted):
+        pair = parse_vs(submitted)
+        if pair:
+            set_vs(*pair)
+        elif looks_like_ticker(submitted):
             set_ticker(submitted)
         else:
             ss["search_q"] = submitted
         st.rerun()
     return cfg
+
+
+def _pill(zone: str, text: str) -> str:
+    return f"<span class='pill {zone}'>{html.escape(text)}</span>"
 
 
 def chip_row(items: list[tuple[str, str]], key: str, label: str | None = None, center: bool = False,
@@ -1255,6 +1360,15 @@ def chip_row(items: list[tuple[str, str]], key: str, label: str | None = None, c
                         width="content")
         for sym, text in items:
             st.button(text, key=f"{key}_{sym}", on_click=set_ticker, args=(sym,))
+
+
+def vs_row(pairs: list[tuple[str, str]], key: str, label: str | None = None, light: bool = False):
+    with st.container(horizontal=True, key=key, gap="small", vertical_alignment="center"):
+        if label:
+            st.markdown(f"<span class='chip-label{' light' if light else ''}'>{html.escape(label)}</span>",
+                        unsafe_allow_html=True, width="content")
+        for a, b in pairs:
+            st.button(f"{a} vs {b}", key=f"{key}_{a}_{b}", on_click=set_vs, args=(a, b))
 
 
 def search_hits(center: bool = False):
@@ -1272,6 +1386,112 @@ def search_hits(center: bool = False):
 # Landing page
 # ---------------------------------------------------------------------------
 
+def battle_page(a: str, b: str):
+    """Two companies side by side on every check, with a tally of who wins each. Uses the same summaries as the
+    leaderboard (cached for the 200 there), so a pair of big names opens almost at once."""
+    a, b = resolve_side(a), resolve_side(b)
+    ss["vs"] = [a, b]
+    st.query_params["vs"] = f"{a},{b}"
+    if "ticker" in st.query_params:
+        del st.query_params["ticker"]
+    with st.container(key="band"):
+        show(ui.nav())
+        search_bar(compact=True)
+        search_hits()
+        chip_row([], "chips_vs_nav", home=True)
+    ua = secret("SEC_USER_AGENT")
+
+    def args(t):
+        return (t, "Auto", ua, 4, "total", DEFAULT_TH, fx.SCORE_VERSION)
+    futs = {t: _bg(peer_summary, *args(t)) for t in (a, b)}  # both at once, with their prices and filings
+    for t in (a, b):
+        for fn, ar in ((load_closes, (t,)), (load_filing_events, (t, ua)), (logo_url, (t,)), (logo_light, (t,))):
+            _bg(fn, *ar)
+    _bg(load_bench)
+    loading = st.empty()
+    loading.markdown(ui.skeleton(f"{a} vs {b}"), unsafe_allow_html=True)
+    R = {}
+    for t, f in futs.items():
+        try:
+            R[t] = f.result(timeout=60)
+        except Exception as e:
+            R[t] = {"ticker": t, "error": str(e)[:160]}
+    T = {}
+    for t in (a, b):
+        cl = load_closes(t)
+        T[t] = (fx.trading_context(cl, load_bench(), (load_filing_events(t, ua) or {}).get("earnings"))
+                if cl is not None and len(cl) >= 30 else {})
+    loading.empty()
+    show(ui.sec("01", f"Head to head: {a} vs {b}"))
+    bad = [t for t in (a, b) if R[t].get("error")]
+    if bad:
+        st.warning(f"Couldn't load {' or '.join(bad)} (" + "; ".join(R[t]["error"][:90] for t in bad) + "). Check "
+                   "the ticker, or open it on its own for the full explanation.", icon=":material/info:")
+        chip_row([(t, f"Open {t}") for t in (a, b)], "chips_vs_open", light=True)
+        return
+    cols = st.columns(2)
+    for col, t in zip(cols, (a, b)):
+        r = R[t]
+        with col:
+            show(f"<div class='vs-head'>{ui.logo_tag(logo_url(t), r.get('name') or t, 'vs-logo', logo_light(t))}"
+                 f"<div><b>{html.escape(r.get('name') or t)}</b> <span class='muted'>{t}</span></div></div>")
+            sc = r.get("score")
+            band = (None if sc is None else "Strong" if sc >= 8 else "Solid" if sc >= 6 else "Mixed" if sc >= 4
+                    else "Weak")
+            show(ui.verdict_card(r.get("level") or "gray", r.get("head") or "", r.get("years") or "",
+                                 max(0, (r.get("checks") or 0) - (r.get("red") or 0) - (r.get("amber") or 0)),
+                                 r.get("checks") or 0, {"score": sc, "band": band} if sc is not None else None))
+
+    def g(t, key):
+        r, tc = R[t], T[t]
+        if key in ("hv30", "beta", "typical_move"):
+            return tc.get(key)
+        if key in ("m", "z", "f"):
+            return (r.get(key) or {}).get("score")
+        return r.get(key)
+    spec = [("Score out of 10", "score", "num", +1), ("Profit backed by owner cash", "oe_ni", "pct", +1),
+            ("Accruals ratio, latest year", "accruals", "pct", -1), ("CapEx / operating cash flow", "capex_ocf", "pct", -1),
+            ("Red flags", "red", "int", -1), ("Owner-earnings yield", "oe_yield", "pct", +1),
+            ("Growth the price needs", "implied", "pct", -1), ("Revenue growth a year", "rev_growth", "pct", +1),
+            ("Beneish M-Score (lower is safer)", "m", "num2", -1), ("Altman Z-Score", "z", "num", +1),
+            ("Piotroski F-Score", "f", "int", +1), ("Volatility, last 30 days", "hv30", "pct", -1),
+            ("Beta vs S&P 500", "beta", "num2", 0), ("Typical earnings move", "typical_move", "pct", -1),
+            ("Market cap", "mcap", "money", 0)]
+
+    def fmt(v, kind):
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            return "<span class='muted'>n/a</span>"
+        return (f"{v:.1f}" if kind == "num" else f"{v:.2f}" if kind == "num2" else f"{v:.1%}" if kind == "pct"
+                else fx.fmt_money(v, "USD") if kind == "money" else f"{int(v)}")
+    wins, body = {a: 0, b: 0}, ""
+    for label, key, kind, better in spec:
+        va, vb = g(a, key), g(b, key)
+        win = None
+        if better and va is not None and vb is not None and pd.notna(va) and pd.notna(vb) and abs(va - vb) > 1e-9:
+            win = a if (va > vb) == (better > 0) else b
+            wins[win] += 1
+        cell = (lambda t, v: f"<td class='num'>{'<b>✓ ' if win == t else ''}{fmt(v, kind)}{'</b>' if win == t else ''}"
+                             f"</td>")
+        body += f"<tr><td>{label}</td>{cell(a, va)}{cell(b, vb)}</tr>"
+    total = wins[a] + wins[b]
+    lead = (f"<b>{a} wins {wins[a]} of {total}</b> head-to-head checks" if wins[a] > wins[b] else
+            f"<b>{b} wins {wins[b]} of {total}</b> head-to-head checks" if wins[b] > wins[a] else
+            f"<b>Even</b> on the head-to-head checks ({wins[a]} each)")
+    show(f"<p>{lead}. A ✓ marks the better number on each line (where higher or lower is clearly better).</p>"
+         f"<div class='tblwrap'><table class='scoretbl'><thead><tr><th>Check</th><th>{a}</th><th>{b}</th></tr></thead>"
+         f"<tbody>{body}</tbody></table></div>"
+         "<div class='note'>Default settings for both (last four annual reports, total CapEx), so the numbers line up "
+         "with the leaderboard. Research, not investment advice.</div>")
+    chip_row([(a, f"Full audit of {a}"), (b, f"Full audit of {b}")], "chips_vs_open")
+    st.caption("Share this comparison:")
+    st.code(f"{APP_URL}/?vs={a},{b}", language=None)
+    show(ui.footer())
+
+
+if ss.get("vs") and not ss["ticker"]:
+    battle_page(*ss["vs"])
+    st.stop()
+
 if not ss["ticker"]:
     with st.container(key="hero"):
         show(ui.nav() + ui.hero_copy())
@@ -1282,6 +1502,7 @@ if not ss["ticker"]:
         show(ui.chip_logo_css({s: logo_url(s) for s in HERO_PICKS}, "chips_quick",
                               {s for s in HERO_PICKS if logo_light(s)}))
         chip_row([(s, s) for s in HERO_PICKS], "chips_quick", label="Popular:")
+        vs_row([("AAPL", "MSFT"), ("KO", "PEP"), ("NVDA", "AMD")], "chips_vs_try", label="Head to head:")
 
     show(ui.section_head("Market snapshot", "Start with a company you know",
                          "Prices from Yahoo Finance. Pick any card to run the full audit."))
@@ -1421,8 +1642,21 @@ _sd = None
 _f_sec = _bg(load_sec_frames, ticker, sec_ua, fx.SEC_FACTS_VERSION) if cfg["src_key"] != "SEC" else None
 for _fn, _args in ((load_financials, (ticker, cfg["src_key"], sec_ua, fx.SEC_FACTS_VERSION)), (load_market, (ticker,)),
                    (load_filing_events, (ticker, sec_ua)), (load_insiders, (ticker,)), (load_profile, (ticker, sec_ua)),
-                   (logo_url, (ticker,)), (logo_light, (ticker,)), (live_quote, (ticker, refresh_key()))):
+                   (logo_url, (ticker,)), (logo_light, (ticker,)), (live_quote, (ticker, refresh_key())),
+                   (load_closes, (ticker,)), (load_bench, ())):
     _bg(_fn, *_args)
+# A bond, warrant, unit, right or preferred share of a listed company (TMUSZ is T-Mobile's notes): its price isn't
+# the share price, so the audit would value the company wrongly. Point to the shares instead.
+_other = other_security(ticker) if (len(ticker) == 5 and ticker[-1] in "WURZ") or "-" in ticker else None
+if _other:
+    loading.empty()
+    _main, _cname, _what = _other
+    st.info(f"**{ticker} is {_cname}'s {_what}, not its ordinary shares.** Its price isn't the share price, so this "
+            "tool audits the company through its shares:", icon=":material/info:")
+    chip_row([(_main, f"Audit {_main} · {_cname}")], "chips_main", light=True)
+    show(ui.footer())
+    st.stop()
+
 load_error = None
 try:
     _mark("page set up")
@@ -1496,7 +1730,17 @@ if load_error is not None:
             hits = [(c, names[c]) for c in difflib.get_close_matches(ticker, list(names), n=4, cutoff=0.6)]
         if hits and hits[0][0] != ticker:
             chip_row([(s, f"{s} · {n}") for s, n in hits], "chips_dym", label="Did you mean:", light=True)
-        if "isn't in the SEC's list" in str(load_error) and "no financial statements" in str(load_error):
+        try:
+            _listed = ticker in fx.sec_ticker_map(sec_ua)
+        except Exception:
+            _listed = False
+        if _listed and "isn't in the SEC's list" not in str(load_error):
+            # Listed and filing, but no full year of standard annual results yet: a new listing, a SPAC, a shell
+            st.info(f"{ticker} is listed and files with the SEC, but its filings don't have a full set of annual "
+                    "results in the standard form yet, so there's nothing to audit. That's usual for companies that "
+                    "listed in the last year or two, SPACs (blank-check companies) and shells. It can be audited once "
+                    "its annual reports carry a year of revenue, profit and cash flow.")
+        elif "isn't in the SEC's list" in str(load_error) and "no financial statements" in str(load_error):
             # Neither source knows it: a takeover or delisting (Kellanova, bought by Mars), or a typo
             st.info(f"Yahoo has no annual reports for {ticker} and it isn't in the SEC's list of companies that "
                     "currently file. That usually means it was taken over or delisted (its old filings stay on SEC "
@@ -1697,7 +1941,14 @@ if (qscore and _lbr and cfg["src_key"] == "Auto" and years == 4 and capex_basis 
             _rank_verdict = f"Would rank #{_rank} of {_n_lb + 1} next to the leaderboard's companies{_in}"
 
 _mark("header")
-show(ui.sec("01", "Verdict"))
+_SECN = iter(range(1, 30))  # sections are numbered as they appear (some only show when they apply)
+
+
+def _sec(title: str) -> None:
+    show(ui.sec(f"{next(_SECN):02d}", title))
+
+
+_sec("Verdict")
 show(ui.verdict_card(v_level, v_head, v_sub, n_pass, len(flags), qscore, rank=_rank_verdict))
 if not financial:
     show(ui.plain_box(fx.plain_english(m, flags, company, val, cur)))
@@ -1711,6 +1962,49 @@ if not financial:
              "leases). Loans to customers count as working capital here and leased-out vehicles as CapEx, so owner "
              "earnings and the bloat tests look worse than the core business is. Read the flags with that in "
              "mind.</div>")
+
+# Banks, insurers and REITs: owner earnings doesn't describe them, so show the numbers that do
+if financial:
+    _fin_extra = data.get("fin") or (_sd.get("fin") if isinstance(_sd, dict) else None) or {}
+    _kind = fx.financial_kind(sector, industry, profile.get("sic") if profile else None)
+    try:
+        _fv = fx.financial_view(m, _kind, _fin_extra)
+    except Exception:
+        _fv = None
+    if _fv and (_fv["rows"] or _fv["checks"]):
+        _title = {"REIT": "REIT view: funds from operations and the dividend",
+                  "Bank": "Bank view: lending, costs and capital",
+                  "Insurer": "Insurer view: underwriting and capital"}.get(_kind, "Financial company view: returns and "
+                                                                                  "capital")
+        _sec(_title)
+        _cols = [fx.fy_label(d) for d in m.index[-4:]]
+
+        def _fv_cell(v, fmt):
+            if v is None or pd.isna(v):
+                return "<span class='muted'>n/a</span>"
+            if fmt == "pct":
+                return f"{v:.1%}"
+            if fmt == "per_share":
+                return f"{fx.currency_prefix(currency)}{v:,.2f}"
+            return fx.fmt_money(v, cur)
+        _body = "".join(
+            f"<tr><td>{html.escape(lbl)}</td>" + "".join(
+                f"<td class='num'>{_fv_cell(ser.get(d), fmt)}</td>" for d in m.index[-4:]) + "</tr>"
+            for lbl, ser, fmt in _fv["rows"])
+        show("<div class='tblwrap'><table class='scoretbl'><thead><tr><th>From the filings</th>"
+             + "".join(f"<th>{c_}</th>" for c_ in _cols) + f"</tr></thead><tbody>{_body}</tbody></table></div>")
+        for _lvl, _t, _d in _fv["checks"]:
+            show(f"<p>{_pill(_lvl, {'green': 'Fine', 'amber': 'Watch', 'red': 'Red flag'}[_lvl])} "
+                 f"<b>{html.escape(_t)}</b><br><span class='muted'>{html.escape(_d)}</span></p>")
+        show("<div class='note'>"
+             + {"REIT": "FFO (funds from operations) is net income plus property depreciation, minus gains on property "
+                        "sales, plus property write-downs: the standard way to see what a REIT's buildings earn. ",
+                "Bank": "A bank's raw material is money: what matters is the spread it earns on loans, what it costs "
+                        "to run, how much it sets aside for bad loans, and how much capital stands behind it. ",
+                "Insurer": "An insurer earns from underwriting (premiums minus claims) and from investing the float. "
+                }.get(_kind, "")
+             + "These figures come from the company's SEC filings; a line it doesn't report is left blank. They "
+               "aren't part of the score out of 10, which is built for other businesses.</div>")
 
 _sec_ccy = _sd.get("currency") if isinstance(_sd, dict) else None
 if cfg["src_key"] != "SEC" and len(m) < 10 and (
@@ -1767,7 +2061,7 @@ if val and price_ccy != currency:
     notes.append(f"Market cap converted from {price_ccy} to {currency} at today's exchange rate so it lines up with "
                  "the financial statements.")
 
-show(ui.sec("02", "Earnings quality"))
+_sec("Earnings quality")
 if financial:
     show("<div class='note'>For a bank, insurer or REIT these figures are shown for reference only. "
          "They aren't scored.</div>")
@@ -1820,7 +2114,7 @@ if qscore:
         _bg(score_cards, *_card_args)
     except Exception:
         _card_args = None
-show(ui.sec("03", "Second opinion: classic forensic scores"))
+_sec("Second opinion: classic forensic scores")
 with st.container(key="scores"):
     s1, s2, s3, s4 = st.columns(4)
     if mscore:
@@ -1940,11 +2234,143 @@ def priced_in():
          "to the inputs move the answer a lot, so treat it as a range, not a price target.</div>")
 
 
+def sector_section():
+    """Its numbers next to its sector's on the leaderboard (median and the middle half), the three companies there
+    closest to it in size, and a sector-adjusted reading of the CapEx and accruals flags. All from memory."""
+    if financial or not _sector or not _lbr:
+        return
+    rows = [r for r in _lbr if r["ticker"] in LB_TICKERS and LB_GROUP[r["ticker"]] == _sector
+            and not r.get("error") and r.get("score") is not None and r["ticker"] != ticker]
+    if len(rows) < 5:
+        return
+    me_cap = mcap_fin or mkt.get("market_cap")
+    sized = [r for r in rows if r.get("mcap")]
+    peers = sorted(sized, key=lambda r: abs(np.log(r["mcap"] / me_cap)))[:3] if me_cap and me_cap > 0 else \
+        sorted(sized, key=lambda r: -r["mcap"])[:3]
+    me = {"score": qscore["score"] if qscore else None, "oe_ni": cum_ratio, "accruals": last["accruals_ratio"],
+          "capex_ocf": fx.cumulative_capex_ratio(m), "oe_yield": val.get("oe_yield") if val else None,
+          "red": n_red}
+    spec = [("Score out of 10", "score", "num", +1), ("Profit backed by owner cash", "oe_ni", "pct", +1),
+            ("Accruals ratio, latest year", "accruals", "pct", -1), ("CapEx / operating cash flow", "capex_ocf", "pct", -1),
+            ("Owner-earnings yield", "oe_yield", "pct", +1), ("Red flags", "red", "int", -1)]
+
+    def fmt(v, kind):
+        if v is None or pd.isna(v):
+            return "<span class='muted'>n/a</span>"
+        return f"{v:.1f}" if kind == "num" else f"{v:.0%}" if kind == "pct" else f"{int(v)}"
+
+    body, adjusted = "", {}
+    for label, key, kind, better in spec:
+        vals = pd.Series([r.get(key) for r in rows], dtype=float).dropna()
+        mine = me.get(key)
+        if len(vals) < 5:
+            continue
+        lo, med, hi = vals.quantile(0.25), vals.median(), vals.quantile(0.75)
+        if mine is None or pd.isna(mine):
+            read = "<span class='muted'>n/a</span>"
+        else:
+            top = mine > hi if better > 0 else mine < lo
+            bottom = mine < lo if better > 0 else mine > hi
+            read = (_pill("green", "Better than most") if top else _pill("red", "Worse than most") if bottom
+                    else _pill("gray", "Typical"))
+            adjusted[key] = (mine, med, hi, int((vals > mine).sum()) if better < 0 else int((vals < mine).sum()))
+        body += (f"<tr><td>{label}</td><td class='num'><b>{fmt(mine, kind)}</b></td><td class='num'>{fmt(med, kind)}"
+                 f"</td><td class='num'>{fmt(lo, kind)} to {fmt(hi, kind)}</td>"
+                 + "".join(f"<td class='num'>{fmt(p.get(key), kind)}</td>" for p in peers) + f"<td>{read}</td></tr>")
+    if not body:
+        return
+    _sec(f"Against its sector: {_sector}")
+    show(f"<p>{html.escape(company)} next to the {len(rows)} other {_sector.lower()} companies on the home page's "
+         "leaderboard, and the three closest to it in size. Accounting that looks alarming in one industry is normal "
+         "in another, so this is the fair comparison.</p>"
+         "<div class='tblwrap'><table class='scoretbl'><thead><tr><th>Measure</th><th>This company</th>"
+         "<th>Sector median</th><th>Middle half</th>"
+         + "".join(f"<th>{html.escape(p['ticker'])}</th>" for p in peers) + "<th>Reading</th></tr></thead>"
+         f"<tbody>{body}</tbody></table></div>")
+    # Sector-adjusted reading of the two flags that depend most on the industry
+    notes_ = []
+    for fl in flags:
+        if fl.level == "green":
+            continue
+        key = {"CapEx intensity": "capex_ocf", "Accruals ratio": "accruals"}.get(fl.check)
+        if key and key in adjusted:
+            mine, med, hi, n_worse = adjusted[key]
+            if mine <= hi:
+                notes_.append(f"<b>{html.escape(fl.check)}</b> is flagged on the general limit, but {mine:.0%} is "
+                              f"within the usual range for {_sector.lower()} (median {med:.0%}; {n_worse} of "
+                              f"{len(rows)} spend more), so read it as normal for the industry rather than a warning.")
+            else:
+                notes_.append(f"<b>{html.escape(fl.check)}</b> stands out even for {_sector.lower()}: {mine:.0%} "
+                              f"against a median of {med:.0%}.")
+    for n_ in notes_:
+        show(f"<div class='note'>{n_}</div>")
+    vs_row([(ticker, p["ticker"]) for p in peers], "chips_vs", label="Head to head:")
+
+
+sector_section()
+
 if val:
-    show(ui.sec("04", "Valuation at today's price"))
+    _sec("Valuation at today's price")
     valuation_row()
     with st.expander("What's priced in? Reverse DCF and a fair-value range", icon=":material/calculate:"):
         priced_in()
+
+
+def trading_section():
+    """How the stock trades: volatility, beta and the moves around its earnings releases, then valuation, those
+    moves and the accounting in one line. Two years of daily closes, fetched in the background at the start."""
+    closes = load_closes(ticker)
+    if closes is None or len(closes) < 30:
+        return
+    tc = fx.trading_context(closes, load_bench(), (frec or {}).get("earnings"))
+    if not tc:
+        return
+    _sec("Trading context: how it moves")
+    with st.container(key="trade"):
+        t1, t2, t3, t4 = st.columns(4)
+    hv30, hv1y, beta = tc.get("hv30"), tc.get("hv1y"), tc.get("beta")
+    t1.metric("Volatility, last 30 days", f"{hv30:.0%}" if hv30 is not None else "n/a",
+              f"{hv1y:.0%} over a year" if hv1y is not None else None, delta_color="off", delta_arrow="off",
+              help="How much the price has swung, as an annual figure (standard deviation of daily moves × √252). "
+                   "The S&P 500 usually runs at 12-20%.")
+    t2.metric("Beta vs S&P 500", f"{beta:.2f}" if beta is not None else "n/a",
+              ("swings more than the market" if beta > 1.2 else "swings less than the market" if beta < 0.8
+               else "moves with the market") if beta is not None else None, delta_color="off", delta_arrow="off",
+              help="How much the stock has moved for each 1% move in the S&P 500 over the last year of daily prices.")
+    tm = tc.get("typical_move")
+    t3.metric("Typical earnings move", f"±{tm:.1%}" if tm is not None else "n/a",
+              f"median of the last {len(tc['moves'])} reports" if tm is not None else "not enough reports yet",
+              delta_color="off", delta_arrow="off",
+              help="The two-day move around each earnings release (close before the release day to close the day "
+                   "after), from the dates of its earnings 8-Ks at the SEC. Options markets price the next one; this "
+                   "is what actually happened.")
+    nxt = tc.get("next_est")
+    t4.metric("Next earnings report", f"~{pd.Timestamp(nxt):%-d %b %Y}" if nxt else "n/a",
+              ("overdue on its usual timing" if tc.get("next_overdue") else "estimated from its usual timing")
+              if nxt else None, delta_color="off", delta_arrow="off",
+              help="Its last earnings release plus its usual gap between releases. Companies confirm the date on their "
+                   "investor-relations site a few weeks ahead.")
+    oe_s = m["owner_earnings"].dropna()
+    implied = (fx.implied_growth(oe_s.iloc[-1], mcap_fin, 0.09) if val and len(oe_s) and mcap_fin else None)
+    lvl, head, reasons = fx.priced_for_perfection(val.get("oe_yield") if val else None, implied, tm, hv30,
+                                                  0 if financial else n_red, None if financial else cum_ratio)
+    why = ("; ".join(reasons) + ".") if reasons else "No stretched valuation, no violent moves, no accounting strain."
+    show(f"<div class='datacheck {lvl}'><span class='dot'></span><span><b>{html.escape(head)}.</b> "
+         f"{html.escape(why[0].upper() + why[1:])}</span></div>")
+    if qscore and qscore["score"] >= 8 and ((hv30 or 0) >= 0.40 or (beta or 0) >= 1.5):
+        show("<div class='note'>Solid accounting, but the stock trades like a rollercoaster: a strong score says the "
+             "profit is real, not that the price is calm.</div>")
+    if tc.get("moves"):
+        with st.expander("Its last earnings moves", icon=":material/show_chart:"):
+            show("<div class='tblwrap'><table class='scoretbl'><thead><tr><th>Earnings release (8-K)</th>"
+                 "<th>Two-day move</th></tr></thead><tbody>"
+                 + "".join(f"<tr><td>{pd.Timestamp(d):%-d %b %Y}</td><td class='num'>{x:+.1%}</td></tr>"
+                           for d, x in reversed(tc["moves"]))
+                 + "</tbody></table></div><div class='note'>Not investment advice: past moves don't promise the next "
+                   "one, and options can price a different move.</div>")
+
+
+trading_section()
 
 for n in notes:
     show(f"<div class='note'>⚠ {html.escape(n)}</div>")
@@ -1954,7 +2380,7 @@ sh1.markdown("<div class='note' style='font-weight:650'>🔗 Share this audit</d
 sh2.code(f"{APP_URL}/?ticker={ticker}", language=None)
 
 _mark("scores + valuation")
-show(ui.sec("05" if val else "04", "Deep dive"))
+_sec("Deep dive")
 
 tab_a, tab_b, tab_s, tab_p, tab_c, tab_d = st.tabs([
     ":material/account_balance_wallet: Owner earnings", ":material/flag: Red flags",
@@ -2095,9 +2521,6 @@ with tab_b:
 # Scores & filings: the workings behind the second-opinion row
 # ---------------------------------------------------------------------------
 
-def _pill(zone: str, text: str) -> str:
-    return f"<span class='pill {zone}'>{html.escape(text)}</span>"
-
 
 _mark("red flags tab")
 card_png = story_png = None  # the shareable score cards, made in the Scores tab and offered again under Export
@@ -2225,6 +2648,16 @@ with tab_s:
 
     _mark("scores: M, Z, F")
     st.markdown("#### Filing record with the SEC")
+    try:
+        _cik = fx.sec_ticker_map(sec_ua).get(ticker)
+    except Exception:
+        _cik = None
+    if _cik:
+        show(f"<div class='note'>🔔 <b>Get told when {html.escape(ticker)} files.</b> The SEC publishes a free feed of "
+             f"<a href='https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={int(_cik):010d}&type=&dateb="
+             "&owner=include&count=40&output=atom' target='_blank' rel='noopener'>every new filing</a>: add it to a "
+             "feed reader (Feedly, Inoreader) or an alert service such as IFTTT to get an email when a new 10-K, 10-Q "
+             "or 8-K lands, then reopen this audit to see whether the flags moved.</div>")
     if frec:
         for f in fflags:
             show(f"<p>{_pill(f.level, {'green': 'Clean', 'amber': 'Watch', 'red': 'Red flag'}[f.level])} "
