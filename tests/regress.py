@@ -288,8 +288,31 @@ _rep = re.search(r"#### Score: (\d+\.\d) out of 10", _md)
 ok(_rep is not None and _lbs and float(_rep.group(1)) == _lbs[0],
    "the report's score matches its leaderboard score (same SEC cross-check in both)")
 ok("Most points lost on: " in _md, "the score breakdown names where most points were lost")
+ok(re.search(r'class="v-rank">Leaderboard: #\d+ of 200 · #\d+ of 17 in Consumer staples<', _md) is not None,
+   "the verdict shows the leaderboard rank and the rank within its sector")
+_chips = [b for b in at.button if b.key and b.key.startswith("chips_sector_")]
+ok(1 <= len(_chips) <= 4 and all(b.key != "chips_sector_COST" for b in _chips),
+   "the Scores tab links to the top companies in the same sector (not itself)")
 at = fresh("USCO")
-ok("on the home page's leaderboard" not in text(at), "companies outside the leaderboard don't claim a rank")
+_md = text(at)
+ok("Ranks " not in _md.split("would rank")[0] and "on the home page&#x27;s leaderboard, but with this score it would "
+   "rank" in _md and 'class="v-rank">Would rank #' in _md,
+   "a company off the leaderboard says where it would rank, without claiming a place on it")
+
+# The whole leaderboard as a spreadsheet
+at = fresh()
+_dl = [d for d in at.get("download_button") if "Download all 200" in str(d.proto)]
+ok(not at.exception and len(_dl) == 1, "the leaderboard offers all 200 companies as a CSV download")
+
+# Speed budget: a report from cached data must stay fast (with ?timing=1 the server prints its own total)
+_tot = []
+for _t in ("AAPL", "KO", "COST"):
+    _a = AppTest.from_file(H, default_timeout=120); _a.query_params["ticker"] = _t; _a.query_params["timing"] = "1"
+    _a.run()
+    _cap = [c.value for c in _a.caption if "Server timing" in c.value]
+    _m = re.search(r"total ([\d.]+)s", _cap[0]) if _cap else None
+    _tot.append(float(_m.group(1)) if _m else 99.0)
+ok(max(_tot) < 2.5, f"speed budget: a report builds in under 2.5s on cached data (took {', '.join(f'{x:.2f}s' for x in _tot)})")
 
 # Taken over or delisted: Yahoo keeps a quote but has no reports, and the SEC no longer lists it (Kellanova)
 def _blob(at):
