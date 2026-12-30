@@ -98,7 +98,8 @@ PRETTY_NAMES = dict(POPULAR_SEARCH) | {
 KNOWN_LOGOS = {"MSFT", "NVDA", "AMZN", "COST", "KO", "AAPL", "TSLA", "META"}
 # The home page's leaderboard: the 200 biggest S&P 500 companies the score suits, biggest first, covering all 11
 # sectors. Left out: banks, insurers, asset managers, exchanges and REITs, which earn money on their balance sheets, so
-# owner earnings doesn't describe them (the app says "not a fit" for them). Each is scored with the default settings,
+# owner earnings doesn't describe them (the app says "not a fit" for them), and Ford and GM, whose consolidated cash
+# flows include their car-loan arms (Ford's looked like a 22.6% owner-earnings yield in Dec 2026). Each is scored with the default settings,
 # exactly as its own report scores it. Sectors are fixed here rather than taken from Yahoo, whose profile call is often
 # blocked on shared cloud servers. Refresh the list once or twice a year from the S&P 500 weights.
 _T, _C, _CC, _S, _H, _I = "Tech", "Communication", "Consumer cyclical", "Consumer staples", "Healthcare", "Industrials"
@@ -139,7 +140,7 @@ LEADERBOARD = [
     ("NOW", "ServiceNow", _T), ("SHW", "Sherwin-Williams", _M), ("NOC", "Northrop Grumman", _I),
     ("MDLZ", "Mondelez", _S), ("RCL", "Royal Caribbean", _CC), ("ITW", "Illinois Tool Works", _I),
     ("SNPS", "Synopsys", _T), ("HLT", "Hilton", _CC), ("ADBE", "Adobe", _T), ("EOG", "EOG Resources", _E),
-    ("CDNS", "Cadence", _T), ("CL", "Colgate-Palmolive", _S), ("GM", "General Motors", _CC),
+    ("CDNS", "Cadence", _T), ("CL", "Colgate-Palmolive", _S),
     ("DASH", "DoorDash", _CC), ("KMI", "Kinder Morgan", _E), ("NSC", "Norfolk Southern", _I),
     ("HON", "Honeywell", _I), ("RSG", "Republic Services", _I), ("FDX", "FedEx", _I), ("TGT", "Target", _S),
     ("INTU", "Intuit", _T), ("FCX", "Freeport-McMoRan", _M), ("ORLY", "O'Reilly Automotive", _CC),
@@ -152,12 +153,12 @@ LEADERBOARD = [
     ("D", "Dominion Energy", _U), ("CRH", "CRH", _M), ("IDXX", "IDEXX", _H), ("BDX", "Becton Dickinson", _H),
     ("GRMN", "Garmin", _CC), ("DAL", "Delta Air Lines", _I), ("HUM", "Humana", _H), ("OXY", "Occidental", _E),
     ("SRE", "Sempra", _U), ("XEL", "Xcel Energy", _U), ("ETR", "Entergy", _U), ("DVN", "Devon Energy", _E),
-    ("F", "Ford", _CC), ("VST", "Vistra", _U), ("NKE", "Nike", _CC), ("FANG", "Diamondback", _E),
+    ("VST", "Vistra", _U), ("NKE", "Nike", _CC), ("FANG", "Diamondback", _E),
     ("AZO", "AutoZone", _CC), ("KDP", "Keurig Dr Pepper", _S), ("MSCI", "MSCI", _F), ("CMG", "Chipotle", _CC),
     ("EXC", "Exelon", _U), ("LYV", "Live Nation", _C), ("VEEV", "Veeva", _H), ("YUM", "Yum! Brands", _CC),
     ("EBAY", "eBay", _CC), ("CBRE", "CBRE", _R), ("CSGP", "CoStar", _R), ("TTWO", "Take-Two", _C),
     ("CHTR", "Charter", _C), ("VMC", "Vulcan Materials", _M), ("MLM", "Martin Marietta", _M), ("KR", "Kroger", _S),
-    ("HSY", "Hershey", _S), ("GIS", "General Mills", _S), ("SYY", "Sysco", _S),
+    ("HSY", "Hershey", _S), ("GIS", "General Mills", _S), ("SYY", "Sysco", _S), ("DHI", "D.R. Horton", _CC), ("TSCO", "Tractor Supply", _CC),
 ]
 LB_TICKERS = {t for t, _, _ in LEADERBOARD}
 LB_SNAPSHOT_URL = os.environ.get(
@@ -837,7 +838,7 @@ def search_scores() -> dict:
         return {}
     out = {}
     for r in s["rows"]:
-        if not r.get("error") and r.get("score") is not None:
+        if not r.get("error") and r.get("score") is not None and r["ticker"] in LB_TICKERS:
             sc = float(r["score"])
             out[r["ticker"]] = [round(sc, 1), "Strong" if sc >= 8 else "Solid" if sc >= 6 else "Mixed" if sc >= 4
                                 else "Weak"]
@@ -852,7 +853,9 @@ def leaderboard(ua: str) -> tuple[list | None, float, bool, int, bool]:
     with s["lock"]:
         if not s["seeded"]:
             _lb_seed(s)
-        stale = (s["rows"] is None or time.time() - s["at"] > LB_TTL or s.get("version") != fx.SCORE_VERSION)
+        listed = {r["ticker"] for r in s["rows"] or []}
+        stale = (s["rows"] is None or time.time() - s["at"] > LB_TTL or s.get("version") != fx.SCORE_VERSION
+                 or not LB_TICKERS <= listed)  # the list changed (a deploy): rescore now, not in six hours
         if stale and not s["running"]:
             s["running"], s["done"] = True, 0
             _pool().submit(_lb_run, ua)
@@ -1292,7 +1295,8 @@ if not ss["ticker"]:
                 "is owner earnings ÷ net income over those years; owner-earnings yield is owner earnings ÷ market "
                 "cap. A high score means reported profit is backed by cash, not that the stock is cheap: this is "
                 "research, not investment advice. Banks, insurers, exchanges and REITs aren't on the list: they earn "
-                "money on their balance sheets, so owner earnings doesn't describe them.")
+                "money on their balance sheets, so owner earnings doesn't describe them. Nor are Ford and GM, whose "
+                "accounts fold in their car-loan businesses.")
         if unscored and complete:
             note += (f" Couldn't score {', '.join(unscored)} this time (their data didn't load); they're retried on "
                      "the next refresh.")
@@ -1979,7 +1983,8 @@ with tab_s:
         _lbr = _lb_state()["rows"] if _lb_state().get("version") == fx.SCORE_VERSION else None
         if (_lbr and ticker in LB_TICKERS and cfg["src_key"] == "Auto" and years == 4
                 and capex_basis == "total" and tuple(sorted(thresholds.items())) == DEFAULT_TH):
-            _scored = [r["score"] for r in _lbr if not r.get("error") and r.get("score") is not None]
+            _scored = [r["score"] for r in _lbr if not r.get("error") and r.get("score") is not None
+                       and r["ticker"] in LB_TICKERS]
             if _scored:
                 _rank = 1 + sum(x > qscore["score"] for x in _scored)
                 _rank_line = f"Ranks #{_rank} of {len(_scored)} big S&P 500 companies"
