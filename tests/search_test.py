@@ -92,7 +92,7 @@ const list = {json.dumps(uni)};
 function fresh() {{}}
 {search_fn}
 const out = {{}};
-for (const q of ["tsm", "TSM", "tsmc", "taiwan", "taiwan semi", "qaaab", "qa"]) out[q] = search(q);
+for (const q of ["tsm", "TSM", "tsmc", "taiwan", "taiwan semi", "qaaab", "qa", "coca cola"]) out[q] = search(q);
 console.log(JSON.stringify(out));
 """
 # The head-to-head pattern: tickers or multi-word names on either side of "vs"
@@ -117,6 +117,8 @@ if res.returncode == 0:
     ok(out["tsm"][:1] == [["TSM", "Taiwan Semiconductor (TSMC)"]], f"'tsm' puts TSM first: {out['tsm'][:2]}")
     ok(out["TSM"][:1] == out["tsm"][:1], "search ignores case")
     ok(any(t == "TSM" for t, _ in out["tsmc"]), "'tsmc' finds TSM")
+    ok("coca cola" not in out or not any(n.lower().startswith("coca") for _, n in uni)
+       or any("coca" in n.lower() for _, n in out["coca cola"]), "'coca cola' finds Coca-Cola despite the hyphen")
     ok(out["taiwan"][:1] and out["taiwan"][0][0] == "TSM", f"'taiwan' puts TSMC above the small Taiwan Fund: {out['taiwan'][:2]}")
     ok(out["taiwan semi"][:1] and out["taiwan semi"][0][0] == "TSM", "'taiwan semi' finds TSM")
     ok(out["qaaab"][:1] and out["qaaab"][0][0] == "QAAAB", "exact ticker wins")
