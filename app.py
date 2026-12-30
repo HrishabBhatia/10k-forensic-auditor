@@ -1449,8 +1449,14 @@ if load_error is not None:
             hits = [(c, names[c]) for c in difflib.get_close_matches(ticker, list(names), n=4, cutoff=0.6)]
         if hits and hits[0][0] != ticker:
             chip_row([(s, f"{s} · {n}") for s, n in hits], "chips_dym", label="Did you mean:", light=True)
-        st.info("This tool needs a US-listed company with at least three years of annual reports. If Yahoo is "
-                "rate-limiting, switch the data source to **SEC EDGAR XBRL** under Settings.")
+        if "isn't in the SEC's list" in str(load_error) and "no financial statements" in str(load_error):
+            # Neither source knows it: a takeover or delisting (Kellanova, bought by Mars), or a typo
+            st.info(f"Yahoo has no annual reports for {ticker} and it isn't in the SEC's list of companies that "
+                    "currently file. That usually means it was taken over or delisted (its old filings stay on SEC "
+                    "EDGAR), or that the ticker is mistyped.")
+        else:
+            st.info("This tool needs a US-listed company with at least three years of annual reports. If Yahoo is "
+                    "rate-limiting, switch the data source to **SEC EDGAR XBRL** under Settings.")
     with st.expander("Technical details"):
         st.code(str(load_error)[:800], language=None)
     show(ui.footer())
