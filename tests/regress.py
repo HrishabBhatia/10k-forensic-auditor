@@ -365,6 +365,13 @@ _v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "NEWCO,C
 ok(not _v.exception and any("has nothing to compare yet" in w.value for w in _v.warning),
    "a new listing in a head-to-head is told it's too new")
 
+# A commodity trust files 10-Ks, but it's a fund: say so instead of scoring it like a bank
+at = fresh("SLVT")
+ok(not at.exception and any("exchange-traded fund, not an operating company" in w.value for w in at.warning),
+   "a silver or gold trust (an ETF that files 10-Ks) is called a fund, not a bank")
+at = fresh("COST")
+ok(not at.exception and "52-week high" in text(at), "the trading section shows the past year's price range")
+
 # A bond, warrant or unit points to the company's shares; a new listing says it's too new
 at = fresh("TMUSZ")
 ok(not at.exception and any("not its ordinary shares" in i.value for i in at.info)

@@ -10,9 +10,9 @@ NOQUOTE = {"ZZZZ", "MSFTT", "FB"}  # not a symbol Yahoo knows: no price either (
 class T:
     def __init__(s, t):
         s.t = t; bad = t == "BAD"
-        if t in ("BANK", "LOSS", "SPY"):
+        if t in ("BANK", "LOSS", "SPY", "SLVT"):  # SLVT: a silver trust (an ETF that files 10-Ks)
             import fixtures_extra as X
-            s.income_stmt, s.balance_sheet, s.cashflow = X.get(t)
+            s.income_stmt, s.balance_sheet, s.cashflow = X.get("BANK" if t == "SLVT" else t)
             return
         s.income_stmt, s.balance_sheet, s.cashflow = ((F.bad_inc, F.bad_bal, F.bad_cf) if bad else (F.inc, F.bal, F.cf))
         if t in EMPTY: s.income_stmt = s.balance_sheet = s.cashflow = F.inc.iloc[0:0, 0:0]
@@ -34,7 +34,7 @@ class T:
         if s.t in NOQUOTE: return {}
         if s.t == "NOTIME":  # Yahoo drops the trade time; a last price survives
             return {"instrumentType": "EQUITY", "longName": "X", "regularMarketPrice": 19.31, "currency": "USD"}
-        return {"instrumentType": {"SPY": "ETF", "BTC-USD": "CRYPTOCURRENCY"}.get(s.t, "EQUITY"), "longName": "X",
+        return {"instrumentType": {"SPY": "ETF", "SLVT": "ETF", "BTC-USD": "CRYPTOCURRENCY"}.get(s.t, "EQUITY"), "longName": "X",
                 "regularMarketPrice": s._px(), "currency": "USD",
                                           # GONE stopped trading weeks ago (acquired); everyone else traded an hour ago
                                           "regularMarketTime": (__import__("pandas").Timestamp.now(tz="UTC")
@@ -46,6 +46,7 @@ class T:
         return pd.Series([430e9 / 970.5])
     def get_info(s):
         if s.t in ("FORN", "USCO"): raise RuntimeError("Yahoo profile blocked")  # currency/industry unknown to Yahoo
+        if s.t == "SLVT": return {"longName": "Silver Trust", "financialCurrency": "USD", "sector": "Financial Services", "industry": "Asset Management"}
         if s.t == "BANK": return {"longName": "Big Bank Corp", "financialCurrency": "USD", "sector": "Financial Services", "industry": "Banks - Diversified"}
         if s.t == "REIT": return {"longName": "Shopping Center Trust", "financialCurrency": "USD", "sector": "Real Estate", "industry": "REIT - Retail"}
         if s.t == "INFOCAP":  # the profile carries the whole company's market cap (all share classes)
@@ -118,6 +119,16 @@ def _fake_sec(t, ua=None):
             {"start": "2025-09-01", "end": "2026-08-30", "val": 1_100e6, "form": "10-K", "filed": "2026-10-07"},
             {"start": "2026-08-31", "end": "2026-11-22", "val": 2_400e6, "form": "10-Q", "filed": "2026-12-17"},
             {"start": "2025-09-01", "end": "2025-11-23", "val": 2_100e6, "form": "10-Q", "filed": "2026-12-17"}]}}
+    if t == "BANK":  # a bank's own lines (interest income, costs, fee income), on its calendar years
+        g = facts["facts"]["us-gaap"]
+        for tag, vals in (("InterestIncomeExpenseNet", [66e9, 89e9, 92e9, 95e9]),
+                          ("NoninterestExpense", [76e9, 87e9, 91e9, 95e9]),
+                          ("NoninterestIncome", [62e9, 69e9, 84e9, 86e9])):
+            g[tag] = {"units": {"USD": [{"start": f"{y}-01-01", "end": f"{y}-12-31", "val": v, "form": "10-K",
+                                         "filed": f"{y + 1}-02-15"} for y, v in zip(range(2022, 2026), vals)]}}
+        inc, bal, cf = forensics.statements_from_companyfacts(facts)
+        inc.attrs["fin"] = forensics.fin_extras(facts, "USD")  # as the real sec_statements attaches them
+        return inc, bal, cf, "BANK CORP"
     return (*forensics.statements_from_companyfacts(facts), "COSTCO WHOLESALE CORP /NEW")
 forensics.sec_statements = _fake_sec
 _FORN = {"form": "20-F", "name": "FOREIGN CO NV", "industry": "Semiconductors", "sic": 3674, "financial": False}

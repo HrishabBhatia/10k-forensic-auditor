@@ -867,6 +867,10 @@ ok([fx.sic_sector(c) for c in (3674, 2834, 4813, 1311, 6798, 6021, 5331, 4911, 2
    ["Tech", "Healthcare", "Communication", "Energy", "Real estate", "Financials", "Consumer cyclical", "Utilities",
     "Consumer staples", None, None], "SEC industry codes map to the leaderboard's sectors")
 
+ok(not fx.sic_is_financial(6324) and fx.sic_is_financial(6331) and fx.sic_is_financial(6021)
+   and fx.sic_sector(6324) == "Healthcare",
+   "health plans (UnitedHealth, SIC 6324) are scored like other healthcare companies, not as insurers")
+
 # Round 18: a score out of 10 for banks and REITs, from their own numbers
 _ix = pd.to_datetime(["2022-12-31", "2023-12-31", "2024-12-31", "2025-12-31"])
 _bm = pd.DataFrame({"net_income": [10e9, 12e9, 14e9, 15e9], "equity": [100e9, 105e9, 110e9, 115e9],
@@ -885,6 +889,9 @@ _weak = _bm.assign(net_income=[1e9, 0.5e9, -2e9, 0.3e9])
 _ws = fx.financial_score(_weak, fx.financial_view(_weak, "Bank", {**_ex, "provision": _ex["provision"] * [1, 1, 3, 3]}),
                          "Bank")
 ok(_ws is not None and _ws["score"] < _fs["score"] - 2, "a bank with thin returns and rising credit losses scores lower")
+ok(fx.financial_score(_bm, fx.financial_view(_bm, "Financial", None), "Financial") is None
+   and fx.financial_score(_bm, fx.financial_view(_bm, "Bank", None), "Bank") is None,
+   "no score from returns and capital alone (a broker, or a bank whose filings lack its own lines)")
 ok(fx.financial_score(_bm.iloc[:1], {"rows": [], "checks": []}, "Bank") is None,
    "no score when there's too little to measure")
 
