@@ -247,6 +247,51 @@ def _bg(fn, *args):
     return _pool().submit(run)
 
 
+def _chart(ticker: str, period: str = "5d") -> dict:
+    """Last price, its currency and time, and the previous regular-session close, from one request to Yahoo's chart
+    endpoint. Replaces yfinance's fast_info, which yfinance 1.9 deprecated and which made two or three chart requests
+    (a year of daily prices, then a week of hourly ones) for the same numbers. Closes are split-adjusted but not
+    dividend-adjusted, as on Yahoo's quote page. A ticker with no trades in the last few days (acquired, delisted,
+    halted) is retried over a year, so it still gets its last price."""
+    tk = yf.Ticker(ticker)
+    h = tk.history(period=period, interval="1d", auto_adjust=False)
+    if (h is None or h.empty or h["Close"].dropna().empty) and period != "1y":
+        return _chart(ticker, "1y")
+    md = tk.get_history_metadata() or {}  # from the same request: yfinance keeps the chart's metadata
+    closes = h["Close"].dropna() if h is not None and not h.empty else pd.Series(dtype=float)
+    price = md.get("regularMarketPrice")
+    if not price and len(closes):
+        price = float(closes.iloc[-1])
+    if not price:
+        raise LookupError(f"no price for {ticker}")
+    ts = md.get("regularMarketTime")
+    if isinstance(ts, (int, float)):  # raw epoch seconds
+        when = datetime.fromtimestamp(ts, timezone.utc)
+    elif ts is not None:  # yfinance may already have turned it into a tz-aware Timestamp
+        when = pd.Timestamp(ts).tz_convert("UTC").to_pydatetime()
+    else:
+        when = None
+    last_bar = None
+    if len(closes):
+        lb = pd.Timestamp(closes.index[-1])
+        last_bar = (lb.tz_localize("UTC") if lb.tzinfo is None else lb.tz_convert("UTC")).to_pydatetime()
+    return {"price": float(price), "currency": md.get("currency"), "time": when, "last_bar": last_bar,
+            "prev_close": float(closes.iloc[-2]) if len(closes) >= 2 else None, "_tk": tk}
+
+
+def _yahoo_shares(tk) -> float | None:
+    """Shares outstanding from Yahoo's share-count history (what fast_info.market_cap used)."""
+    sh = tk.get_shares_full(start=(pd.Timestamp.now("UTC") - pd.Timedelta(548, unit="D")).date())
+    if sh is None or len(sh) == 0:
+        return None
+    if isinstance(sh, pd.DataFrame):
+        sh = sh[sh.columns[0]]
+    return float(sh.dropna().iloc[-1])
+
+
+_PENCE = {"GBp": 0.01, "ZAc": 0.01, "ILA": 0.01}  # quotes in pence or cents
+
+
 _TNX: dict = {"at": 0.0, "v": None}
 _TNX_LOCK = threading.Lock()
 
@@ -257,13 +302,22 @@ def treasury_10y() -> float | None:
         if _TNX["v"] is not None and time.time() - _TNX["at"] < 900:
             return _TNX["v"]
     try:
-        v = yf.Ticker("^TNX").fast_info.last_price / 100
+        v = _chart("^TNX")["price"] / 100
     except Exception:
         v = None
     with _TNX_LOCK:
         if v:
             _TNX.update(v=v, at=time.time())
         return v or _TNX["v"]
+
+
+PROFILE_WAIT = 2.5  # seconds a report waits for Yahoo's company profile (see load_market)
+
+
+@st.cache_resource
+def _profile_pool() -> ThreadPoolExecutor:
+    """Its own few threads, so a busy prefetch pool can't queue the profile past its time limit."""
+    return ThreadPoolExecutor(max_workers=6, thread_name_prefix="yahoo-profile")
 
 
 @st.cache_resource
@@ -331,9 +385,8 @@ def load_market(ticker: str) -> dict:
     def price_part() -> dict:
         for attempt in range(2):  # Yahoo's chart endpoint blips under load: one quick retry
             try:
-                fi = yf.Ticker(ticker).fast_info
-                return {"price": fi.last_price, "price_currency": fi.currency,
-                        "prev_close": getattr(fi, "previous_close", None), "_fi": fi}
+                c = _chart(ticker)
+                return {"price": c["price"], "price_currency": c["currency"], "_tk": c["_tk"]}
             except Exception:
                 if attempt == 0:
                     time.sleep(0.6)
@@ -353,20 +406,32 @@ def load_market(ticker: str) -> dict:
                     "_cap_ccy": info.get("currency")}
         except Exception:
             yp["fails"] += 1
-            if yp["fails"] >= 3:  # three in a row: Yahoo is blocking us, not just missing this company
-                yp["fail_until"], yp["fails"] = time.time() + 900, 0
+            if yp["fails"] >= 2:  # twice in a row: Yahoo is blocking this server, not just missing this company
+                yp["fail_until"], yp["fails"] = time.time() + 1800, 0
             return {}
 
-    with ThreadPoolExecutor(2) as ex:
-        f_price, f_prof = ex.submit(price_part), ex.submit(profile_part)
-        pr, prof = f_price.result(), f_prof.result()
+    # The profile is extra (the SEC has the name, industry and currency), and when Yahoo is refusing it the failure
+    # can take seconds of crumb retries, so it gets until shortly after the price arrives and no longer. It keeps
+    # running in the shared pool and counts as a failure for the switch above.
+    t0 = time.monotonic()
+    f_prof = _profile_pool().submit(profile_part)
+    pr = price_part()
+    try:
+        prof = f_prof.result(timeout=max(0.8, PROFILE_WAIT - (time.monotonic() - t0)))
+    except FutureTimeout:
+        prof = {}
+        yp["fails"] += 1
+        if yp["fails"] >= 2:
+            yp["fail_until"], yp["fails"] = time.time() + 1800, 0
     out: dict = {k: v for k, v in {**pr, **prof}.items() if not k.startswith("_")}
     cap = prof.get("_cap")
     if cap and cap > 0 and (prof.get("_cap_ccy") in (None, pr.get("price_currency"))):
         out["market_cap"] = float(cap)
-    elif pr.get("_fi") is not None:
+    elif pr.get("_tk") is not None and pr.get("price"):
         try:  # market cap needs a separate share-count lookup; keep the price even if that part fails
-            out["market_cap"] = pr["_fi"].market_cap
+            sh = _yahoo_shares(pr["_tk"])
+            if sh:
+                out["market_cap"] = sh * pr["price"] * _PENCE.get(pr.get("price_currency"), 1)
         except Exception:
             pass
     if not out.get("name"):
@@ -379,7 +444,7 @@ def load_market(ticker: str) -> dict:
     pc, fc = out.get("price_currency"), out.get("fin_currency")
     if pc and fc and pc != fc:
         try:
-            out["fx_to_fin"] = yf.Ticker(f"{pc}{fc}=X").fast_info.last_price
+            out["fx_to_fin"] = _chart(f"{pc}{fc}=X")["price"]
         except Exception:
             pass
     return out
@@ -402,43 +467,26 @@ def refresh_key() -> str:
 
 @st.cache_data(ttl=3600, max_entries=300, show_spinner=False)
 def live_quote(ticker: str, bucket: str) -> dict:
-    """Last price and the change against the last regular-session close, the way Yahoo's quote page shows it.
-    fast_info.previous_close counts after-hours trades, so regular_market_previous_close is used instead."""
-    tk = yf.Ticker(ticker)
+    """Last price and the change against the last regular-session close, the way Yahoo's quote page shows it,
+    from one chart request (see _chart)."""
     out: dict = {}
+    c = None
     for attempt in range(2):
         try:
-            fi = tk.fast_info
-            price = fi.last_price
-            out["price"] = float(price) if price else None
-            try:  # delisted tickers (Kenvue) keep a last price but have no previous close
-                prev = fi.regular_market_previous_close
-                out["prev_close"] = float(prev) if prev else None
-            except Exception:
-                out["prev_close"] = None
+            c = _chart(ticker)
             break
         except Exception:
             if attempt == 0:
                 time.sleep(0.6)
-    try:  # same request as the prices above: fast_info has already loaded the chart metadata
-        ts = (tk.get_history_metadata() or {}).get("regularMarketTime")
-        if isinstance(ts, (int, float)):  # raw epoch seconds
-            out["time"] = datetime.fromtimestamp(ts, timezone.utc)
-        elif ts is not None:  # yfinance already turns it into a tz-aware pandas Timestamp
-            out["time"] = pd.Timestamp(ts).tz_convert("UTC").to_pydatetime()
-    except Exception:
-        pass
-    if "time" not in out:  # acquired or delisted tickers (Kenvue) keep a price but lose the trade time
-        try:
-            h = tk.history(period="1mo", interval="1d")
-            if h is not None and len(h):
-                last_bar = pd.Timestamp(h.index[-1])
-                last_bar = last_bar.tz_localize("UTC") if last_bar.tzinfo is None else last_bar.tz_convert("UTC")
-                out["time"] = last_bar.to_pydatetime()
-            else:
-                out["no_trades"] = True  # no daily bar in a month
-        except Exception:
-            pass
+    if c is None:
+        return out
+    out["price"], out["prev_close"] = c["price"], c["prev_close"]  # delisted tickers (Kenvue) have no previous close
+    if c["time"] is not None:
+        out["time"] = c["time"]
+    elif c["last_bar"] is not None:  # acquired or delisted tickers keep a price but lose the trade time
+        out["time"] = c["last_bar"]
+    else:
+        out["no_trades"] = True
     return out
 
 
@@ -600,7 +648,7 @@ def load_sec_revenue(ticker: str, ua: str) -> dict:
 @st.cache_data(ttl=900, show_spinner=False)
 def load_fx(pc: str, fc: str) -> float | None:
     try:
-        return float(yf.Ticker(f"{pc}{fc}=X").fast_info.last_price) or None
+        return float(_chart(f"{pc}{fc}=X")["price"]) or None
     except Exception:
         return None
 
@@ -1378,6 +1426,17 @@ if load_error is not None:
         else:
             st.warning(lead + " Try a company instead:", icon=":material/info:")
             chip_row([(t, t) for t in POPULAR_SEARCH[:6]], "chips_try", light=True)
+    elif ("isn't in the SEC's list" in str(load_error) and "no financial statements" in str(load_error)
+          and live_quote(ticker, refresh_key()).get("price")):
+        # Yahoo still knows the symbol but has no reports, and the SEC no longer lists it: taken over or delisted
+        # (Kellanova after Mars bought it). Saying so beats a generic failure.
+        _qt = live_quote(ticker, refresh_key()).get("time")
+        _when = f" It last traded on {_qt.astimezone(ET):%-d %B %Y}." if _qt else ""
+        st.warning(f"**{ticker} doesn't look listed any more.** Yahoo has no annual reports for it and it's no "
+                   f"longer in the SEC's list of companies that file, which usually means it was taken over or "
+                   f"delisted.{_when} Its old filings are still on SEC EDGAR, but there's nothing current to audit.",
+                   icon=":material/info:")
+        chip_row([(t, t) for t in POPULAR_SEARCH[:6]], "chips_try", label="Try:", light=True)
     else:
         st.error(f"Couldn't build the financials for **{ticker}**.", icon=":material/error:")
         if cfg["src_key"] == "SEC":
@@ -1666,6 +1725,36 @@ fflags = fx.filing_record_flags(frec) if frec else []
 insiders = load_insiders(ticker)
 
 _mark("verdict + quality")
+
+# Its place on the home-page leaderboard, when it's on it and this report uses the same settings
+_rank = _rank_line = None
+_n_lb = 0
+_lbr = _lb_state()["rows"] if _lb_state().get("version") == fx.SCORE_VERSION else None
+if (qscore and _lbr and ticker in LB_TICKERS and cfg["src_key"] == "Auto" and years == 4
+        and capex_basis == "total" and tuple(sorted(thresholds.items())) == DEFAULT_TH):
+    _scored = [r["score"] for r in _lbr if not r.get("error") and r.get("score") is not None
+               and r["ticker"] in LB_TICKERS]
+    if _scored:
+        _rank, _n_lb = 1 + sum(x > qscore["score"] for x in _scored), len(_scored)
+        _rank_line = f"Ranks #{_rank} of {_n_lb} big S&P 500 companies"
+
+# The shareable score cards take a few tenths of a second to draw (more with a logo to fetch), so they start now in
+# the background and are ready by the time the Scores tab shows them.
+_card_args = None
+if qscore:
+    try:
+        _cash = (fx.fmt_pct(cum_ratio), "of profit backed by owner cash") if pd.notna(cum_ratio) else (
+            fx.fmt_money(m["owner_earnings"].sum(), cur), f"owner earnings over {len(m)} years")
+        _third = ((fx.fmt_pct(val["oe_yield"]), "owner-earnings yield") if val and pd.notna(val.get("oe_yield"))
+                  else (f"{fscore['score']} / {fscore['out_of']}", "Piotroski F-Score") if fscore
+                  else (f"{len(m)} years", "of annual reports checked"))
+        _card_args = (company, ticker, f"{ticker} · {industry or sector or 'US-listed'} · {fy[0]}–{fy[-1]}",
+                      float(qscore["score"]), qscore["band"], v_head, v_level,
+                      (_cash, (f"{n_red} / {n_amber}", "red / amber flags"), _third), _rank_line,
+                      f"{pd.Timestamp.now(tz='UTC'):%-d %b %Y}")
+        _bg(score_cards, *_card_args)
+    except Exception:
+        _card_args = None
 show(ui.sec("03", "Second opinion: classic forensic scores"))
 with st.container(key="scores"):
     s1, s2, s3, s4 = st.columns(4)
@@ -1952,7 +2041,6 @@ with tab_s:
          "Stockopedia and Stock Rover show side by side, plus the company's filing record with the SEC. Each is a "
          "screen, not a conclusion: a bad score is a reason to read the 10-K closely, not proof of anything.</div>")
 
-    _rank_line = None
     if qscore:
         st.markdown(f"#### Score: {qscore['score']:.1f} out of 10 ({qscore['band']})")
         _rows = "".join(f"<tr><td>{html.escape(p_['label'])}</td><td class='num'>{p_['points']:.1f} / {p_['max']:.1f}</td></tr>"
@@ -1979,31 +2067,14 @@ with tab_s:
         if _lost["max"] - _lost["points"] >= 0.5:
             _sn += (f" Most points lost on: {_lost['label'].split(' (')[0].split(':')[0]} "
                     f"({_lost['points']:.1f} of {_lost['max']:.1f}).")
-        # Its place on the home-page leaderboard, when it's on it and this report uses the same settings
-        _lbr = _lb_state()["rows"] if _lb_state().get("version") == fx.SCORE_VERSION else None
-        if (_lbr and ticker in LB_TICKERS and cfg["src_key"] == "Auto" and years == 4
-                and capex_basis == "total" and tuple(sorted(thresholds.items())) == DEFAULT_TH):
-            _scored = [r["score"] for r in _lbr if not r.get("error") and r.get("score") is not None
-                       and r["ticker"] in LB_TICKERS]
-            if _scored:
-                _rank = 1 + sum(x > qscore["score"] for x in _scored)
-                _rank_line = f"Ranks #{_rank} of {len(_scored)} big S&P 500 companies"
-                _sn += (f" Ranks {_rank} of {len(_scored)} on the home "
-                        "page's leaderboard of big S&P 500 companies.")
+        if _rank:
+            _sn += f" Ranks {_rank} of {_n_lb} on the home page's leaderboard of big S&P 500 companies."
         show(f"<div class='note'>{html.escape(_sn)}</div>")
 
-        # A picture of the score to post (Instagram, LinkedIn): same numbers as the report
+        # A picture of the score to post (Instagram, LinkedIn): same numbers as the report. Usually drawn already,
+        # in the background while the sections above were built (see _card_args).
         try:
-            _cash = (fx.fmt_pct(cum_ratio), "of profit backed by owner cash") if pd.notna(cum_ratio) else (
-                fx.fmt_money(m["owner_earnings"].sum(), cur), f"owner earnings over {len(m)} years")
-            _third = ((fx.fmt_pct(val["oe_yield"]), "owner-earnings yield") if val and pd.notna(val.get("oe_yield"))
-                      else (f"{fscore['score']} / {fscore['out_of']}", "Piotroski F-Score") if fscore
-                      else (f"{len(m)} years", "of annual reports checked"))
-            _card_args = (company, ticker, f"{ticker} · {industry or sector or 'US-listed'} · {fy[0]}–{fy[-1]}",
-                          float(qscore["score"]), qscore["band"], v_head, v_level,
-                          (_cash, (f"{n_red} / {n_amber}", "red / amber flags"), _third), _rank_line,
-                          f"{pd.Timestamp.now(tz='UTC'):%-d %b %Y}")
-            card_png, story_png = score_cards(*_card_args)
+            card_png, story_png = score_cards(*_card_args) if _card_args else (None, None)
         except Exception:
             card_png = story_png = None
         if card_png:
