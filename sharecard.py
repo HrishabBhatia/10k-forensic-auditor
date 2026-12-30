@@ -5,6 +5,7 @@ from __future__ import annotations
 import os as _os
 _FILE_MTIME = _os.path.getmtime(__file__)  # lets app.py spot a stale copy after a deploy
 
+import functools
 import io
 import os
 from functools import lru_cache
@@ -158,8 +159,10 @@ def render(company: str, ticker: str, subtitle: str, score: float, band: str, he
     return pngs[-1] if story else pngs[0]
 
 
+@functools.lru_cache(maxsize=2)
 def _gradient(full_h: int) -> Image.Image:
-    """The navy background, top to bottom, built as one strip and stretched (much faster than a line per row)."""
+    """The navy background, top to bottom, built as one strip and stretched (much faster than a line per row).
+    The same two sizes every time, so built once per server and copied (callers draw on the copy)."""
     strip = Image.new("RGB", (1, full_h * S))
     px = strip.load()
     for y in range(full_h * S):
@@ -170,7 +173,7 @@ def _gradient(full_h: int) -> Image.Image:
 
 def _compose(layer: Image.Image, story: bool, site: str) -> bytes:
     full_h = STORY_H if story else H
-    base = _gradient(full_h)
+    base = _gradient(full_h).copy()
     oy = (full_h - H) // 2 - (40 if story else 0)
     base.paste(layer, (0, oy * S), layer)
     if story:
@@ -179,7 +182,7 @@ def _compose(layer: Image.Image, story: bool, site: str) -> bytes:
         bd.text((W / 2 * S, 1730 * S), "Check any US-listed company, free", font=_font("SemiBold", 36), fill=SOFT,
                 anchor="mm")
         bd.text((W / 2 * S, 1790 * S), site, font=_font("ExtraBold", 40), fill=WHITE, anchor="mm")
-    out = base.resize((W, full_h), Image.LANCZOS)
+    out = base.reduce(S)  # drawn at S times the size and averaged down: smooth edges, 5-10x faster than LANCZOS
     buf = io.BytesIO()
     out.save(buf, "PNG", compress_level=6)  # optimize=True made files ~10% smaller but took longer than the drawing
     return buf.getvalue()
