@@ -647,6 +647,32 @@ def _ticker_search_component():
     return _register_search(hashlib.sha1((ui.SEARCH_HTML + ui.SEARCH_CSS + ui.SEARCH_JS).encode()).hexdigest())
 
 
+LIST_JS = """
+export default function (component) {
+  const d = component.data || {};
+  if (Array.isArray(d.list) && d.list.length) window.__tkList = d.list;
+}
+"""
+
+
+@st.cache_resource
+def _register_list_carrier(version: str):
+    return st.components.v2.component("ticker_list", html="<div></div>", js=LIST_JS)
+
+
+def send_search_list() -> None:
+    """Deliver the search boxes' company list (about 10,000 names) at the very end of the page, once per visit.
+    Sent with the first search box it held back everything below it; asked for after the first paint it made the
+    whole page run a second time. Here it goes last, in a hidden element, and every search box picks it up."""
+    if ss.get("_tk_sent"):
+        return
+    uni = ticker_universe(secret("SEC_USER_AGENT"))
+    with st.container(key="tk_list_wrap"):
+        _register_list_carrier(hashlib.sha1(LIST_JS.encode()).hexdigest()[:12])(key="tk_list", data={"list": uni})
+    if len(uni) > len(PRETTY_NAMES):
+        ss["_tk_sent"] = True
+
+
 @st.cache_data(ttl=86400, max_entries=3000, show_spinner=False)
 def instrument_type(ticker: str) -> str | None:
     try:
@@ -695,6 +721,15 @@ def _daily_closes(symbol: str) -> pd.Series | None:
     idx = pd.DatetimeIndex(c.index)
     c.index = (idx.tz_localize(None) if idx.tz is not None else idx).normalize()
     return c[~c.index.duplicated(keep="last")]
+
+
+@st.cache_data(ttl=3600, max_entries=200, show_spinner=False)
+def audit_cached(ticker: str, source: str, latest: str, n_years: int, years: int, basis: str, has_backup: bool,
+                 version: str, _inc, _bal, _cf, _backup, _alts) -> pd.DataFrame:
+    """The audit (owner earnings, accruals, the cross-check against the filings) for one company and setting.
+    It's 0.3 to 0.6 seconds of number crunching that used to be redone on every rerun of the page; the key is the
+    company, its data source and latest year, and the settings (the frames themselves aren't hashed)."""
+    return fx.audit(_inc, _bal, _cf, years=years, capex_basis=basis, backup=_backup, backup_alts=_alts)
 
 
 @st.cache_data(ttl=1800, max_entries=300, show_spinner=False)
@@ -1391,9 +1426,8 @@ def _noop():
 
 
 def _search_list() -> list | None:
-    """The full company list for the search boxes, once per visit. Not on a visit's very first run: the list is
-    about 10,000 names and went out ahead of everything below the search box, holding the page back by about a
-    second. The box asks for it right after the first paint (the 'need' trigger) and gets it on that run."""
+    """The full company list for a search box, if this visit hasn't had it. On a visit's first run it comes at the
+    end of the page instead (send_search_list), so the page paints first; the boxes wait for it ("defer")."""
     if ss.get("_tk_sent") or _TK_FIRST_RUN:
         return None
     return ticker_universe(secret("SEC_USER_AGENT"))
@@ -1412,7 +1446,8 @@ def search_bar(compact: bool) -> dict:
                 data={"list": universe, "popular": POPULAR_SEARCH, "scores": search_scores(),
                       "placeholder": "Search another company or ticker" if compact
                       else "Search a company or ticker, e.g. NVDA or Costco",
-                      "compact": compact, "shortcut": True, "current": ss.get("ticker") or ""},
+                      "compact": compact, "shortcut": True, "current": ss.get("ticker") or "",
+                      "defer": _TK_FIRST_RUN},
                 on_picked_change=_noop, on_submitted_change=_noop, on_need_change=_resend_list,
             )
             if universe and len(universe) > len(PRETTY_NAMES):
@@ -1477,7 +1512,8 @@ def side_picker(state_key: str, placeholder: str) -> bool:
     res = _ticker_search_component()(
         key=f"{state_key}_box",
         data={"list": universe, "popular": POPULAR_SEARCH, "scores": search_scores(), "placeholder": placeholder,
-              "compact": True, "shortcut": False, "mode": "pick", "value": ss.get(state_key) or ""},
+              "compact": True, "shortcut": False, "mode": "pick", "value": ss.get(state_key) or "",
+              "defer": _TK_FIRST_RUN},
         on_picked_change=_noop, on_submitted_change=_noop, on_need_change=_resend_list,
     )
     if universe and len(universe) > len(PRETTY_NAMES):
@@ -1626,6 +1662,7 @@ def battle_page(a: str | None, b: str | None):
         vs_row(([(a, x) for x in vs_suggestions(a)] if a else []) or VS_EXAMPLES, "chips_vs_page",
                label="Or try:", light=True)
         show(ui.footer())
+        send_search_list()
         return
     ua = secret("SEC_USER_AGENT")
 
@@ -1670,6 +1707,7 @@ def battle_page(a: str | None, b: str | None):
         with st.expander("Technical details"):
             st.code("\n".join(f"{t}: {R[t]['error']}" for t in bad), language=None)
         show(ui.footer())
+        send_search_list()
         return
     cols = st.columns(2)
     for col, t in zip(cols, (a, b)):
@@ -1770,6 +1808,7 @@ def battle_page(a: str | None, b: str | None):
     st.caption("Share this comparison:")
     st.code(f"{APP_URL}/?vs={a},{b}", language=None)
     show(ui.footer())
+    send_search_list()
 
 
 # Browser history: Streamlit rewrites the address in place, so Back used to leave the app instead of returning to
@@ -1981,6 +2020,7 @@ if not ss["ticker"]:
     leaderboard_section()
     _mark("home: leaderboard")
     show(ui.product_cards() + ui.research_band() + ui.how_it_works() + ui.methodology() + ui.footer())
+    send_search_list()
     if st.query_params.get("timing"):
         st.caption("Server timing: " + " · ".join(f"{k} {v - _p:.2f}s" for (k, v), _p in
                                                   zip(_MARKS, [0.0] + [v for _, v in _MARKS[:-1]]))
@@ -2022,6 +2062,7 @@ if _other:
             "tool audits the company through its shares:", icon=":material/info:")
     chip_row([(_main, f"Audit {_main} · {_cname}")], "chips_main", light=True)
     show(ui.footer())
+    send_search_list()
     st.stop()
 
 load_error = None
@@ -2044,8 +2085,9 @@ try:
         except FutureTimeout:
             pass
     _mark("SEC filing data")
-    m = fx.audit(data["inc"], data["bal"], data["cf"], years=years, capex_basis=capex_basis, backup=_backup,
-                 backup_alts=_alts)
+    m = audit_cached(ticker, data.get("source") or "", str(list(data["inc"].columns[:1])), len(data["inc"].columns),
+                     years, capex_basis, _backup is not None, fx.SCORE_VERSION,
+                     data["inc"], data["bal"], data["cf"], _backup, _alts)
     _mark("audit")
 except Exception as e:
     load_error = e
@@ -2124,6 +2166,7 @@ if load_error is not None:
     with st.expander("Technical details"):
         st.code(str(load_error)[:800], language=None)
     show(ui.footer())
+    send_search_list()
     st.stop()
 
 st.query_params["ticker"] = ticker
@@ -2196,6 +2239,7 @@ if financial and instrument_type(ticker) in ("ETF", "MUTUALFUND"):
                icon=":material/info:")
     chip_row([(t, t) for t in POPULAR_SEARCH[:6]], "chips_try", light=True)
     show(ui.footer())
+    send_search_list()
     st.stop()
 val = {} if financial else fx.valuation(m, mcap_fin, mkt.get("treasury_10y"))
 
@@ -3204,7 +3248,10 @@ def compare_panel():
     with st.spinner("Auditing the rivals…"):
         futs = [_bg(peer_summary, p, cfg["src_key"], sec_ua, years, capex_basis, th, fx.SCORE_VERSION) for p in picked]
         for p, f in zip(picked, futs):
-            r = f.result()
+            try:  # a rival that hangs or fails shows as a row with the reason, never a broken tab
+                r = f.result(timeout=60)
+            except Exception as e:
+                r = {"ticker": p, "error": str(e)[:160] or "timed out"}
             rows.append(r if isinstance(r, dict) else {"ticker": p, "error": str(r)[:160]})
     rows = rows[:1] + sorted(rows[1:], key=lambda r: -(r.get("score") if r.get("score") is not None else -1))
     head = ("<tr><th>Company</th><th>Score / 10</th><th>Verdict</th><th>Owner earnings / NI</th><th>Accruals</th>"
@@ -3395,6 +3442,7 @@ with tab_d:
 _mark("10-K + export tabs")
 _jump.markdown(ui.jump_links(_SECS), unsafe_allow_html=True)
 show(ui.how_it_works() + ui.methodology() + ui.footer())
+send_search_list()
 if st.query_params.get("timing"):
     _prev = 0.0
     st.caption("Server timing: " + " · ".join(f"{k} {v - _prev:.2f}s" for (k, v), _prev in

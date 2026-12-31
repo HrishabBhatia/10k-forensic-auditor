@@ -217,6 +217,7 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
   border-radius:999px; padding:3px 10px; font-weight:600; transition:border-color .15s, color .15s;}
 .jump a:hover {border-color:var(--blue); color:var(--blue) !important;}
 .sec {scroll-margin-top:14px;}
+.st-key-tk_list_wrap {position:absolute !important; width:0; height:0; overflow:hidden; margin:0; padding:0;}
 .vs-mid {text-align:center; font-weight:800; color:var(--muted); letter-spacing:.04em; text-transform:uppercase;
   font-size:.8rem;}
 .vs-logo {width:40px; height:40px; border-radius:10px; flex:none; padding:5px; border:1px solid var(--line);
@@ -887,11 +888,11 @@ export default function (component) {
   if (Array.isArray(d.list) && d.list.length) window.__tkList = d.list;
   else if (!window.__tkList && (window.__tkAsked || 0) < 3
            && !(window.__tkAskAt && Date.now() - window.__tkAskAt < 4000)) {
-    // The full list comes right after the page's first paint (or again if this page never got it). Several
-    // boxes can share one page (the compare boxes): one asks, and the answer fills them all.
+    // On a visit's first page the full list arrives at the end of the page in a hidden element ("defer"): wait
+    // for it, and only ask the server if it hasn't come. Several boxes can share one page: one asks for all.
     window.__tkAsked = (window.__tkAsked || 0) + 1;
     window.__tkAskAt = Date.now();
-    setTimeout(() => { if (!window.__tkList) setTriggerValue('need', Date.now()); }, 30);
+    setTimeout(() => { if (!window.__tkList) setTriggerValue('need', Date.now()); }, d.defer ? 6000 : 30);
   }
   let list = window.__tkList || d.popular || [];
   const popular = d.popular || [];
