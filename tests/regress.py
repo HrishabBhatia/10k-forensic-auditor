@@ -356,6 +356,9 @@ ok(not at.exception and "head-to-head checks" in text(at), "one click on a sugge
 _v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "GOOGL,GOOG"; _v.run()
 ok(not _v.exception and any("two share classes of the same company" in i.value for i in _v.info),
    "GOOGL vs GOOG says they're one company instead of comparing it with itself")
+_v.run()  # the page reruns once after loading (the search list); the note must still be there
+ok(not _v.exception and any("two share classes of the same company" in i.value for i in _v.info),
+   "the share-class note survives the follow-up rerun")
 at = fresh("COST")
 ok("On this page" in text(at) and 'href="#s01"' in text(at), "reports open with jump links to their sections")
 
