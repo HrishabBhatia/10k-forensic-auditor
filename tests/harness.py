@@ -162,7 +162,7 @@ forensics.sec_filing_events = _fake_events
 # The SEC's ticker file: TMUSZ is T-Mobile's notes (same company as TMUS); NEWCO is listed but new; COST for the
 # filing-alert link
 _MAP = {"TMUS": 1283699, "TMUSZ": 1283699, "NEWCO": 9, "COST": 909832, "AAPL": 320193, "MSFT": 789019,
-        "BANK": 70858, "REIT": 726728}
+        "BANK": 70858, "REIT": 726728, "GOOGL": 1652044, "GOOG": 1652044}
 forensics.sec_ticker_map = lambda ua=None: _MAP
 forensics.sec_cik_tickers = lambda ua=None: {1283699: ("TMUS", "T-MOBILE US, INC."), 9: ("NEWCO", "NEWCO INC"),
                                              909832: ("COST", "COSTCO WHOLESALE CORP /NEW"),

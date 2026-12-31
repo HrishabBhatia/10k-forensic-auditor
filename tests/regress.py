@@ -353,6 +353,12 @@ ok(not at.exception and "Head to head: pick two companies" in text(at) and at.se
 at.button(key=[b.key for b in at.button if b.key and b.key.startswith("chips_vs_page_COST_")][0]).click().run()
 ok(not at.exception and "head-to-head checks" in text(at), "one click on a suggested rival opens the comparison")
 
+_v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "GOOGL,GOOG"; _v.run()
+ok(not _v.exception and any("two share classes of the same company" in i.value for i in _v.info),
+   "GOOGL vs GOOG says they're one company instead of comparing it with itself")
+at = fresh("COST")
+ok("On this page" in text(at) and 'href="#s01"' in text(at), "reports open with jump links to their sections")
+
 # Half-made compare links land on the compare page; BRK/B means BRK-B
 _v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "AAPL"; _v.run()
 ok(not _v.exception and "Head to head: pick two companies" in text(_v) and _v.session_state["vs"] == ["AAPL", None],
