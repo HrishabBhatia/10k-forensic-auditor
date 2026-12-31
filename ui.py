@@ -885,11 +885,13 @@ export default function (component) {
   const { data, setTriggerValue, parentElement } = component;
   const d = data || {};
   if (Array.isArray(d.list) && d.list.length) window.__tkList = d.list;
-  else if (!window.__tkList && (window.__tkAsked || 0) < 3) {
-    // The full list is sent once per session; if this page never got it, ask the server for it again.
-    // Several boxes can share one page (the compare boxes): only ask if none of them has the list by then.
+  else if (!window.__tkList && (window.__tkAsked || 0) < 3
+           && !(window.__tkAskAt && Date.now() - window.__tkAskAt < 4000)) {
+    // The full list comes right after the page's first paint (or again if this page never got it). Several
+    // boxes can share one page (the compare boxes): one asks, and the answer fills them all.
     window.__tkAsked = (window.__tkAsked || 0) + 1;
-    setTimeout(() => { if (!window.__tkList) setTriggerValue('need', Date.now()); }, 400);
+    window.__tkAskAt = Date.now();
+    setTimeout(() => { if (!window.__tkList) setTriggerValue('need', Date.now()); }, 30);
   }
   let list = window.__tkList || d.popular || [];
   const popular = d.popular || [];
