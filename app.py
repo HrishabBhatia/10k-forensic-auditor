@@ -19,7 +19,7 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 import threading
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
 try:
     from streamlit.runtime.scriptrunner_utils.script_run_context import add_script_run_ctx, get_script_run_ctx
 except ImportError:  # older Streamlit
@@ -54,6 +54,7 @@ fa = _load("filing_analyzer", force=_fx_was != fx._FILE_MTIME and "filing_analyz
 lbsnap = _load("lbsnap")
 sharecard = _load("sharecard")
 ui = _load("ui")
+pdfsummary = _load("pdfsummary")
 
 _T0 = time.perf_counter()
 # A visit's first run (see _search_list): every search box on the page leaves the big company list for later
@@ -66,7 +67,9 @@ def _mark(step: str) -> None:
     """Seconds since this run started, per step; shown at the bottom with ?timing=1 (for finding slow steps)."""
     _MARKS.append((step, time.perf_counter() - _T0))
 
+import csv
 import hashlib
+import io
 
 st.set_page_config(
     page_title="10-K Forensic Auditor · Owner earnings & accounting red flags",
@@ -263,6 +266,25 @@ def _bg(fn, *args):
         except Exception as e:  # the foreground call reports it
             return e
     return _pool().submit(run)
+
+
+@st.cache_resource
+def _pf_pool() -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(max_workers=5, thread_name_prefix="portfolio")
+
+
+def _bg5(fn, *args):
+    """Like _bg, on a 5-worker pool: a 15-company portfolio check shouldn't fire 15 Yahoo requests at once."""
+    ctx = get_script_run_ctx(suppress_warning=True)
+
+    def run():
+        if ctx is not None:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        try:
+            return fn(*args)
+        except Exception as e:
+            return e
+    return _pf_pool().submit(run)
 
 
 def _chart(ticker: str, period: str = "5d") -> dict:
@@ -894,6 +916,7 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple,
         "years": f"{fx.fy_labels(pm)[0]}–{fx.fy_labels(pm)[-1]}",
         "oe_ni": fx.cumulative_oe_ratio(pm), "accruals": pm["accruals_ratio"].iloc[-1],
         "red": sum(f.level == "red" for f in fl), "amber": sum(f.level == "amber" for f in fl), "checks": len(fl),
+        "top_flag": next((f"{f.title}" for lv in ("red", "amber") for f in fl if f.level == lv), None),
         "m": ms, "z": zs, "f": fs, "oe_yield": v.get("oe_yield") if v else None, "mcap": mcap_f, "cur": fc,
         "implied": fx.implied_growth(oe.iloc[-1], mcap_f, 0.09) if v and len(oe) else None,
         "rev_growth": fx.cagr(pm["revenue"]), "financial": fin_co, "capex_ocf": fx.cumulative_capex_ratio(pm),
@@ -1146,6 +1169,20 @@ def score_hex(score: float) -> str:
     return "#98A2B3"
 
 
+LB_FILTERS = {  # name: (what it means, test on a leaderboard row)
+    "Score 8+": ("a score of 8 or more out of 10", lambda r: (r.get("score") or 0) >= 8),
+    "No red flags": ("no red flag in the accounting", lambda r: (r.get("red") or 0) == 0),
+    "Cash-backed": ("owner earnings at least 80% of reported profit",
+                    lambda r: r.get("oe_ni") is not None and pd.notna(r.get("oe_ni")) and r["oe_ni"] >= 0.8),
+    "Owner-earnings yield 4%+": ("owner earnings at least 4% of the market value, near what a Treasury bond pays",
+                                 lambda r: r.get("oe_yield") is not None and pd.notna(r.get("oe_yield"))
+                                 and r["oe_yield"] >= 0.04),
+    "Growing 10%+": ("revenue up at least 10% a year",
+                     lambda r: r.get("rev_growth") is not None and pd.notna(r.get("rev_growth"))
+                     and r["rev_growth"] >= 0.10),
+}
+
+
 def leaderboard_map(rows: list[dict], group_of: dict, short: dict) -> go.Figure:
     caps = [r.get("mcap") for r in rows if r.get("mcap") and r["mcap"] > 0]
     fill = float(pd.Series(caps).median()) if caps else 1.0
@@ -1233,15 +1270,18 @@ ss.setdefault("recent", [])
 def set_ticker(t: str):
     ss["ticker"] = clean_ticker(t)
     ss["vs"] = None
+    ss["portfolio"] = None
     ss.pop("search_q", None)
-    if "vs" in st.query_params:
-        del st.query_params["vs"]
+    for k in ("vs", "portfolio"):
+        if k in st.query_params:
+            del st.query_params[k]
 
 
 def set_vs(a: str | None, b: str | None):
     """Head-to-head view of two companies (typed as 'AAPL vs MSFT' or 'coca cola vs pepsi', picked in the compare
     boxes, or opened as ?vs=AAPL,MSFT). Names are turned into tickers on the page itself (resolve_side)."""
     ss["vs"], ss["ticker"] = [(a or "").strip() or None, (b or "").strip() or None], None
+    ss["portfolio"] = None
     ss.pop("vs_note", None)
     ss.pop("search_q", None)
     if "ticker" in st.query_params:
@@ -1347,6 +1387,35 @@ if "vs" not in ss:
     ss["vs"] = _vs_from_url(st.query_params.get("vs"))
 
 
+PORTFOLIO_MAX = 15
+
+
+def parse_portfolio(text: str | None) -> list[str]:
+    """'AAPL, MSFT, NVDA' or 'AAPL MSFT NVDA' or one per line; names work too ('coca cola, apple'). Commas,
+    semicolons or new lines separate entries when there are any (so a name can have spaces); otherwise spaces do."""
+    t = str(text or "").strip()
+    parts = re.split(r"[,;\n]+", t) if re.search(r"[,;\n]", t) else t.split()
+    out: list[str] = []
+    for x in (" ".join(p_.split()) for p_ in parts):
+        if x and x.lower() not in (o.lower() for o in out):
+            out.append(x[:40])
+    return out[:40]
+
+
+def open_portfolio(entries: list[str] | None = None):
+    """The portfolio check page; with entries, they're checked straight away."""
+    ss["portfolio"], ss["ticker"], ss["vs"] = list(entries or []), None, None
+    ss.pop("search_q", None)
+    for k in ("ticker", "vs"):
+        if k in st.query_params:
+            del st.query_params[k]
+
+
+if "portfolio" not in ss:
+    ss["portfolio"] = (parse_portfolio(st.query_params.get("portfolio"))
+                       if "portfolio" in st.query_params and not ss.get("ticker") and not ss.get("vs") else None)
+
+
 def open_compare(a: str | None = None):
     """The compare page with its two pick boxes; `a` (the company being viewed) fills the first."""
     set_vs(a, None)
@@ -1357,8 +1426,9 @@ def open_compare(a: str | None = None):
 def go_home():
     ss["ticker"] = None
     ss["vs"] = None
+    ss["portfolio"] = None
     ss.pop("search_q", None)
-    for k in ("ticker", "vs"):
+    for k in ("ticker", "vs", "portfolio"):
         if k in st.query_params:
             del st.query_params[k]
 
@@ -1476,7 +1546,7 @@ def _pill(zone: str, text: str) -> str:
 
 
 def chip_row(items: list[tuple[str, str]], key: str, label: str | None = None, center: bool = False,
-             home: bool = False, light: bool = False, compare: bool = True):
+             home: bool = False, light: bool = False, compare: bool = True, portfolio: bool = True):
     with st.container(horizontal=True, horizontal_alignment="center" if center else "left", key=key,
                       gap="small", vertical_alignment="center"):
         if home:
@@ -1484,6 +1554,9 @@ def chip_row(items: list[tuple[str, str]], key: str, label: str | None = None, c
             if compare:
                 st.button("Compare", key=f"{key}__cmp", icon=":material/compare_arrows:", on_click=open_compare,
                           args=(ss.get("ticker"),), help="Put this company head to head with any other")
+            if portfolio:
+                st.button("Portfolio", key=f"{key}__pf", icon=":material/work:", on_click=open_portfolio,
+                          help="Check all your holdings at once")
         if label:
             st.markdown(f"<span class='chip-label{' light' if light else ''}'>{html.escape(label)}</span>",
                         unsafe_allow_html=True,
@@ -1811,6 +1884,144 @@ def battle_page(a: str | None, b: str | None):
     send_search_list()
 
 
+PF_EXAMPLE = "AAPL, MSFT, NVDA, AMZN, KO, COST"
+
+
+def _pf_csv(rows: list[dict]) -> str:
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["Ticker", "Company", "Score /10", "Verdict", "Biggest issue", "Red flags", "Amber flags",
+                "Cash backing (owner earnings / net income)", "Owner-earnings yield", "Revenue growth a year"])
+    for r in rows:
+        w.writerow([r["ticker"], r.get("name") or "", r.get("_score") if r.get("_score") is not None else "",
+                    r.get("head") or r.get("error") or "", r.get("top_flag") or "", r.get("red", ""),
+                    r.get("amber", ""), *(f"{r[k]:.4f}" if isinstance(r.get(k), (int, float)) and pd.notna(r.get(k))
+                                          else "" for k in ("oe_ni", "oe_yield", "rev_growth"))])
+    return out.getvalue()
+
+
+def portfolio_page(entries: list[str]) -> None:
+    """Check a whole portfolio at once: up to 15 companies in one table, weakest first, with each one's biggest
+    issue, so someone holding a handful of stocks sees in seconds which ones need a closer look. Uses the same
+    cached summaries as the leaderboard (the 200 there come back at once), on a 5-worker pool."""
+    ua = secret("SEC_USER_AGENT")
+    with st.container(key="band"):
+        show(ui.nav())
+        search_bar(compact=True)
+        search_hits()
+        chip_row([], "chips_pf_nav", home=True, portfolio=False)
+    raw = list(entries)
+    resolved: list[tuple[str, str]] = []  # (ticker, as typed)
+    for x in raw:
+        t = resolve_side(x)
+        if t and t not in (r for r, _ in resolved):
+            resolved.append((t, x))
+    extra = max(0, len(resolved) - PORTFOLIO_MAX)
+    resolved = resolved[:PORTFOLIO_MAX]
+    tickers = [t for t, _ in resolved]
+    ss["portfolio"] = tickers
+    if tickers:
+        st.query_params["portfolio"] = ",".join(tickers)
+    elif "portfolio" in st.query_params:
+        del st.query_params["portfolio"]
+    show(ui.sec("01", f"Your portfolio: {len(tickers)} {'company' if len(tickers) == 1 else 'companies'}"
+                if tickers else "Check your portfolio"))
+    with st.form("pf_form", border=False):
+        c1, c2 = st.columns([5, 1.3], vertical_alignment="bottom")
+        with c1:
+            text = st.text_input("Your holdings: tickers or names, separated by commas",
+                                 value=", ".join(tickers), placeholder=f"e.g. {PF_EXAMPLE}",
+                                 help=f"Up to {PORTFOLIO_MAX} companies. Names work too: apple, coca cola, costco.")
+        with c2:
+            go = st.form_submit_button("Check portfolio", type="primary", icon=":material/fact_check:",
+                                       width="stretch")
+    if go:
+        new = parse_portfolio(text)
+        if new != raw:
+            open_portfolio(new)
+            st.rerun()
+    if not tickers:
+        show("<p class='muted'>Paste the stocks you own (or are thinking of buying) and get one table back: each "
+             "company's score out of 10, its biggest accounting issue and how much of its profit is backed by cash, "
+             "weakest first. Nothing is stored: the list lives only in this page's address, so you can bookmark it.</p>")
+        with st.container(horizontal=True, key="pf_try", gap="small", vertical_alignment="center"):
+            st.markdown("<span class='chip-label light'>Try:</span>", unsafe_allow_html=True, width="content")
+            st.button(PF_EXAMPLE, key="pf_try_btn", on_click=open_portfolio, args=(parse_portfolio(PF_EXAMPLE),))
+        show(ui.footer())
+        send_search_list()
+        return
+    if extra:
+        st.info(f"Checked the first {PORTFOLIO_MAX}; {extra} more left off. Split a bigger portfolio into two links.",
+                icon=":material/info:")
+
+    def args(t):
+        return (t, "Auto", ua, 4, "total", DEFAULT_TH, fx.SCORE_VERSION)
+    futs = {_bg5(peer_summary, *args(t)): t for t in tickers}
+    R: dict[str, dict] = {}
+    bar = st.progress(0.0, text=f"Auditing {len(tickers)} companies…") if len(tickers) > 1 else None
+    try:
+        for i, f in enumerate(as_completed(futs, timeout=90), 1):
+            t = futs[f]
+            r = f.result()
+            R[t] = r if isinstance(r, dict) else {"ticker": t, "error": str(r)[:160]}
+            if bar:
+                bar.progress(i / len(tickers), text=f"Audited {i} of {len(tickers)}…")
+    except FutureTimeout:
+        pass
+    if bar:
+        bar.empty()
+    for t in tickers:
+        R.setdefault(t, {"ticker": t, "error": "took too long to load; try again in a minute"})
+    rows = []
+    for t, typed in resolved:
+        r = dict(R[t])
+        r["ticker"] = t
+        sc = r.get("score") if r.get("score") is not None else r.get("fin_score")
+        r["_score"] = sc
+        r["_kind"] = ("main" if r.get("score") is not None else
+                      (r.get("fin_kind") or "financial").lower() if sc is not None else None)
+        if r.get("error"):
+            r["_why"] = side_problem(typed, t, r["error"])[0].replace("**", "")
+        rows.append(r)
+    scored = sorted((r for r in rows if r["_score"] is not None and not r.get("error")), key=lambda r: r["_score"])
+    rest = [r for r in rows if r not in scored]
+    rows = scored + rest
+    reds = [r["ticker"] for r in scored if (r.get("red") or 0) > 0]
+    if scored:
+        avg = sum(r["_score"] for r in scored) / len(scored)
+        lo, hi = scored[0], scored[-1]
+        lead = (f"<b>{len(reds)} of {len(scored)}</b> {'has' if len(reds) == 1 else 'have'} a red flag"
+                + (f": {', '.join(reds)}" if reds else "") + f". Average score <b>{avg:.1f}</b> out of 10; "
+                f"weakest {lo['ticker']} ({lo['_score']:.1f}), strongest {hi['ticker']} ({hi['_score']:.1f}).")
+        show(f"<p>{lead}</p>")
+    show(ui.portfolio_table([{
+        "ticker": r["ticker"], "name": r.get("name") or r["ticker"],
+        "logo": f"https://financialmodelingprep.com/image-stock/{r['ticker']}.png", "light": bool(r.get("light")),
+        "link": f"{APP_URL}/?ticker={r['ticker']}", "score": r["_score"], "kind": r["_kind"],
+        "level": r.get("level") or "gray", "head": r.get("head") or "",
+        "issue": r.get("top_flag") or ("" if r.get("error") else "None found"), "error": r.get("_why"),
+        "cash": r.get("oe_ni"), "flags": None if r.get("error") else f"{r.get('red', 0)} / {r.get('amber', 0)}",
+        "yield": r.get("oe_yield")} for r in rows]))
+    if any(r["_kind"] not in (None, "main") for r in rows):
+        show("<div class='note'>Banks, REITs and insurers are scored on their own numbers (returns, capital, costs, "
+             "credit losses or dividend cover), out of 10 like everyone else, so their score sits in the same "
+             "column; their owner-earnings figures don't describe them and are left blank.</div>")
+    show("<div class='note'>Default settings for every company (last four annual reports, total CapEx), the same as "
+         "the leaderboard. A high score means reported profit is backed by cash, not that the stock is cheap: "
+         "research, not investment advice.</div>")
+    chip_row([(r["ticker"], f"Audit {r['ticker']}") for r in rows if not r.get("error")][:PORTFOLIO_MAX],
+             "chips_pf_open", label="Open a full audit:", light=True)
+    c1, c2 = st.columns([1, 2], vertical_alignment="center")
+    with c1:
+        st.download_button("Download as a spreadsheet (CSV)", _pf_csv(rows), file_name="portfolio-check.csv",
+                           mime="text/csv", icon=":material/download:", key="pf_csv", on_click="ignore")
+    with c2:
+        st.caption("Bookmark or share this check:")
+        st.code(f"{APP_URL}/?portfolio={','.join(tickers)}", language=None)
+    show(ui.footer())
+    send_search_list()
+
+
 # Browser history: Streamlit rewrites the address in place, so Back used to leave the app instead of returning to
 # the previous company. This invisible helper adds a history step for each company or comparison and, on Back or
 # Forward, tells the app which one to show.
@@ -1820,7 +2031,7 @@ export default function (component) {
   const w = window, q = String((data && data.q) || '');
   const urlFor = (s) => {
     const u = new URL(w.location.href), p = new URLSearchParams(u.search);
-    p.delete('ticker'); p.delete('vs');
+    p.delete('ticker'); p.delete('vs'); p.delete('portfolio');
     if (s) { const i = s.indexOf('='); p.set(s.slice(0, i), s.slice(i + 1)); }
     const qs = p.toString(); u.search = qs ? '?' + qs : ''; return u.toString();
   };
@@ -1829,7 +2040,8 @@ export default function (component) {
     w.__hsInit = true; w.__hsLast = q;
     w.addEventListener('popstate', () => {
       const p = new URLSearchParams(w.location.search);
-      const s = p.get('ticker') ? 'ticker=' + p.get('ticker') : p.get('vs') ? 'vs=' + p.get('vs') : '';
+      const s = p.get('ticker') ? 'ticker=' + p.get('ticker') : p.get('vs') ? 'vs=' + p.get('vs')
+        : p.get('portfolio') !== null ? 'portfolio=' + p.get('portfolio') : '';
       if (s === w.__hsLast) return;
       w.__hsLast = s; w.__hsNav(s);
     });
@@ -1856,7 +2068,8 @@ def history_sync() -> None:
         ss["vs"] = [resolve_side(x) if x else None for x in raw]
         ss["vs_raw"] = {t: r for t, r in zip(ss["vs"], raw) if t}
     q = (f"ticker={ss['ticker']}" if ss.get("ticker") else
-         f"vs={ss['vs'][0]},{ss['vs'][1]}" if ss.get("vs") and all(ss["vs"]) else "")
+         f"vs={ss['vs'][0]},{ss['vs'][1]}" if ss.get("vs") and all(ss["vs"]) else
+         "portfolio=" + ",".join(ss["portfolio"]) if ss.get("portfolio") is not None and not ss.get("vs") else "")
     with st.container(key="hist_sync"):
         res = _register_history(hashlib.sha1(HISTORY_JS.encode()).hexdigest()[:12])(
             key="hist", data={"q": q}, on_nav_change=_noop)
@@ -1869,6 +2082,8 @@ def history_sync() -> None:
             set_ticker(v)
         elif pair:
             set_vs(*pair)
+        elif k == "portfolio":
+            open_portfolio(parse_portfolio(v))
         else:
             go_home()
         st.rerun()
@@ -1880,9 +2095,12 @@ _mark("history")
 if ss.get("vs") and not ss["ticker"]:
     battle_page(*ss["vs"])
     st.stop()
+if ss.get("portfolio") is not None and not ss["ticker"]:
+    portfolio_page(ss["portfolio"])
+    st.stop()
 
 if not ss["ticker"]:
-    for _k in ("ticker", "vs"):  # a link with no usable ticker (?ticker=1234) lands here: tidy the address
+    for _k in ("ticker", "vs", "portfolio"):  # a link with no usable ticker (?ticker=1234) lands here: tidy it
         if _k in st.query_params:
             del st.query_params[_k]
     with st.container(key="hero"):
@@ -1903,6 +2121,25 @@ if not ss["ticker"]:
         pick_pair("cmp_home")
         vs_row(VS_EXAMPLES, "chips_vs_try", label="Or try:", light=True)
     _mark("home: compare")
+
+    with st.container(key="pf_home_wrap"):
+        show(ui.section_head("Portfolio check", "Check all your holdings at once",
+                             "Paste the stocks you own, tickers or names, and get one table back: each company's "
+                             "score, its biggest accounting issue and how much of its profit is backed by cash, "
+                             "weakest first."))
+        with st.form("pf_home", border=False):
+            c1, c2 = st.columns([5, 1.3], vertical_alignment="bottom")
+            with c1:
+                _pf_text = st.text_input("Your holdings", placeholder=f"e.g. {PF_EXAMPLE}",
+                                         label_visibility="collapsed")
+            with c2:
+                _pf_go = st.form_submit_button("Check portfolio", type="primary", icon=":material/fact_check:",
+                                               width="stretch")
+        if _pf_go:
+            if parse_portfolio(_pf_text):
+                open_portfolio(parse_portfolio(_pf_text))
+                st.rerun()
+            st.info("Type at least one ticker or company name, separated by commas.", icon=":material/info:")
 
     show(ui.section_head("Market snapshot", "Start with a company you know",
                          "Prices from Yahoo Finance. Pick any card to run the full audit."))
@@ -1958,6 +2195,11 @@ if not ss["ticker"]:
         present = {group_of.get(r["ticker"]) for r in ok_rows}
         groups = ["All"] + [g for g in LB_SECTORS if g in present]
         grp = st.pills("Sector", groups, default="All", key="lb_group", label_visibility="collapsed") or "All"
+        # Screener filters (Finviz-style), on numbers the leaderboard already has
+        picks = st.pills("Filters", list(LB_FILTERS), selection_mode="multi", key="lb_filters",
+                         label_visibility="collapsed",
+                         help="Narrow the list: each filter you pick must hold. " + " ".join(
+                             f"{k}: {d}." for k, (d, _) in LB_FILTERS.items())) or []
         c2, c_sort, c3 = st.columns([1.1, 1.9, 1.3], vertical_alignment="center")
         with c2:
             view = st.segmented_control("View", ["Table", "Map"], default="Table", key="lb_view",
@@ -1969,7 +2211,9 @@ if not ss["ticker"]:
         with c3:
             # always drawn (greyed out on the map, which shows everything), so the switch keeps its position when
             # you change view or sector and come back
-            shown = [r for r in ok_rows if grp == "All" or group_of.get(r["ticker"]) == grp]
+            in_grp = [r for r in ok_rows if grp == "All" or group_of.get(r["ticker"]) == grp]
+            shown = [r for r in in_grp if all(LB_FILTERS[k][1](r) for k in picks)]
+            n_pass = len(shown)
             _all_na = view != "Table" or len(shown) <= 10
             show_all = st.toggle("Show all", key="lb_all", disabled=_all_na) or _all_na
         if view == "Table" and sort_by != "Score":
@@ -1994,7 +2238,14 @@ if not ss["ticker"]:
             "cash": pct(r.get("oe_ni")),
             "flags": f"{r['red']} / {r['amber']}", "years": r["years"], "yield": pct(r.get("oe_yield")),
         } for r in shown]
-        if view == "Table":
+        if picks:
+            show(f"<div class='note'><b>{n_pass}</b> of {len(in_grp)} "
+                 f"{'companies' if grp == 'All' else html.escape(grp.lower()) + ' companies'} pass "
+                 f"{'the filter' if len(picks) == 1 else 'all ' + str(len(picks)) + ' filters'}"
+                 f"{'' if show_all or n_pass <= 10 else '; switch on Show all to see every one'}.</div>"
+                 if n_pass else "<div class='note'>No company here passes all of those filters. Try removing "
+                 "one, or pick another sector.</div>")
+        if view == "Table" and (items or not picks):
             show(ui.leaderboard_table(items))
         mins = max(0, int((time.time() - scored) / 60))
         ago = "just now" if mins < 2 else f"{mins} minutes ago" if mins < 90 else f"{round(mins / 60)} hours ago"
@@ -2170,6 +2421,8 @@ if load_error is not None:
     st.stop()
 
 st.query_params["ticker"] = ticker
+if "portfolio" in st.query_params:
+    del st.query_params["portfolio"]
 if not ss["recent"] or ss["recent"][0] != ticker:
     ss["recent"] = [ticker] + [t for t in ss["recent"] if t != ticker][:7]
 
@@ -2401,6 +2654,13 @@ def _sec(title: str, short: str | None = None) -> None:
 
 
 _sec("Verdict")
+_pdf: dict = {}  # filled in at the end of the report; the PDF itself is only built when someone asks for it
+
+
+def _pdf_bytes() -> bytes:
+    return pdfsummary.one_pager(_pdf)
+
+
 if _fscore and _fv and _fv["checks"]:
     _fp = sum(lv == "green" for lv, _, _ in _fv["checks"])
     show(ui.verdict_card(v_level, v_head, v_sub, _fp, len(_fv["checks"]), {
@@ -2409,6 +2669,10 @@ if _fscore and _fv and _fv["checks"]:
                 f"{_kind} view below"}))
 else:
     show(ui.verdict_card(v_level, v_head, v_sub, n_pass, len(flags), qscore, rank=_rank_verdict))
+with st.container(horizontal=True, gap="small", key="verdict_tools"):
+    st.download_button("Save a one-page PDF", _pdf_bytes, file_name=f"{ticker}_forensic_summary.pdf",
+                       mime="application/pdf", icon=":material/picture_as_pdf:", key="pdf_dl_verdict",
+                       on_click="ignore", help="The verdict, red flags and key numbers on one page, to print or send")
 if not financial:
     show(ui.plain_box(fx.plain_english(m, flags, company, val, cur)))
     # Car makers with a lending arm (Toyota, Ford, GM) put customer loans in receivables and leased cars in CapEx,
@@ -3421,8 +3685,11 @@ with tab_d:
                                f"free cash flow {fx.fmt_money(ttm['fcf'], cur)}.\n" if ttm else "")
                             + "\n## 10-K cross-examination", 1)
     with st.container(horizontal=True, gap="small"):
+        st.download_button("One-page summary (.pdf)", _pdf_bytes, file_name=f"{ticker}_forensic_summary.pdf",
+                           mime="application/pdf", type="primary", icon=":material/picture_as_pdf:",
+                           key="pdf_dl_export", on_click="ignore")
         st.download_button("Download report (.md)", report, file_name=f"{ticker}_forensic_audit.md",
-                           mime="text/markdown", type="primary", icon=":material/download:")
+                           mime="text/markdown", icon=":material/download:")
         st.download_button("Download (.txt)", report, file_name=f"{ticker}_forensic_audit.txt", mime="text/plain",
                            icon=":material/description:")
         st.download_button("Numbers for Excel (.csv)", fx.metrics_csv(m, currency),
@@ -3441,6 +3708,55 @@ with tab_d:
 
 _mark("10-K + export tabs")
 _jump.markdown(ui.jump_links(_SECS), unsafe_allow_html=True)
+_zone_word = {"green": "Safe zone", "amber": "Grey zone", "red": "Danger zone"}
+_last = m.iloc[-1]
+_pdf.update({
+    "company": company, "ticker": ticker, "years": f"{fy[0]}–{fy[-1]}" if fy else "", "currency": currency,
+    "source": data.get("source"), "url": f"{APP_URL}/?ticker={ticker}",
+    "price": (f"{fx.currency_prefix(price_ccy)}{mkt['price']:,.2f}" if mkt.get("price") else None),
+    "mcap": fx.fmt_money(mkt["market_cap"], fx.currency_prefix(price_ccy)) if mkt.get("market_cap") else None,
+    "sector": " · ".join(x for x in (sector, industry) if x) or None,
+    "rank": _rank_verdict if qscore else None,
+    "score": (qscore or {}).get("score") if qscore else (_fscore or {}).get("score"),
+    "band": (qscore or _fscore or {}).get("band"),
+    "score_label": ((qscore or {}).get("band") if qscore else f"{_kind} score" if _fscore else None),
+    "level": v_level, "head": v_head, "sub": v_sub,
+    "checks": (f"{n_pass} of {len(flags)} checks pass" if not financial else
+               f"{sum(lv == 'green' for lv, _, _ in _fv['checks'])} of {len(_fv['checks'])} checks pass"
+               if _fv and _fv.get("checks") else None),
+    "data_check": (fx.data_check_summary(data_check, list(m.index))[1].split(".")[0]
+                   if data_check is not None else None),
+    "flags": ([(f.level, f.title, f.detail) for f in flags] if not financial else
+              [(lv, t_, d_) for lv, t_, d_ in (_fv or {}).get("checks", [])]),
+    "numbers": [(lab, val_) for lab, val_ in (
+        ("Revenue, latest year", fx.fmt_money(_last.get("revenue"), cur)),
+        ("Net income, latest year", fx.fmt_money(_last.get("net_income"), cur)),
+        ("Owner earnings, latest year", None if financial else fx.fmt_money(_last.get("owner_earnings"), cur)),
+        ("Owner earnings ÷ net income, all years", None if financial or cum_ratio is None or pd.isna(cum_ratio)
+         else f"{cum_ratio:.0%}"),
+        ("Operating cash flow, latest year", fx.fmt_money(_last.get("ocf"), cur)),
+        ("Free cash flow, latest year", fx.fmt_money(_last.get("fcf"), cur)),
+        ("Accruals ratio, latest year", None if pd.isna(_last.get("accruals_ratio", float("nan")))
+         else f"{_last['accruals_ratio']:.1%}"),
+        ("CapEx ÷ operating cash flow", None if not _last.get("ocf") or pd.isna(_last.get("capex", float("nan")))
+         or _last["ocf"] <= 0 else f"{_last['capex'] / _last['ocf']:.0%}"),
+        ("Stock comp ÷ revenue", None if not _last.get("revenue") or pd.isna(_last.get("sbc", float("nan")))
+         else f"{_last['sbc'] / _last['revenue']:.1%}"),
+        ("Owner-earnings yield", f"{val['oe_yield']:.1%}" if val and pd.notna(val.get("oe_yield")) else None),
+        ("Price ÷ owner earnings", f"{val['p_oe']:.1f}x" if val and pd.notna(val.get("p_oe")) else None),
+        ("10-year Treasury", f"{mkt['treasury_10y']:.1%}" if mkt.get("treasury_10y") else None),
+    ) if val_ and val_ not in ("n/a", "–")],
+    "classic": [] if financial else [
+        ("Beneish M-Score", f"{mscore['score']:.2f}" if mscore else None,
+         f"{_zone_word.get(mscore['zone'], '')}: was profit dressed up?" if mscore else ""),
+        ("Altman Z-Score", f"{zscore['score']:.1f}" if zscore else None,
+         f"{_zone_word.get(zscore['zone'], '')}: how close to distress?" if zscore else ""),
+        ("Piotroski F-Score", f"{fscore['score']} / {fscore['out_of']}" if fscore else None,
+         f"{_zone_word.get(fscore['zone'], '')}: is the business getting stronger?" if fscore else "")],
+    "ttm": (f"Latest 12 months (to {ttm['end']:%-d %b %Y}, from the 10-Qs): owner earnings "
+            f"{fx.fmt_money(ttm['owner_earnings'], cur)} ({fx.fmt_x(ttm['oe_to_ni'])} net income), free cash flow "
+            f"{fx.fmt_money(ttm['fcf'], cur)}." if ttm else None),
+})
 show(ui.how_it_works() + ui.methodology() + ui.footer())
 send_search_list()
 if st.query_params.get("timing"):

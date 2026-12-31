@@ -594,6 +594,41 @@ def leaderboard_table(items: list[dict]) -> str:
     return f'<div class="lbwrap"><table class="lb"><thead>{head}</thead><tbody>{"".join(rows)}</tbody></table></div>'
 
 
+def portfolio_table(items: list[dict]) -> str:
+    """The portfolio check: one row per holding, weakest first, with its biggest issue spelled out. Banks, REITs
+    and insurers carry their own score (marked); a company that couldn't be checked says why."""
+    def pct(v):
+        return "–" if v is None or v != v else f"{v:.1%}" if abs(v) < 0.1 else f"{v:.0%}"
+    rows = []
+    for i, it in enumerate(items, 1):
+        co = (f'<div class="lb-co">{logo_tag(it["logo"], it["name"], "logo", it.get("light", False))}'
+              f'<div style="min-width:0"><a href="{e(it["link"])}" target="_top">{e(it["ticker"])}</a> '
+              f'<span class="sub">{e(it["name"])}</span></div></div>')
+        if it.get("error"):
+            rows.append(f'<tr><td class="rk">{i}</td><td>{co}</td><td colspan="6" class="muted">'
+                        f'{e(it["error"])}</td></tr>')
+            continue
+        sc = it["score"]
+        if sc is None:
+            score = '<span class="muted">not scored</span>'
+        else:
+            band = "Strong" if sc >= 8 else "Solid" if sc >= 6 else "Mixed" if sc >= 4 else "Weak"
+            kind = "" if it["kind"] in (None, "main") else f'<span class="lb-band">{e(it["kind"])} score</span>'
+            score = (f'<div class="lb-sc"><b>{sc:.1f}</b><span class="lb-bar" aria-hidden="true"><i class="{band}" '
+                     f'style="width:{sc * 10:.0f}%"></i></span><span class="lb-band">{band}</span>{kind}</div>')
+        main = it["kind"] in (None, "main")
+        issue = e(it["issue"]) if it["issue"] else '<span class="muted">–</span>'
+        rows.append(
+            f'<tr><td class="rk">{i}</td><td>{co}</td><td>{score}</td>'
+            f'<td><span class="pill {e(it["level"])}">{e(it["head"]) or "–"}</span></td><td>{issue}</td>'
+            f'<td class="num">{pct(it["cash"]) if main else "–"}</td><td class="num">{e(it["flags"] or "–")}</td>'
+            f'<td class="num">{pct(it["yield"]) if main else "–"}</td></tr>')
+    head = ("<tr><th>#</th><th>Company</th><th>Score / 10</th><th>Verdict</th><th>Biggest issue</th>"
+            "<th>Cash backing</th><th>Red / amber</th><th>Owner-earnings yield</th></tr>")
+    return (f'<div class="lbwrap"><table class="lb pf"><thead>{head}</thead><tbody>{"".join(rows)}</tbody>'
+            f'</table></div>')
+
+
 def section_head(kicker: str, title: str, sub: str = "", center: bool = False, anchor: str = "") -> str:
     a = f' id="{anchor}"' if anchor else ""
     return (f'<div class="section{" center" if center else ""}"{a}><div class="kicker">{kicker}</div>'
