@@ -1207,6 +1207,7 @@ def set_vs(a: str | None, b: str | None):
     """Head-to-head view of two companies (typed as 'AAPL vs MSFT' or 'coca cola vs pepsi', picked in the compare
     boxes, or opened as ?vs=AAPL,MSFT). Names are turned into tickers on the page itself (resolve_side)."""
     ss["vs"], ss["ticker"] = [(a or "").strip() or None, (b or "").strip() or None], None
+    ss.pop("vs_note", None)
     ss.pop("search_q", None)
     if "ticker" in st.query_params:
         del st.query_params["ticker"]
@@ -1609,10 +1610,15 @@ def battle_page(a: str | None, b: str | None):
         chip_row([], "chips_vs_nav", home=True, compare=False)
     show(ui.sec("01", f"Head to head: {a} vs {b}" if a and b else "Head to head: pick two companies"))
     pick_pair("cmp_page", a, b)
-    if same:
-        st.info(f"{a} and {twin} are two share classes of the same company, with one set of accounts, so there's "
-                "nothing to compare. Pick a different company for the second box." if twin else
-                "That's the same company twice. Pick a different one for the second box.", icon=":material/info:")
+    if same:  # kept until the pair changes: the page reruns once right after loading, and the note must survive
+        ss["vs_note"] = ((a, None), f"{a} and {twin} are two share classes of the same company, with one set of "
+                         "accounts, so there's nothing to compare. Pick a different company for the second box."
+                         if twin else "That's the same company twice. Pick a different one for the second box.")
+    _note = ss.get("vs_note")
+    if _note and _note[0] == (a, b):
+        st.info(_note[1], icon=":material/info:")
+    elif _note:
+        ss.pop("vs_note", None)
     if not (a and b):
         show("<p class='muted'>Type a company name or ticker in each box and pick it from the list. The comparison "
              "opens as soon as both are chosen: scores, cash backing, red flags, valuation and how each stock moves, "
