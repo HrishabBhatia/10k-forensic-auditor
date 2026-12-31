@@ -283,6 +283,24 @@ ok(not at.exception and "Each tile is a company" in _mp and 'class="rk"' not in 
    "the leaderboard's Map view draws a treemap instead of the table")
 at.button_group(key="lb_view").set_value("Table").run()
 ok(not at.exception and text(at).count('class="rk"') == 200, "switching back to Table brings the rows back")
+# Screener filters: each one narrows the list, and the note says how many pass
+_all_rows = re.findall(r'<td class="num">(\d+) / (\d+)</td>', text(at))
+_want = sum(int(a) == 0 for a, _ in _all_rows)
+at.button_group(key="lb_filters").set_value(["No red flags"]).run()
+_f1 = text(at)
+_n1 = re.search(r"<b>(\d+)</b> of 200 companies pass the filter", _f1)
+_kept = re.findall(r'<td class="num">(\d+) / (\d+)</td>', _f1)
+ok(not at.exception and len(_all_rows) == 200 and (
+    (_n1 is not None and int(_n1.group(1)) == _want and len(_kept) == _want and all(int(a) == 0 for a, _ in _kept))
+    or (_want == 0 and "No company here passes" in _f1)),
+   f"the 'No red flags' filter keeps exactly the {_want} companies without a red flag, and says so")
+at.button_group(key="lb_filters").set_value(["No red flags", "Score 8+"]).run()
+_f2 = text(at)
+_sc2 = [float(x) for x in re.findall(r'<div class="lb-sc"><b>(\d+\.\d)</b>', _f2)]
+ok(not at.exception and all(x >= 8 for x in _sc2) and ("pass all 2 filters" in _f2 or "No company here passes" in _f2),
+   "two filters together keep only rows that pass both")
+at.button_group(key="lb_filters").set_value([]).run()
+ok(not at.exception and text(at).count('class="rk"') == 200, "clearing the filters brings every row back")
 at = fresh("COST")
 _md = text(at)
 ok(any("scatterpolar" in c.proto.spec for c in at.get("plotly_chart")), "the Scores tab draws the score's shape (radar)")
@@ -361,6 +379,30 @@ ok(not _v.exception and any("two share classes of the same company" in i.value f
    "the share-class note survives the follow-up rerun")
 at = fresh("COST")
 ok("On this page" in text(at) and 'href="#s01"' in text(at), "reports open with jump links to their sections")
+
+# Portfolio check: the home box, the page, unknown entries, the shareable link
+at = fresh()
+ok("Check all your holdings at once" in text(at), "the home page has a portfolio box")
+_p = AppTest.from_file(H, default_timeout=180); _p.query_params["portfolio"] = "AAPL,MSFT,coca cola,ZZZZ"; _p.run()
+_pt = text(_p)
+ok(not _p.exception and "Your portfolio: 4 companies" in _pt and 'class="lb pf"' in _pt and "KO" in _pt,
+   "?portfolio= checks every holding, names included (coca cola is KO)")
+ok(("Couldn&#x27;t find" in _pt or "Couldn't find" in _pt) and "ZZZZ" in _pt,
+   "an unknown entry gets a row saying it couldn't be found")
+ok(re.search(r"<b>\d+ of \d+</b> ha(s|ve) a red flag", _pt) is not None and "Average score" in _pt,
+   "the portfolio check opens with how many holdings have a red flag and the average score")
+_rows = re.findall(r'<td class="rk">(\d+)</td>', _pt)
+_scs = [float(x) for x in re.findall(r'<div class="lb-sc"><b>(\d+\.\d)</b>', _pt)]
+ok(_rows[:4] == ["1", "2", "3", "4"] and _scs == sorted(_scs), "holdings are listed weakest first")
+ok(any(b.key == "pf_csv" for b in _p.get("download_button")) and "?portfolio=AAPL,MSFT,KO,ZZZZ" in " ".join(
+    c.value for c in _p.code), "the check can be downloaded and shared as a link")
+_p = AppTest.from_file(H, default_timeout=120); _p.session_state["portfolio"] = []; _p.run()
+ok(not _p.exception and "Check your portfolio" in text(_p) and any(b.key == "pf_try_btn" for b in _p.button),
+   "the empty portfolio page explains itself and offers an example")
+at = fresh("COST")
+ok({"pdf_dl_verdict", "pdf_dl_export"} <= {b.key for b in at.get("download_button")},
+   "every report offers a one-page PDF, under the verdict and in Export")
+ok(any(b.key == "chips_recent__pf" for b in at.button), "the report's top bar has a Portfolio button")
 
 # Half-made compare links land on the compare page; BRK/B means BRK-B
 _v = AppTest.from_file(H, default_timeout=120); _v.query_params["vs"] = "AAPL"; _v.run()

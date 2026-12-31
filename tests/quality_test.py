@@ -902,5 +902,15 @@ ok(fx.financial_score(_bm, fx.financial_view(_bm, "Life insurer", {"premiums": _
 ok(fx.financial_score(_bm.iloc[:1], {"rows": [], "checks": []}, "Bank") is None,
    "no score when there's too little to measure")
 
+# Round 19: the one-page PDF
+import pdfsummary  # noqa: E402
+_pdf = pdfsummary.one_pager({"company": "Test Co", "ticker": "TST", "url": "https://x", "score": 7.2, "band": "Solid",
+                             "level": "green", "head": "Cash-backed", "sub": "Profit turns into cash.",
+                             "flags": [("red", "Receivables", "Rising faster than sales.")],
+                             "numbers": [("Revenue, latest year", "$1.0B")], "classic": [("Altman Z-Score", "3.1", "Safe")]})
+ok(_pdf[:5] == b"%PDF-" and _pdf.count(b"/Type /Page\n") + _pdf.count(b"/Type /Page ") + _pdf.count(b"/Type /Page>") >= 1
+   and len(_pdf) < 200_000, f"the one-page PDF builds ({len(_pdf):,} bytes)")
+ok(b"/FontFile2" in _pdf and b"CIDFontType2" in _pdf, "the PDF embeds TrueType fonts (no font-type mismatch)")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
