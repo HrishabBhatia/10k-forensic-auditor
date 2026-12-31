@@ -56,6 +56,9 @@ sharecard = _load("sharecard")
 ui = _load("ui")
 
 _T0 = time.perf_counter()
+# A visit's first run (see _search_list): every search box on the page leaves the big company list for later
+_TK_FIRST_RUN = not st.session_state.get("_tk_painted")
+st.session_state["_tk_painted"] = True
 _MARKS: list[tuple[str, float]] = []
 
 
@@ -1386,6 +1389,15 @@ def _noop():
     pass
 
 
+def _search_list() -> list | None:
+    """The full company list for the search boxes, once per visit. Not on a visit's very first run: the list is
+    about 10,000 names and went out ahead of everything below the search box, holding the page back by about a
+    second. The box asks for it right after the first paint (the 'need' trigger) and gets it on that run."""
+    if ss.get("_tk_sent") or _TK_FIRST_RUN:
+        return None
+    return ticker_universe(secret("SEC_USER_AGENT"))
+
+
 def search_bar(compact: bool) -> dict:
     """Live search (suggestions with logos as you type) plus the settings popover."""
     with st.container(key="searchbar_compact" if compact else "searchbar"):
@@ -1393,7 +1405,7 @@ def search_bar(compact: bool) -> dict:
         with c_search:
             # The ~8,000-company list (~270 KB) goes to the browser once per session; the search box keeps it and
             # asks again ("need") if it ever renders without it.
-            universe = None if ss.get("_tk_sent") else ticker_universe(secret("SEC_USER_AGENT"))
+            universe = _search_list()
             res = _ticker_search_component()(
                 key="tk_band" if compact else "tk_hero",
                 data={"list": universe, "popular": POPULAR_SEARCH, "scores": search_scores(),
@@ -1460,7 +1472,7 @@ def vs_row(pairs: list[tuple[str, str]], key: str, label: str | None = None, lig
 def side_picker(state_key: str, placeholder: str) -> bool:
     """One of the compare page's two boxes: the same live search as the main bar (names, tickers, logos), but
     picking a company fills the box instead of opening its report. True when this run changed the pick."""
-    universe = None if ss.get("_tk_sent") else ticker_universe(secret("SEC_USER_AGENT"))
+    universe = _search_list()
     res = _ticker_search_component()(
         key=f"{state_key}_box",
         data={"list": universe, "popular": POPULAR_SEARCH, "scores": search_scores(), "placeholder": placeholder,
@@ -1574,7 +1586,14 @@ def battle_page(a: str | None, b: str | None):
     a = resolve_side(a) if a else None  # already tickers when routed below; names when called directly
     b = resolve_side(b) if b else None
     same = bool(a and b and a == b)
+    if not same and a and b:  # GOOGL and GOOG, BRK-A and BRK-B: two share classes, one set of accounts
+        try:
+            smap = fx.sec_ticker_map(secret("SEC_USER_AGENT"))
+            same = smap.get(a) is not None and smap.get(a) == smap.get(b)
+        except Exception:
+            pass
     if same:
+        twin = b if b != a else None
         b = None
     ss["vs"] = [a, b]
     if a and b:
@@ -1591,7 +1610,9 @@ def battle_page(a: str | None, b: str | None):
     show(ui.sec("01", f"Head to head: {a} vs {b}" if a and b else "Head to head: pick two companies"))
     pick_pair("cmp_page", a, b)
     if same:
-        st.info("That's the same company twice. Pick a different one for the second box.", icon=":material/info:")
+        st.info(f"{a} and {twin} are two share classes of the same company, with one set of accounts, so there's "
+                "nothing to compare. Pick a different company for the second box." if twin else
+                "That's the same company twice. Pick a different one for the second box.", icon=":material/info:")
     if not (a and b):
         show("<p class='muted'>Type a company name or ticker in each box and pick it from the list. The comparison "
              "opens as soon as both are chosen: scores, cash backing, red flags, valuation and how each stock moves, "
@@ -2318,10 +2339,15 @@ if (qscore and _lbr and cfg["src_key"] == "Auto" and years == 4 and capex_basis 
 
 _mark("header")
 _SECN = iter(range(1, 30))  # sections are numbered as they appear (some only show when they apply)
+_SECS: list[tuple[str, str]] = []  # (short name, anchor) of each section drawn, for the jump links
+_jump = st.empty()  # "On this page" links, filled in once every section has been drawn
 
 
-def _sec(title: str) -> None:
-    show(ui.sec(f"{next(_SECN):02d}", title))
+def _sec(title: str, short: str | None = None) -> None:
+    n = next(_SECN)
+    anchor = f"s{n:02d}"
+    _SECS.append((short or title.split(":")[0], anchor))
+    show(ui.sec(f"{n:02d}", title, anchor))
 
 
 _sec("Verdict")
@@ -2506,7 +2532,7 @@ if qscore:
         _bg(score_cards, *_card_args)
     except Exception:
         _card_args = None
-_sec("Second opinion: classic forensic scores")
+_sec("Second opinion: classic forensic scores", "Classic scores")
 with st.container(key="scores"):
     s1, s2, s3, s4 = st.columns(4)
     if mscore:
@@ -2673,7 +2699,7 @@ def sector_section():
                  + "".join(f"<td class='num'>{fmt(p.get(key), kind)}</td>" for p in peers) + f"<td>{read}</td></tr>")
     if not body:
         return
-    _sec(f"Against its sector: {_sector}")
+    _sec(f"Against its sector: {_sector}", "Sector")
     show(f"<p>{html.escape(company)} next to the {len(rows)} other {_sector.lower()} companies on the home page's "
          "leaderboard, and the three closest to it in size. Accounting that looks alarming in one industry is normal "
          "in another, so this is the fair comparison.</p>"
@@ -2704,7 +2730,7 @@ def sector_section():
 sector_section()
 
 if val:
-    _sec("Valuation at today's price")
+    _sec("Valuation at today's price", "Valuation")
     valuation_row()
     with st.expander("What's priced in? Reverse DCF and a fair-value range", icon=":material/calculate:"):
         priced_in()
@@ -2719,7 +2745,7 @@ def trading_section():
     tc = fx.trading_context(closes, load_bench(), (frec or {}).get("earnings"))
     if not tc:
         return
-    _sec("Trading context: how it moves")
+    _sec("Trading context: how it moves", "Trading")
     with st.container(key="trade"):
         t1, t2, t3, t4 = st.columns(4)
     hv30, hv1y, beta = tc.get("hv30"), tc.get("hv1y"), tc.get("beta")
@@ -3361,6 +3387,7 @@ with tab_d:
         st.markdown(report)
 
 _mark("10-K + export tabs")
+_jump.markdown(ui.jump_links(_SECS), unsafe_allow_html=True)
 show(ui.how_it_works() + ui.methodology() + ui.footer())
 if st.query_params.get("timing"):
     _prev = 0.0

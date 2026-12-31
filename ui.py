@@ -211,6 +211,12 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 .v-rank {font-size:.8rem; font-weight:650; color:var(--blue); margin-top:4px;}
 .vs-head {display:flex; align-items:center; gap:12px; margin:6px 0 10px; font-size:1.05rem;}
 .st-key-hist_sync {position:absolute !important; width:0; height:0; overflow:hidden; margin:0; padding:0;}
+.jump {display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; margin:2px 0 4px; font-size:.84rem;}
+.jump span {color:var(--muted); font-weight:600; margin-right:2px;}
+.jump a {color:var(--text) !important; text-decoration:none !important; border:1px solid var(--line); background:#fff;
+  border-radius:999px; padding:3px 10px; font-weight:600; transition:border-color .15s, color .15s;}
+.jump a:hover {border-color:var(--blue); color:var(--blue) !important;}
+.sec {scroll-margin-top:14px;}
 .vs-mid {text-align:center; font-weight:800; color:var(--muted); letter-spacing:.04em; text-transform:uppercase;
   font-size:.8rem;}
 .vs-logo {width:40px; height:40px; border-radius:10px; flex:none; padding:5px; border:1px solid var(--line);
@@ -748,8 +754,17 @@ def company_header(company: str, ticker: str, tags: list[str], source: str, logo
     )
 
 
-def sec(num: str, title: str) -> str:
-    return f'<div class="sec"><span class="num">{num}</span>{e(title)}</div>'
+def sec(num: str, title: str, anchor: str | None = None) -> str:
+    aid = f' id="{e(anchor)}"' if anchor else ""
+    return f'<div class="sec"{aid}><span class="num">{num}</span>{e(title)}</div>'
+
+
+def jump_links(sections: list[tuple[str, str]]) -> str:
+    """A row of links to the report's sections, so a long page doesn't have to be scrolled to find one."""
+    if len(sections) < 3:
+        return ""
+    links = "".join(f'<a href="#{e(a)}">{e(name)}</a>' for name, a in sections)
+    return f'<nav class="jump" aria-label="On this page"><span>On this page</span>{links}</nav>'
 
 
 def verdict_card(level: str, head: str, sub: str, passed: int, total: int, score: dict | None = None,
