@@ -471,7 +471,8 @@ ok(rp8["years"][y8.index[0]]["capex"] == "alt" and rp8["years"][y8.index[1]]["ca
 lvl8, line8 = fx.data_check_summary(rp8, list(y8.index))
 ok(lvl8 == "green" and "differently named line" in line8, f"alternate matches read as agreement: {line8}")
 _, rp8b = fx.reconcile(y8, sec8)
-ok(rp8b["years"][y8.index[0]]["revenue"] == "differs", "without the alternate lines the same figure is flagged")
+ok(rp8b["years"][y8.index[0]]["revenue"] == "differs" and not rp8b["corrected"],
+   "without the alternate lines half the figures disagree, so they're flagged rather than swapped")
 
 
 def _fin(**cols):
@@ -932,6 +933,85 @@ _many = pdfsummary.one_pager({"ticker": "T", "score": 4.0, "band": "Mixed", "lev
 ok(_many.count(b"/Type /Page\n") + _many.count(b"/Type /Page ") + _many.count(b"/Type /Page>") <= 1,
    "a crowded PDF still fits one page")
 ok(len(pdfsummary.one_pager({"ticker": "X"})) > 5000, "the PDF builds from almost nothing")
+
+# --- January 2027 accuracy round: the filing's figure replaces Yahoo's where they differ unexplained ------------
+ci = pd.DatetimeIndex(["2023-12-31", "2024-12-31", "2025-12-31"])
+yc2 = pd.DataFrame({"revenue": [100e9, 110e9, 120e9], "net_income": [10e9, 11e9, 12e9], "ocf": [14e9, 15e9, 16e9],
+                    "capex": [-5e9, -9.2e9, -6e9], "total_assets": [200e9, 210e9, 220e9],
+                    "shares": [2.0e9, 1.98e9, 1.96e9]}, index=ci)  # 2024 CapEx includes a $3.7B acquisition
+sc2 = pd.DataFrame({"revenue": [100e9, 110e9, 120e9], "net_income": [10e9, 11e9, 12e9], "ocf": [14e9, 15e9, 17e9],
+                    "capex": [5e9, 5.5e9, 6e9], "total_assets": [200e9, 210e9, 220e9],
+                    "shares": [1.0e9, 0.99e9, 0.98e9], "net_income_disc": [np.nan, np.nan, 0.8e9]}, index=ci)
+f2, r2 = fx.reconcile(yc2, sc2)
+ok(f2.at[ci[1], "capex"] == -5.5e9 and r2["years"][ci[1]]["capex"] == "corrected",
+   "Yahoo CapEx that folds in an acquisition is replaced by the filing's property spending")
+ok(f2.at[ci[2], "ocf"] == 16e9 and r2["years"][ci[2]]["ocf"] == "differs",
+   "in a divestiture year the operating cash flow is compared but not replaced")
+ok(list(f2["shares"]) == [1.0e9, 0.99e9, 0.98e9], "a share count off by a split factor in every year takes the filing's row")
+ok(any(x["item"] == "shares" for x in r2["corrected"]), "the share correction is recorded")
+lv2, ln2 = fx.data_check_summary(r2, list(ci))
+ok(lv2 == "amber" and "now use the filing's" in ln2 and "capex" in ln2 and "share count" in ln2
+   and "1 of 15 key figures differ" in ln2, f"summary line reports corrections and what still differs: {ln2}")
+m2 = fx.compute_metrics(f2.assign(**{c: np.nan for c in ("da", "sbc", "change_wc") if c not in f2}), "total") \
+    if False else None
+yc3 = yc2.copy(); yc3.loc[ci[1], "capex"] = -5.52e9  # within 2%: untouched
+f3, r3 = fx.reconcile(yc3, sc2.assign(shares=[2.0e9, 1.98e9, 1.96e9]))
+ok(f3.at[ci[1], "capex"] == -5.52e9 and not any(x["item"] == "capex" for x in r3["corrected"]),
+   "a figure within 2% of the filing keeps Yahoo's number")
+ok(list(f3["shares"]) == [2.0e9, 1.98e9, 1.96e9], "matching share counts are left alone")
+ok(fx.data_check_summary(r3, list(ci))[0] == "amber" or "now use" not in fx.data_check_summary(r3, list(ci))[1],
+   "no correction, no correction wording")
+
+_f4, _r4 = fx.reconcile(yc2.assign(shares=[741e6, 732e6, 722e6]), sc2.assign(shares=[741.0, 732.0, 722.0]))
+ok(list(_f4["shares"]) == [741e6, 732e6, 722e6], "a filing that tags shares in millions never replaces the real count")
+_f5, _ = fx.reconcile(yc2.assign(shares=[4.5e9, 4.4e9, 4.3e9]), sc2.assign(shares=[0.45e9, 4.4e9, 4.3e9]))
+ok(list(_f5["shares"]) == [4.5e9, 4.4e9, 4.3e9], "one old pre-split year in the filing doesn't replace the row")
+
+_other = sc2.assign(revenue=[60e9, 64e9, 70e9], net_income=[4e9, 5e9, 6e9], ocf=[7e9, 8e9, 9e9], capex=[2e9, 2e9, 3e9],
+                    total_assets=[90e9, 95e9, 99e9])
+_f6, _r6 = fx.reconcile(yc2, _other)
+ok(_f6.at[ci[1], "capex"] == -9.2e9 and not _r6["corrected"] and list(_f6["shares"]) == list(yc2["shares"]),
+   "when most figures disagree (another registrant or accounting basis) nothing is swapped")
+
+# SEC D&A: the fullest total per year, not the first tag found (Valero tags $45M under DepreciationAndAmortization)
+def _facts(tag_vals):
+    g = {}
+    for tag, vals in tag_vals.items():
+        g[tag] = {"units": {"USD": [{"start": f"{y - 1}-01-01", "end": f"{y - 1}-12-31", "val": v, "form": "10-K",
+                                     "fy": y, "fp": "FY", "filed": f"{y}-02-20", "accn": f"0000-{y}"}
+                                    for y, v in vals.items()]}}
+    return {"facts": {"us-gaap": g}}
+_base = {"NetIncomeLoss": {2024: 8e9, 2025: 9e9, 2026: 10e9},
+         "NetCashProvidedByUsedInOperatingActivities": {2024: 11e9, 2025: 12e9, 2026: 13e9},
+         "Revenues": {2024: 100e9, 2025: 110e9, 2026: 120e9}}
+_vi, _vb, _vc = fx.statements_from_companyfacts(_facts({**_base, "DepreciationAndAmortization": {2024: 45e6, 2025: 43e6, 2026: 45e6},
+                                                        "DepreciationAmortizationAndAccretionNet": {2024: 2.47e9, 2025: 2.70e9, 2026: 2.77e9}}))
+_vf = fx.build_financials(_vi, _vb, _vc)
+ok(abs(_vf["da"].iloc[-1] - 2.77e9) < 1e6 and abs(_vf["da"].iloc[0] - 2.47e9) < 1e6,
+   f"SEC D&A takes the cash-flow total, not a narrow piece tagged with a broad name ({list(_vf['da'])})")
+_ai, _ab, _ac = fx.statements_from_companyfacts(_facts({**_base, "Depreciation": {2024: 1e9, 2025: 1.1e9, 2026: 1.2e9},
+                                                        "AmortizationOfIntangibleAssets": {2024: 3e9, 2025: 3e9, 2026: 3e9}}))
+ok(abs(fx.build_financials(_ai, _ab, _ac)["da"].iloc[-1] - 4.2e9) < 1e6,
+   "depreciation plus intangible amortisation still adds up when there's no total (Broadcom)")
+
+# A new holding company with no XBRL of its own: its predecessor's filings (ExxonMobil Holdings -> Exxon Mobil)
+_calls = []
+_orig_get, _orig_cik = fx._sec_get, fx.sec_cik
+class _R:
+    def __init__(s, j): s._j, s.content = j, b"{}"
+    def json(s): return s._j
+def _fake_get(url, ua=None, timeout=30):
+    _calls.append(url)
+    if "CIK0002115436" in url:
+        raise RuntimeError("404 no XBRL yet")
+    return _R(_facts({**_base, "DepreciationDepletionAndAmortization": {2024: 1e9, 2025: 1e9, 2026: 1e9}}))
+fx._sec_get, fx.sec_cik = _fake_get, lambda t, ua=None: 2115436
+try:
+    _xi = fx.sec_statements("XOM", "test")[0]
+    ok(len(_xi.columns) == 3 and any("CIK0000034088" in u for u in _calls),
+       "a new holding company's statements come from its predecessor's filings")
+finally:
+    fx._sec_get, fx.sec_cik = _orig_get, _orig_cik
 
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)
