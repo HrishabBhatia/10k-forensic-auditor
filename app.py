@@ -2895,6 +2895,21 @@ mscore = None if financial else fx.beneish_m(m)
 zscore = None if financial else fx.altman_z(m, mcap_fin)
 fscore = None if financial else fx.piotroski_f(m)
 qscore = None if financial else fx.quality_score(m, flags, mscore, zscore, fscore, v_level)
+if st.query_params.get("figures") == "json":
+    # The exact yearly figures behind this report, as plain JSON, so they can be checked line by line against the
+    # SEC filings (public data only; like ?lb=json for the leaderboard)
+    import json as _json
+    _cols = ["revenue", "net_income", "ocf", "capex", "sbc", "owner_earnings", "receivables", "inventory",
+             "total_assets", "shares", "long_term_debt", "gross_margin", "accruals_ratio"]
+    _fig = {"ticker": ticker, "source": data.get("source"), "currency": currency, "financial": bool(financial),
+            "price": mkt.get("price"), "price_currency": price_ccy, "market_cap": mkt.get("market_cap"),
+            "market_cap_fin": mcap_fin, "score": (qscore or {}).get("score"), "oe_ni": cum_ratio,
+            "data_check": fx.data_check_summary(data_check, list(m.index))[1] if data_check is not None else None,
+            "sec_newer": str(data_check.get("sec_newer"))[:10] if data_check and data_check.get("sec_newer") else None,
+            "years": {str(d)[:10]: {c: (None if pd.isna(m.at[d, c]) else round(float(m.at[d, c]), 4))
+                                    for c in _cols if c in m.columns} for d in m.index}}
+    st.code(_json.dumps(_fig, default=str), language=None)
+    st.stop()
 # Where it stands on the home-page leaderboard (same settings only, so the numbers compare): its rank overall and in
 # its sector when it's on the board, or where it would rank when it isn't. All from the shared leaderboard in memory.
 _rank = _rank_line = _rank_verdict = _sector = None
