@@ -2044,8 +2044,8 @@ def _pf_mix_list(rows: list[dict], wts: dict | None) -> list[tuple[str, float]]:
 
 def _pf_alternatives(rows: list[dict], held: set) -> list[tuple[dict, list[dict]]]:
     """For each holding with a red flag or a score under 5 (weakest first, up to five): the leaderboard's
-    highest-scoring companies in the same sector, with no red flags and at least 1.5 points better. Companies
-    scored on the cash-flow checks only; banks, REITs and insurers are judged on other lines."""
+    highest-scoring companies in the same sector and of similar size, with no red flags and at least 1.5 points
+    better. Companies scored on the cash-flow checks only; banks, REITs and insurers are judged on other lines."""
     s_ = _lb_state()
     lbr = s_.get("rows") if s_.get("version") == fx.SCORE_VERSION else None
     if not lbr:
@@ -2061,8 +2061,14 @@ def _pf_alternatives(rows: list[dict], held: set) -> list[tuple[dict, list[dict]
         sec_ = LB_SECTOR.get(r["ticker"]) or r.get("sector")
         if not sec_:
             continue
+        hm = r.get("mcap") if r.get("cur") in (None, "USD") else None  # sizes compared in dollars only
+
+        def rank(c, hm=hm):  # best score first, but a company nearer in size beats a slightly higher score
+            cm = c.get("mcap") if c.get("cur") in (None, "USD") else None
+            gap = abs(np.log10(cm / hm)) if hm and cm and hm > 0 and cm > 0 else 1.0
+            return -(c["score"] - 0.8 * gap)
         cands = sorted((c for c in pool if LB_SECTOR.get(c["ticker"]) == sec_
-                        and c["score"] >= max(7.0, r["_score"] + 1.5)), key=lambda c: -c["score"])[:3]
+                        and c["score"] >= max(7.0, r["_score"] + 1.5)), key=rank)[:3]
         if cands:
             out.append((r, cands))
         if len(out) == 5:
