@@ -2913,7 +2913,11 @@ if st.query_params.get("figures") == "json":
                                     for c in _cols if c in m.columns} for d in m.index},
             "sec": {d: v for d, v in (m.attrs.get("sec_vals") or {}).items()
                     if any(abs((pd.Timestamp(d) - y).days) <= 10 for y in m.index)}}
-    st.code(_json.dumps(_fig, default=str), language=None)
+    def _clean(v):  # NaN isn't valid JSON (loss-making companies have no cash-backing ratio): write null
+        if isinstance(v, dict):
+            return {k: _clean(x) for k, x in v.items()}
+        return None if isinstance(v, float) and not np.isfinite(v) else v
+    st.code(_json.dumps(_clean(_fig), default=str), language=None)
     st.stop()
 # Where it stands on the home-page leaderboard (same settings only, so the numbers compare): its rank overall and in
 # its sector when it's on the board, or where it would rank when it isn't. All from the shared leaderboard in memory.
