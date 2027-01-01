@@ -777,11 +777,12 @@ def _daily_closes(symbol: str) -> pd.Series | None:
 
 @st.cache_data(ttl=3600, max_entries=200, show_spinner=False)
 def audit_cached(ticker: str, source: str, latest: str, n_years: int, years: int, basis: str, has_backup: bool,
-                 version: str, _inc, _bal, _cf, _backup, _alts) -> pd.DataFrame:
+                 version: str, code: float, _inc, _bal, _cf, _backup, _alts) -> pd.DataFrame:
     """The audit (owner earnings, accruals, the cross-check against the filings) for one company and setting.
     It's 0.3 to 0.6 seconds of number crunching that used to be redone on every rerun of the page; the key is the
     company, its data source and latest year, and the settings (the frames themselves aren't hashed). Keeps the
-    filing's own figures next to the result (attrs "sec_vals") for ?figures=json."""
+    filing's own figures next to the result (attrs "sec_vals") for ?figures=json. `code` is when forensics.py last
+    changed, so a fix to the calculations shows at once instead of after the cached audits expire."""
     return fx.audit(_inc, _bal, _cf, years=years, capex_basis=basis, backup=_backup, backup_alts=_alts)
 
 
@@ -2616,7 +2617,7 @@ try:
             pass
     _mark("SEC filing data")
     m = audit_cached(ticker, data.get("source") or "", str(list(data["inc"].columns[:1])), len(data["inc"].columns),
-                     years, capex_basis, _backup is not None, fx.SCORE_VERSION,
+                     years, capex_basis, _backup is not None, fx.SCORE_VERSION, getattr(fx, "_FILE_MTIME", 0.0),
                      data["inc"], data["bal"], data["cf"], _backup, _alts)
     _mark("audit")
 except Exception as e:
