@@ -1884,9 +1884,13 @@ def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL
     disc_years = set()
     if "net_income_disc" in sec.columns:
         disc_years = {s for s in sec.index if pd.notna(sec.at[s, "net_income_disc"]) and sec.at[s, "net_income_disc"] != 0}
+    # All years or none: if the filing lacks an item for a year Yahoo has (Valero stopped using its CapEx tag in its
+    # 2025 10-K), correcting the other years would mix two definitions in one trend and fake a jump
+    partial = {m for m in CORRECT_ITEMS
+               if any(pd.notna(val(fin, d, m)) and (d not in amap or pd.isna(val(sec, amap[d], m))) for d in fin.index)}
     for x in list(rep["diffs"]) if same_company else []:
         m, d = x["item"], x["date"]
-        if m not in CORRECT_ITEMS:
+        if m not in CORRECT_ITEMS or m in partial:
             continue
         s = amap[d]
         if m in ("ocf", "revenue") and s in disc_years:
