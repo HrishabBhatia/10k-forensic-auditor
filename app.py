@@ -497,7 +497,11 @@ def load_market(ticker: str) -> dict:
         if ctx is not None:
             add_script_run_ctx(threading.current_thread(), ctx)
         return yahoo_shares_cached(ticker)
-    f_sh = _profile_pool().submit(shares_part)
+    # its own thread: the shared profile pool can be full of Yahoo profile calls hanging on retries (after a restart,
+    # while the leaderboard rescores), and queueing behind them made every report wait for the 8-second limit
+    _sh_ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yahoo-shares")
+    f_sh = _sh_ex.submit(shares_part)
+    _sh_ex.shutdown(wait=False)
     pr = price_part()
     try:
         prof = f_prof.result(timeout=max(0.8, PROFILE_WAIT - (time.monotonic() - t0)))
@@ -512,7 +516,7 @@ def load_market(ticker: str) -> dict:
         out["market_cap"] = float(cap)
     elif pr.get("price"):
         try:  # market cap needs the share count (fetched alongside the price); keep the price if that part fails
-            sh = f_sh.result(timeout=8)
+            sh = f_sh.result(timeout=4)
             if sh:
                 out["market_cap"] = sh * pr["price"] * _PENCE.get(pr.get("price_currency"), 1)
         except Exception:
