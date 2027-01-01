@@ -427,8 +427,10 @@ ok(not _v.exception and any("has nothing to compare yet" in w.value for w in _v.
 
 # A commodity trust files 10-Ks, but it's a fund: say so instead of scoring it like a bank
 at = fresh("SLVT")
-ok(not at.exception and any("exchange-traded fund, not an operating company" in w.value for w in at.warning),
-   "a silver or gold trust (an ETF that files 10-Ks) is called a fund, not a bank")
+ok(not at.exception and any(("exchange-traded fund, not an operating company" in w.value or
+                             ("is an ETF, not a company" in w.value and "gold or bitcoin" in w.value))
+                            for w in at.warning) and "bank" not in text(at).lower().split("footer")[0][:4000]
+   and not at.get("metric"), "a silver or gold trust (an ETF that files 10-Ks) is called a fund, not a bank")
 at = fresh("COST")
 ok(not at.exception and "52-week high" in text(at), "the trading section shows the past year's price range")
 
@@ -547,6 +549,28 @@ ok(bool(_sw), "a comparison has a Swap sides button")
 if _sw:
     _sw[0].click(); at.run()
     ok(not at.exception and list(at.session_state["vs"]) == ["BANK", "COST"], "Swap sides flips the two companies")
+
+# Portfolio: same-sector companies with cleaner accounting for a weak holding, once the leaderboard exists
+for _ in range(60):
+    fresh()  # the home page starts a leaderboard run if there isn't one
+    at = AppTest.from_file(H, default_timeout=120); at.query_params["portfolio"] = "BAD,COST"; at.run()
+    if "Cleaner accounting in the same sector" in text(at):
+        break
+    _time.sleep(2)
+_alt = [b for b in at.button if b.label.startswith("BAD vs ")]
+ok(not at.exception and bool(_alt) and "Cleaner accounting in the same sector" in text(at),
+   f"a weak holding gets same-sector companies to compare against ({[b.label for b in _alt]})")
+if _alt:
+    _alt[0].click(); at.run()
+    ok(not at.exception and at.session_state["vs"][0] == "BAD", "the comparison button opens BAD side by side")
+# Portfolio PDF button, a name in the link, and funds going straight to their explanation
+at = AppTest.from_file(H, default_timeout=120); at.query_params["portfolio"] = "COST,BANK"; at.run()
+ok(any(getattr(b, "label", "") == "Save as a one-page PDF" for b in at.get("download_button")),
+   "the portfolio page has a PDF button")
+at = AppTest.from_file(H, default_timeout=120); at.query_params["ticker"] = "costco"; at.run()
+ok(not at.exception and at.session_state["ticker"] == "COST", "?ticker=costco opens COST")
+at = AppTest.from_file(H, default_timeout=120); at.query_params["ticker"] = "SPY"; at.run()
+ok(not at.exception and any("is an ETF, not a company" in w.value for w in at.warning), "a fund gets its explanation")
 
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall checks passed")
 sys.exit(1 if FAILS else 0)
