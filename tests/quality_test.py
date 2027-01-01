@@ -1042,6 +1042,18 @@ _yx = pd.concat([yc2, yc2.iloc[[-1]].set_axis([yc2.index[-1] + pd.Timedelta(days
 _fb, _ = fx.reconcile(_yx, sc2.assign(shares=[1.04e9, 1.03e9, 1.02e9]))
 ok(abs(_fb["shares"].iloc[-1] - 1.015e9) < 1e7, f"an uncovered year gets the same split factor ({list(_fb['shares'])})")
 
+# No EPS: the year-end shares outstanding show the count is in thousands (Vale)
+_vf = _facts({**_base, "NetIncomeLoss": {2024: 8e9, 2025: 9e9, 2026: 10e9}})
+_g = _vf["facts"]["us-gaap"]
+_g["WeightedAverageNumberOfDilutedSharesOutstanding"] = {"units": {"shares": [
+    {"start": f"{y - 1}-01-01", "end": f"{y - 1}-12-31", "val": v, "form": "10-K", "fy": y, "fp": "FY",
+     "filed": f"{y}-02-20", "accn": f"0000-{y}"} for y, v in {2024: 4_300_000, 2025: 4_280_000, 2026: 4_270_000}.items()]}}
+_g["CommonStockSharesOutstanding"] = {"units": {"shares": [
+    {"end": f"{y - 1}-12-31", "val": v, "form": "10-K", "fy": y, "fp": "FY", "filed": f"{y}-02-20"}
+    for y, v in {2025: 4_279_000_000, 2026: 4_268_000_000}.items()]}}
+_vo = fx.build_financials(*fx.statements_from_companyfacts(_vf))
+ok(abs(_vo["shares"].iloc[-1] - 4.27e9) < 1e3, f"shares in thousands caught from year-end shares outstanding ({list(_vo['shares'])})")
+
 # Receivables several times the filing's trade receivables (PayPal counts customer funds and loans)
 _rc = yc2.assign(receivables=[37e9, 40e9, 39e9], shares=[1.0e9, 0.99e9, 0.98e9])
 _f8, _r8 = fx.reconcile(_rc, sc2.assign(receivables=[0.96e9, 1.07e9, 0.84e9]))
