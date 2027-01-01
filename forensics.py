@@ -1360,7 +1360,7 @@ WC_SKIP = re.compile(r"Cash|OperatingCapital$|OperatingAssets$|OperatingLiabilit
                      r"Deposits|Securities|Loans|Investments|FinanceReceivable|Derivative", re.I)
 WC_LIAB = re.compile(r"Liabilit|Payable|Accrued|DeferredRevenue|DeferredIncome|CustomerAdvances|Customer.*Deposit|"
                      r"ContractWithCustomerLiability|DueTo|Provision", re.I)
-SEC_FACTS_VERSION = "2027-01-02a"  # bump when the tags or alternates change, so cached SEC data is rebuilt
+SEC_FACTS_VERSION = "2027-01-02b"  # bump when the tags or alternates change, so cached SEC data is rebuilt
 ANNUAL_XBRL_FORMS = ("10-K", "10-K/A", "10-KT", "10-KT/A", "20-F", "20-F/A", "40-F", "40-F/A")
 XBRL_DURATION = {"revenue", "gross_profit", "net_income", "net_income_cont", "net_income_disc", "da", "impairment",
                  "dividends", "buybacks", "issuance", "acquisitions",
@@ -1654,8 +1654,19 @@ def statements_from_companyfacts(facts: dict):
             for f in (1e3, 1e6):
                 if len(ratios) >= 2 and all(abs(r / f - 1) <= 0.15 for r in ratios):
                     factor = f
-        elif rv is not None and len(rv.dropna()) and sh.dropna().median() < 1e5 and rv.dropna().median() > 1e8:
-            factor = 1e6  # no EPS to check against: no real company has under 100,000 shares
+        if factor is None:  # no usable EPS (Vale's carries no annual-report values): the shares outstanding at year-end
+            out_tag = "NumberOfSharesOutstanding" if taxonomy != "us-gaap" else "CommonStockSharesOutstanding"
+            pts = {}
+            for x in ((tax.get(out_tag) or {}).get("units") or {}).get("shares", []):
+                if x.get("end") and x.get("val"):
+                    pts[pd.Timestamp(x["end"])] = float(x["val"])
+            ratios = [pts[d] / sh[d] for d in sh.dropna().index if d in pts and sh[d] > 0]
+            for f in (1e3, 1e6):
+                if ratios and all(abs(r / f - 1) <= 0.15 for r in ratios):
+                    factor = f
+        if factor is None and eps is None and rv is not None and len(rv.dropna()) \
+                and sh.dropna().median() < 1e5 and rv.dropna().median() > 1e8:
+            factor = 1e6  # nothing to check against: no real company has under 100,000 shares
         if factor and 1e6 <= (sh * factor).dropna().median() <= 5e10:
             series["shares"] = sh * factor
 
