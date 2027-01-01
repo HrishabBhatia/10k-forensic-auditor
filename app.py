@@ -25,6 +25,10 @@ try:
 except ImportError:  # older Streamlit
     from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
 import yfinance as yf
+import logging
+# yfinance prints every refused Yahoo request (HTTP 401 'Invalid Crumb', hundreds a day on shared cloud servers)
+# to the log, burying real errors. The app handles those failures itself, so keep only yfinance's critical lines.
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 import importlib
 import os
 import sys
@@ -374,7 +378,7 @@ def _profile_pool() -> ThreadPoolExecutor:
 def _yahoo_profile_state() -> dict:
     """When Yahoo's company-profile call last failed. It is often blocked on shared cloud servers; while it is,
     skipping it saves a slow failed request on every report (the SEC supplies the name, industry and currency)."""
-    return {"fail_until": 0.0, "fails": 0}
+    return {"fail_until": 0.0, "fails": 0, "ins_until": 0.0, "ins_empty": 0}
 
 def _yahoo_statements(ticker: str):
     """Yahoo rate-limits shared cloud IPs in bursts, so retry with backoff."""
@@ -729,9 +733,21 @@ def load_fx(pc: str, fc: str) -> float | None:
         return None
 
 
-@st.cache_data(ttl=86400, max_entries=300, show_spinner=False)
+def _yahoo_summary_blocked() -> bool:
+    """True while Yahoo is refusing its company-summary endpoint (quoteSummary) to this server: the profile, insider
+    and fund-holdings lookups all use it, so once two profile lookups in a row fail, all three are skipped for half
+    an hour instead of each spending seconds on refused retries."""
+    return time.time() < _yahoo_profile_state()["fail_until"]
+
+
 def fund_holdings(ticker: str) -> list[tuple[str, str]]:
-    """An ETF's or fund's biggest US-listed holdings, to offer instead of the fund itself."""
+    """An ETF's or fund's biggest US-listed holdings, to offer instead of the fund itself ([] while Yahoo is
+    refusing the lookup, without caching that empty answer)."""
+    return [] if _yahoo_summary_blocked() else _fund_holdings(ticker)
+
+
+@st.cache_data(ttl=86400, max_entries=300, show_spinner=False)
+def _fund_holdings(ticker: str) -> list[tuple[str, str]]:
     try:
         th = yf.Ticker(ticker).funds_data.top_holdings
     except Exception:
@@ -791,15 +807,38 @@ def load_filing_events(ticker: str, ua: str, version: int = 2) -> dict:
         return {}
 
 
-@st.cache_data(ttl=21600, max_entries=400, show_spinner=False)
+class _EmptyAnswer(Exception):
+    """Yahoo sent an empty table (how it refuses some lookups): raised so the empty answer isn't cached."""
+
+
 def load_insiders(ticker: str) -> dict:
-    """Yahoo's six-month summary of insider buying and selling (taken from Form 4 filings)."""
+    """Yahoo's six-month summary of insider buying and selling (taken from Form 4 filings); {} while Yahoo is
+    refusing the lookup, without caching that empty answer, so it comes back once Yahoo does."""
+    yp = _yahoo_profile_state()
+    if _yahoo_summary_blocked() or time.time() < yp["ins_until"]:
+        return {}
+    # Yahoo answers a refused insider lookup with an empty table, not an error, while a company with no recent
+    # trades still gets its table (just no buys or sells), so three empty tables in a row mean it's refusing this
+    # server: stop asking for half an hour. An empty table isn't cached, so the section returns once Yahoo does.
+    try:
+        out = _load_insiders(ticker)
+    except _EmptyAnswer:
+        yp["ins_empty"] += 1
+        if yp["ins_empty"] >= 3:
+            yp["ins_until"], yp["ins_empty"] = time.time() + 1800, 0
+        return {}
+    yp["ins_empty"] = 0
+    return out
+
+
+@st.cache_data(ttl=21600, max_entries=400, show_spinner=False)
+def _load_insiders(ticker: str) -> dict:
     try:
         df = yf.Ticker(ticker).insider_purchases
     except Exception:
         return {}
     if df is None or getattr(df, "empty", True) or len(df.columns) < 2:
-        return {}
+        raise _EmptyAnswer(ticker)
     lab = df.columns[0]
     rows = {str(r[lab]).strip().lower(): r for _, r in df.iterrows()}
 
