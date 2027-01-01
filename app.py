@@ -183,6 +183,9 @@ LEADERBOARD = [
     ("HSY", "Hershey", _S), ("GIS", "General Mills", _S), ("SYY", "Sysco", _S), ("DHI", "D.R. Horton", _CC), ("TSCO", "Tractor Supply", _CC),
 ]
 LB_SECTOR = {t: sec for t, _, sec in LEADERBOARD}
+LB_NAME = {t: n for t, n, _ in LEADERBOARD}
+FUND_KINDS = ("ETF", "MUTUALFUND", "INDEX", "CRYPTOCURRENCY", "CURRENCY", "FUTURE")
+BIGGEST_US = [t for t in ("NVDA", "MSFT", "AAPL", "AMZN", "GOOGL", "META", "AVGO", "BRK-B") if t in LB_SECTOR][:6]
 LB_TICKERS = {t for t, _, _ in LEADERBOARD}
 LB_GROUP = {t: g for t, _, g in LEADERBOARD}
 # Yahoo's sector names, for placing a company that isn't on the leaderboard next to its sector there
@@ -262,7 +265,9 @@ show(ui.CSS)
 
 @st.cache_resource
 def _pool() -> ThreadPoolExecutor:
-    return ThreadPoolExecutor(max_workers=10, thread_name_prefix="prefetch")
+    # 16: one report starts about a dozen downloads at once (statements, prices, filings, logos...), so with fewer
+    # threads even a single visitor's requests wait in line, and two visitors at once queue behind each other
+    return ThreadPoolExecutor(max_workers=16, thread_name_prefix="prefetch")
 
 
 def _bg(fn, *args):
@@ -1313,6 +1318,7 @@ if st.query_params.get("lb") == "json":
 ss = st.session_state
 if "ticker" not in ss:
     ss["ticker"] = clean_ticker(st.query_params.get("ticker")) or None
+    ss["_url_ticker_raw"] = st.query_params.get("ticker")  # checked below: a name in the link ('?ticker=apple')
 ss.setdefault("recent", [])
 
 
@@ -1418,6 +1424,31 @@ def resolve_side(q: str) -> str:
         return hit
     hits = search_company(raw)
     return hits[0][0] if hits else t
+
+
+def _name_in_link() -> None:
+    """A link with a company name where the ticker goes ('?ticker=apple', '?ticker=coca cola', '?ticker=APPLE')
+    opens that company instead of failing to load a ticker that doesn't exist."""
+    raw = " ".join(str(ss.pop("_url_ticker_raw", None) or "").split())
+    if not raw or not ss.get("ticker"):
+        return
+    try:
+        smap = fx.sec_ticker_map(secret("SEC_USER_AGENT"))
+    except Exception:
+        return
+    t = ss["ticker"]
+    if raw != raw.upper() or " " in raw:  # typed like a name: 'apple', 'coca cola', 'ford'
+        hit = resolve_side(raw)
+    elif t not in smap and t not in LB_SECTOR and re.fullmatch(r"[A-Z]{4,}", t):  # 'APPLE': not a ticker anywhere
+        hit = name_to_ticker(t.lower(), first_word=True)
+    else:
+        hit = None
+    if hit and hit != t and hit in smap:
+        ss["ticker"] = hit
+        st.query_params["ticker"] = hit
+
+
+_name_in_link()
 
 
 def _vs_from_url(v: str) -> list | None:
@@ -1999,6 +2030,46 @@ def pf_memory(mode: str, key: str, **data) -> None:
             st.rerun()
 
 
+def _pf_mix_list(rows: list[dict], wts: dict | None) -> list[tuple[str, float]]:
+    """[(sector, share of the portfolio)], largest first, by weight when given, else by count."""
+    mix: dict[str, float] = {}
+    for r in rows:
+        if r.get("error"):
+            continue
+        k = r.get("sector") or LB_SECTOR.get(r["ticker"]) or "Other"
+        mix[k] = mix.get(k, 0.0) + ((wts or {}).get(r["ticker"], 0.0) if wts else 1.0)
+    tot = sum(mix.values())
+    return sorted(((k, v / tot) for k, v in mix.items()), key=lambda kv: -kv[1]) if tot else []
+
+
+def _pf_alternatives(rows: list[dict], held: set) -> list[tuple[dict, list[dict]]]:
+    """For each holding with a red flag or a score under 5 (weakest first, up to five): the leaderboard's
+    highest-scoring companies in the same sector, with no red flags and at least 1.5 points better. Companies
+    scored on the cash-flow checks only; banks, REITs and insurers are judged on other lines."""
+    s_ = _lb_state()
+    lbr = s_.get("rows") if s_.get("version") == fx.SCORE_VERSION else None
+    if not lbr:
+        return []
+    pool = [c for c in lbr if not c.get("error") and c.get("score") is not None and not c.get("red")
+            and c["ticker"] not in held]
+    out = []
+    for r in rows:
+        if r.get("error") or r.get("_kind") != "main" or r.get("_score") is None:
+            continue
+        if r["_score"] >= 5 and not r.get("red"):
+            continue
+        sec_ = LB_SECTOR.get(r["ticker"]) or r.get("sector")
+        if not sec_:
+            continue
+        cands = sorted((c for c in pool if LB_SECTOR.get(c["ticker"]) == sec_
+                        and c["score"] >= max(7.0, r["_score"] + 1.5)), key=lambda c: -c["score"])[:3]
+        if cands:
+            out.append((r, cands))
+        if len(out) == 5:
+            break
+    return out
+
+
 def _pf_csv(rows: list[dict], wts: dict | None = None) -> str:
     out = io.StringIO()
     w = csv.writer(out)
@@ -2170,10 +2241,37 @@ def portfolio_page(entries: list[str]) -> None:
     show("<div class='note'>Default settings for every company (last four annual reports, total CapEx), the same as "
          "the leaderboard. A high score means reported profit is backed by cash, not that the stock is cheap: "
          "research, not investment advice.</div>")
+    alts = _pf_alternatives(rows, set(tickers))
+    if alts:
+        show("<div class='pf-h'>Cleaner accounting in the same sector</div><p class='muted'>For each holding with a red "
+             "flag or a score under 5: the highest-scoring companies in its sector on the leaderboard, with no red "
+             "flags. A side-by-side comparison shows where the difference comes from. Cleaner accounting isn't the "
+             "same as a better or cheaper stock.</p>")
+        for r, cands in alts:
+            with st.container(horizontal=True, gap="small", vertical_alignment="center",
+                              key=f"pf_alt_{r['ticker']}"):
+                show(f"<span class='pf-alt'><b>{html.escape(r['ticker'])}</b> {r['_score']:.1f} · "
+                     f"{html.escape(r.get('sector') or LB_SECTOR.get(r['ticker']) or '')}</span>")
+                for c in cands:
+                    st.button(f"{r['ticker']} vs {c['ticker']} ({c['score']:.1f})", key=f"pf_vs_{r['ticker']}_{c['ticker']}",
+                              icon=":material/compare_arrows:", on_click=set_vs, args=(r["ticker"], c["ticker"]))
     chip_row([(r["ticker"], f"Audit {r['ticker']}") for r in rows if not r.get("error")][:PORTFOLIO_MAX],
              "chips_pf_open", label="Open a full audit:", light=True)
+    _pf_pdf_data = {
+        "n": len(rows), "lead": re.sub(r"<[^>]+>", "", html.unescape(lead)) if scored else "", "weighted": weighted,
+        "url": f"{APP_URL}/?portfolio={','.join(keep)}",
+        "rows": [{"ticker": r["ticker"], "name": r.get("name") or "", "weight": wts.get(r["ticker"]) if weighted
+                  else None, "score": r["_score"], "level": r.get("level") or "gray", "head": r.get("head") or "",
+                  "issue": r.get("top_flag"), "cash": r.get("oe_ni"),
+                  "flags": None if r.get("error") else f"{r.get('red', 0)} / {r.get('amber', 0)}",
+                  "error": r.get("_why") if r.get("error") else None} for r in rows],
+        "mix": _pf_mix_list(rows, wts if weighted else None),
+        "alts": [(r["ticker"], r["_score"], [(c["ticker"], c["score"]) for c in cands]) for r, cands in alts]}
     c1, c2 = st.columns([1, 2], vertical_alignment="center")
     with c1:
+        st.download_button("Save as a one-page PDF", lambda: pdfsummary.portfolio_pager(_pf_pdf_data),
+                           file_name="portfolio-check.pdf", mime="application/pdf", icon=":material/picture_as_pdf:",
+                           key="pf_pdf", on_click="ignore", type="primary")
         st.download_button("Download as a spreadsheet (CSV)", _pf_csv(rows, wts if weighted else None),
                            file_name="portfolio-check.csv",
                            mime="text/csv", icon=":material/download:", key="pf_csv", on_click="ignore")
@@ -2460,6 +2558,7 @@ loading = st.empty()
 loading.markdown(ui.skeleton(ticker), unsafe_allow_html=True)
 _sd = None
 # Fire every independent request at once; the code below picks the answers up from the cache as it needs them.
+_f_kind = _bg(instrument_type, ticker)  # first: a fund or index has no statements, so find out before waiting on them
 _f_sec = _bg(load_sec_frames, ticker, sec_ua, fx.SEC_FACTS_VERSION) if cfg["src_key"] != "SEC" else None
 for _fn, _args in ((load_financials, (ticker, cfg["src_key"], sec_ua, fx.SEC_FACTS_VERSION)), (load_market, (ticker,)),
                    (load_filing_events, (ticker, sec_ua)), (load_insiders, (ticker,)), (load_profile, (ticker, sec_ua)),
@@ -2481,7 +2580,15 @@ if _other:
 
 load_error = None
 try:
+    _kind0 = _f_kind.result(timeout=1.5)
+except Exception:
+    _kind0 = None
+try:
     _mark("page set up")
+    if _kind0 in FUND_KINDS:
+        # ETFs, funds, indexes, coins: Yahoo's statement requests for them come back empty after seconds of retries
+        # (QQQ took 17s to say it's an ETF), so go straight to the explanation
+        raise LookupError(f"{ticker} is a {_kind0}, not a company")
     data = load_financials(ticker, cfg["src_key"], sec_ua, fx.SEC_FACTS_VERSION)
     _mark("statements")
     mkt = load_market(ticker)
@@ -2508,18 +2615,22 @@ except Exception as e:
 loading.empty()
 
 if load_error is not None:
-    kind = instrument_type(ticker)
-    if kind in ("ETF", "MUTUALFUND", "INDEX", "CRYPTOCURRENCY", "CURRENCY", "FUTURE"):
+    kind = _kind0 or instrument_type(ticker)
+    if kind in FUND_KINDS:
         label = {"ETF": "an ETF", "MUTUALFUND": "a mutual fund", "INDEX": "an index",
                  "CRYPTOCURRENCY": "a cryptocurrency", "CURRENCY": "a currency", "FUTURE": "a futures contract"}[kind]
         lead = (f"**{ticker} is {label}, not a company.** This tool audits one company's financial statements "
                 "and annual report.")
         if kind in ("ETF", "MUTUALFUND"):
             hold = fund_holdings(ticker)
-            st.warning(lead + (" Audit one of its biggest holdings instead:" if hold else
-                               " Try one of its biggest holdings instead."), icon=":material/info:")
             if hold:
+                st.warning(lead + " Audit one of its biggest holdings instead:", icon=":material/info:")
                 chip_row([(s_, f"{s_} · {n_}") for s_, n_ in hold], "chips_hold", light=True)
+            else:  # Yahoo wouldn't list the holdings: the biggest US companies are what most funds hold most of
+                st.warning(lead + " A fund holds other companies' shares, or an asset like gold or bitcoin, so "
+                           "there are no owner earnings to audit. Most stock funds' biggest holdings are the "
+                           "largest US companies:", icon=":material/info:")
+                chip_row([(t, f"{t} · {LB_NAME.get(t, t)}") for t in BIGGEST_US], "chips_hold", light=True)
         elif kind == "CRYPTOCURRENCY":
             st.warning(lead + " A coin has no financial statements, but these companies' results move with "
                        "crypto:", icon=":material/info:")

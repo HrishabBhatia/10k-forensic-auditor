@@ -313,3 +313,168 @@ def one_pager(d: dict) -> bytes:
     pdf.set_x(16)
     pdf.cell(w, 4, "From public filings (SEC EDGAR) and Yahoo Finance prices. Research, not investment advice.")
     return bytes(pdf.output())
+
+
+def _footer(pdf: "_Page", w: float, url: str) -> None:
+    pdf.set_draw_color(*C["line"])
+    pdf.line(16, 279, 194, 279)
+    pdf.set_xy(16, 281)
+    pdf.set_font("Inter", "", 7.4)
+    pdf.ink("muted")
+    stamp = datetime.now(timezone.utc).strftime("%d %b %Y %H:%M UTC")
+    pdf.cell(w * 0.62, 4, _clip(url, 90))
+    pdf.cell(w * 0.38, 4, f"Generated {stamp}", align="R", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(16)
+    pdf.cell(w, 4, "From public filings (SEC EDGAR) and Yahoo Finance prices. Research, not investment advice.")
+
+
+def _fit(pdf: "_Page", text: str, width: float) -> str:
+    """Clip text to what fits in `width` mm at the current font, with an ellipsis."""
+    t = " ".join(str(text or "").split())
+    if pdf.get_string_width(t) <= width:
+        return t
+    while t and pdf.get_string_width(t + "…") > width:
+        t = t[:-1]
+    return t.rstrip(" ,;:.") + "…"
+
+
+def portfolio_pager(d: dict) -> bytes:
+    """A portfolio check on one A4 page. d: n, lead (plain sentence), weighted (bool), url, rows [{ticker, name,
+    weight, score, band, level, head, issue, cash, flags, error}], mix [(sector, share 0-1)], alts [(holding,
+    its score, [(ticker, score)])]."""
+    pdf = _Page()
+    pdf.add_page()
+    w = 178
+    pdf.set_fill_color(*C["navy"])
+    pdf.rect(0, 0, 210, 30, "F")
+    pdf.set_xy(16, 8)
+    pdf.set_font("Inter", "B", 8)
+    pdf.set_text_color(147, 197, 253)
+    pdf.cell(0, 4, "10-K FORENSIC AUDITOR  ·  PORTFOLIO CHECK", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(16)
+    pdf.set_font("InterX", "", 18)
+    pdf.ink("white")
+    n = int(d.get("n") or len(d.get("rows") or []))
+    pdf.cell(w, 10, f"Your portfolio: {n} {'company' if n == 1 else 'companies'}", new_x="LMARGIN", new_y="NEXT")
+
+    y = 35
+    if d.get("lead"):
+        pdf.set_xy(16, y)
+        pdf.set_font("Inter", "", 9.2)
+        pdf.ink("soft")
+        pdf.multi_cell(w, 4.6, _clip(d["lead"], 420), align="L")
+        y = pdf.get_y() + 3
+
+    # The table, weakest first
+    y = pdf.kicker(y, "Each holding, weakest first")
+    weighted = bool(d.get("weighted"))
+    cols = [("#", 6, "R"), ("Ticker", 15, "L"), ("Company", 38 if weighted else 44, "L")]
+    if weighted:
+        cols.append(("Weight", 13, "R"))
+    cols += [("Score", 12, "R"), ("Verdict", 34, "L"), ("Biggest issue", 0, "L"), ("Cash", 12, "R"),
+             ("Red/amb", 13, "R")]
+    fixed = sum(c[1] for c in cols)
+    cols = [(h, cw or (w - fixed), a) for h, cw, a in cols]
+    pdf.set_xy(16, y)
+    pdf.set_font("Inter", "B", 7.2)
+    pdf.ink("muted")
+    for h, cw, a in cols:
+        pdf.cell(cw, 5, h.upper(), align=a)
+    y += 6
+    rows = (d.get("rows") or [])[:15]
+    rh = 6.6 if len(rows) <= 10 else 5.6
+    for i, r in enumerate(rows, 1):
+        pdf.set_draw_color(*C["line"])
+        pdf.line(16, y - 0.6, 16 + w, y - 0.6)
+        pdf.set_xy(16, y)
+        lvl = r.get("level") or "gray"
+        cells = [str(i), str(r.get("ticker") or ""), r.get("name") or ""]
+        if weighted:
+            cells.append(f"{r['weight']:.1f}%" if r.get("weight") is not None else "–")
+        if r.get("error"):
+            for (h, cw, a), v in zip(cols[:len(cells)], cells):
+                pdf.set_font("Inter", "B" if h == "Ticker" else "", 7.8)
+                pdf.ink("ink")
+                pdf.cell(cw, rh, _fit(pdf, v, cw - 1.6), align=a)
+            pdf.set_font("Inter", "", 7.6)
+            pdf.ink("muted")
+            pdf.cell(w - sum(c[1] for c in cols[:len(cells)]), rh, _clip(r["error"], 80))
+            y += rh
+            continue
+        sc = r.get("score")
+        cells += [f"{sc:.1f}" if sc is not None else "–", r.get("head") or "", r.get("issue") or "None found",
+                  f"{r['cash']:.0%}" if r.get("cash") is not None else "–", str(r.get("flags") or "–")]
+        for (h, cw, a), v in zip(cols, cells):
+            if h == "Score":
+                pdf.set_font("Inter", "B", 8)
+                pdf.set_text_color(*C.get(lvl, C["gray"]))
+            elif h == "Ticker":
+                pdf.set_font("Inter", "B", 7.8)
+                pdf.ink("ink")
+            else:
+                pdf.set_font("Inter", "", 7.6)
+                pdf.ink("soft" if h != "#" else "muted")
+            pdf.cell(cw, rh, _fit(pdf, v, cw - 1.6), align=a)
+        y += rh
+    y += 3
+
+    # Sector mix as one bar
+    mix = [(k, v) for k, v in (d.get("mix") or []) if v > 0]
+    if mix and y < 230:
+        y = pdf.kicker(y, "Sector mix " + ("by amount held" if weighted else "by number of holdings"))
+        shades = [(14, 102, 240), (90, 162, 255), (10, 17, 32), (124, 141, 166), (169, 200, 255), (51, 65, 85),
+                  (203, 213, 225), (30, 58, 138), (148, 163, 184), (96, 165, 250), (71, 85, 105)]
+        x = 16.0
+        for i, (k, v) in enumerate(mix):
+            pdf.set_fill_color(*shades[i % len(shades)])
+            pdf.rect(x, y, w * v, 3.2, "F")
+            x += w * v
+        x, yl = 16.0, y + 5.4
+        pdf.set_font("Inter", "", 7.8)
+        pdf.ink("soft")
+        for i, (k, v) in enumerate(mix):
+            lab = f"{k} {v:.0%}"
+            lw = pdf.get_string_width(lab) + 9
+            if x + lw > 16 + w:
+                x, yl = 16.0, yl + 4.6
+            pdf.set_fill_color(*shades[i % len(shades)])
+            pdf.rect(x, yl + 0.7, 2.6, 2.6, "F")
+            pdf.set_xy(x + 3.6, yl)
+            pdf.cell(lw - 3.6, 4, lab)
+            x += lw
+        y = yl + 7
+
+    # Stronger names in the same sector, to compare against
+    alts = d.get("alts") or []
+    if alts and y < 240:
+        y = pdf.kicker(y, "Cleaner accounting in the same sector, to compare against")
+        pdf.set_font("Inter", "", 7.8)
+        for hold, hs, lst in alts[:5]:
+            if y > 262:
+                break
+            pdf.set_xy(16, y)
+            pdf.ink("ink")
+            pdf.set_font("Inter", "B", 7.8)
+            pdf.cell(34, 4.6, f"{hold} ({hs:.1f})")
+            pdf.set_font("Inter", "", 7.8)
+            pdf.ink("soft")
+            pdf.cell(w - 34, 4.6, _clip("  ·  ".join(f"{t} {s:.1f}" for t, s in lst), 110))
+            y += 5
+        y += 1
+
+    # How to read it
+    how = ("Score out of 10, the same scale for every company: is reported profit backed by real cash? 8 or more is "
+           "strong, 6 to 8 solid, 4 to 6 mixed, under 4 weak. Cash is owner earnings as a share of net income over the "
+           "years checked. Banks, REITs and insurers are scored on their own lines. A red flag is a pattern that often "
+           "comes before trouble, not proof of it, and a high score doesn't make a stock cheap.")
+    yh = y + 3
+    pdf.set_font("Inter", "", 7.6)
+    n_lines = len(pdf.multi_cell(w, 3.6, how, align="L", dry_run=True, output="LINES"))
+    if yh + 7.5 + n_lines * 3.6 <= 277:
+        yh = pdf.kicker(yh, "How to read this")
+        pdf.set_xy(16, yh)
+        pdf.set_font("Inter", "", 7.6)
+        pdf.ink("soft")
+        pdf.multi_cell(w, 3.6, how, align="L")
+    _footer(pdf, w, f"Open it again: {d.get('url', '')}")
+    return bytes(pdf.output())

@@ -216,6 +216,9 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 .jump a {color:var(--text) !important; text-decoration:none !important; border:1px solid var(--line); background:#fff;
   border-radius:999px; padding:3px 10px; font-weight:600; transition:border-color .15s, color .15s;}
 .jump a:hover {border-color:var(--blue); color:var(--blue) !important;}
+.pf-h {font-size:1.05rem; font-weight:700; color:var(--text); margin:22px 0 2px;}
+.pf-alt {display:inline-block; min-width:190px; font-size:.9rem; color:var(--soft);}
+.pf-alt b {color:var(--text);}
 .mix {margin:10px 0 6px;}
 .mix-h {font-size:.78rem; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.06em; margin-bottom:6px;}
 .mix-bar {display:flex; height:10px; border-radius:999px; overflow:hidden; background:var(--line);}
