@@ -780,7 +780,8 @@ def audit_cached(ticker: str, source: str, latest: str, n_years: int, years: int
                  version: str, _inc, _bal, _cf, _backup, _alts) -> pd.DataFrame:
     """The audit (owner earnings, accruals, the cross-check against the filings) for one company and setting.
     It's 0.3 to 0.6 seconds of number crunching that used to be redone on every rerun of the page; the key is the
-    company, its data source and latest year, and the settings (the frames themselves aren't hashed)."""
+    company, its data source and latest year, and the settings (the frames themselves aren't hashed). Keeps the
+    filing's own figures next to the result (attrs "sec_vals") for ?figures=json."""
     return fx.audit(_inc, _bal, _cf, years=years, capex_basis=basis, backup=_backup, backup_alts=_alts)
 
 
@@ -2899,15 +2900,16 @@ if st.query_params.get("figures") == "json":
     # The exact yearly figures behind this report, as plain JSON, so they can be checked line by line against the
     # SEC filings (public data only; like ?lb=json for the leaderboard)
     import json as _json
-    _cols = ["revenue", "net_income", "ocf", "capex", "sbc", "owner_earnings", "receivables", "inventory",
-             "total_assets", "shares", "long_term_debt", "gross_margin", "accruals_ratio"]
+    _cols = list(fx.CHECK_COLS) + ["owner_earnings", "gross_margin", "accruals_ratio"]
     _fig = {"ticker": ticker, "source": data.get("source"), "currency": currency, "financial": bool(financial),
             "price": mkt.get("price"), "price_currency": price_ccy, "market_cap": mkt.get("market_cap"),
             "market_cap_fin": mcap_fin, "score": (qscore or {}).get("score"), "oe_ni": cum_ratio,
             "data_check": fx.data_check_summary(data_check, list(m.index))[1] if data_check is not None else None,
             "sec_newer": str(data_check.get("sec_newer"))[:10] if data_check and data_check.get("sec_newer") else None,
             "years": {str(d)[:10]: {c: (None if pd.isna(m.at[d, c]) else round(float(m.at[d, c]), 4))
-                                    for c in _cols if c in m.columns} for d in m.index}}
+                                    for c in _cols if c in m.columns} for d in m.index},
+            "sec": {d: v for d, v in (m.attrs.get("sec_vals") or {}).items()
+                    if any(abs((pd.Timestamp(d) - y).days) <= 10 for y in m.index)}}
     st.code(_json.dumps(_fig, default=str), language=None)
     st.stop()
 # Where it stands on the home-page leaderboard (same settings only, so the numbers compare): its rank overall and in

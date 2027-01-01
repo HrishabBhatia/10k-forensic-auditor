@@ -326,6 +326,10 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
     return m
 
 
+CHECK_COLS = ("revenue", "gross_profit", "net_income", "ocf", "capex", "sbc", "da", "receivables", "inventory",
+              "total_assets", "shares", "long_term_debt", "current_assets", "current_liabilities", "cash")
+
+
 def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total", backup=None,
           backup_alts: dict | None = None) -> pd.DataFrame:
     """Full pipeline. Growth rates are computed before trimming, so an older
@@ -337,9 +341,13 @@ def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total",
         try:
             sec = build_financials(*backup)
             fin, rep = reconcile(fin, sec, alts=backup_alts)
+            # The filing's own figures for the same lines, as plain numbers (for checking, see ?figures=json)
+            sec_vals = {str(d)[:10]: {c: float(sec.at[d, c]) for c in CHECK_COLS
+                                      if c in sec.columns and pd.notna(sec.at[d, c])} for d in sec.index}
         except Exception:
-            rep = None
+            rep, sec_vals = None, None
         fin.attrs["data_check"] = rep
+        fin.attrs["sec_vals"] = sec_vals
     m = compute_metrics(fin, capex_basis)
     attrs = dict(m.attrs)
     m = m.dropna(subset=["net_income", "ocf"])
