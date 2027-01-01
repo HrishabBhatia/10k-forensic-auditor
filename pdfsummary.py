@@ -61,7 +61,7 @@ def one_pager(d: dict) -> bytes:
     pdf.set_text_color(147, 197, 253)
     pdf.cell(0, 4, "10-K FORENSIC AUDITOR  ·  ONE-PAGE SUMMARY", new_x="LMARGIN", new_y="NEXT")
     pdf.set_x(16)
-    name = str(d.get("company") or d["ticker"])
+    name = str(d.get("company") or d.get("ticker") or "Company")
     size = 19 if len(name) <= 30 else 15 if len(name) <= 42 else 12.5
     pdf.set_font("InterX", "", size)
     pdf.ink("white")
@@ -70,7 +70,7 @@ def one_pager(d: dict) -> bytes:
     pdf.cell(150, 10, name)
     pdf.set_font("InterX", "", 19)
     pdf.set_text_color(147, 197, 253)
-    pdf.cell(28, 10, d["ticker"], align="R", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(28, 10, str(d.get("ticker") or ""), align="R", new_x="LMARGIN", new_y="NEXT")
     pdf.set_x(16)
     pdf.set_font("Inter", "", 8.5)
     pdf.set_text_color(203, 213, 225)
@@ -139,8 +139,13 @@ def one_pager(d: dict) -> bytes:
         y += 15
 
     # Flags
-    y = pdf.kicker(y, "Accounting checks: the red flags and warnings")
-    flags = [f for f in (d.get("flags") or []) if f[0] in ("red", "amber")][:6]
+    fin = d.get("financial")
+    if fin:  # a bank, REIT or insurer is judged on its own checks; show every one, passes included
+        y = pdf.kicker(y, f"{fin} checks")
+        flags = [f for f in (d.get("flags") or []) if f[0] in ("red", "amber", "green")][:7]
+    else:
+        y = pdf.kicker(y, "Accounting checks: the red flags and warnings")
+        flags = [f for f in (d.get("flags") or []) if f[0] in ("red", "amber")][:6]
     if not flags:
         pdf.set_xy(16, y)
         pdf.set_font("Inter", "", 9)
@@ -186,7 +191,7 @@ def one_pager(d: dict) -> bytes:
         pdf.set_xy(16, y)
         pdf.set_font("Inter", "", 8.2)
         pdf.ink("muted")
-        pdf.multi_cell(w, 4, _clip(d["ttm"], 240), align="L")
+        pdf.multi_cell(w, 4, _clip(str(d.get("ttm") or ""), 240), align="L")
         y = pdf.get_y() + 1
 
     # Classic scores
@@ -215,13 +220,23 @@ def one_pager(d: dict) -> bytes:
         pdf.set_xy(16, y)
         pdf.set_font("Inter", "", 7.8)
         pdf.ink("soft")
-        pdf.multi_cell(w, 3.7, "The score (out of 10, the same scale for every company) asks one question: is reported "
-                       "profit backed by real cash? 8 or more is strong, 6 to 8 solid, 4 to 6 mixed, under 4 weak. "
-                       "Owner earnings is Buffett's measure of the cash a business could hand its owners: operating "
-                       "cash flow minus the spending needed to keep it running and the stock it pays staff with. A red "
-                       "flag is a pattern that often comes before trouble, not proof of it. A strong score doesn't "
-                       "mean the stock is cheap: compare the owner-earnings yield with what a Treasury bond pays.",
-                       align="L")
+        if fin:
+            pdf.multi_cell(w, 3.7, f"Owner earnings and the cash-flow checks don't describe a {fin.lower()}: its "
+                           "operating cash flow swings with deposits, loans and investments, not with how well it "
+                           "runs. " + ("So this one is scored out of 10 on its own lines instead: returns, capital, "
+                           "costs, credit losses and funding for a bank; dividend cover and FFO for a REIT; "
+                           "underwriting for an insurer. 8 or more is strong, 6 to 8 solid, 4 to 6 mixed, under 4 "
+                           "weak. " if d.get("score") is not None else "There isn't a fair score for this kind of "
+                           "company from public filings, so read the checks above line by line. ") + "A weak line "
+                           "is a question to ask, not proof of trouble.", align="L")
+        else:
+            pdf.multi_cell(w, 3.7, "The score (out of 10, the same scale for every company) asks one question: is reported "
+                           "profit backed by real cash? 8 or more is strong, 6 to 8 solid, 4 to 6 mixed, under 4 weak. "
+                           "Owner earnings is Buffett's measure of the cash a business could hand its owners: operating "
+                           "cash flow minus the spending needed to keep it running and the stock it pays staff with. A red "
+                           "flag is a pattern that often comes before trouble, not proof of it. A strong score doesn't "
+                           "mean the stock is cheap: compare the owner-earnings yield with what a Treasury bond pays.",
+                           align="L")
 
     # Footer
     pdf.set_draw_color(*C["line"])

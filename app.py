@@ -1979,7 +1979,16 @@ def portfolio_page(entries: list[str]) -> None:
         sc = r.get("score") if r.get("score") is not None else r.get("fin_score")
         r["_score"] = sc
         r["_kind"] = ("main" if r.get("score") is not None else
-                      (r.get("fin_kind") or "financial").lower() if sc is not None else None)
+                      (lambda k: k if k == "REIT" else k.lower())(r.get("fin_kind") or "financial")
+                      if sc is not None else None)
+        if r["_kind"] not in (None, "main"):  # a bank, REIT or insurer: its own checks, not the cash-flow ones
+            chk = r.get("fin_checks") or []
+            kw = {"Bank": "bank", "REIT": "REIT", "Insurer": "insurer"}.get(r.get("fin_kind"), "financial")
+            r["head"] = f"{r.get('fin_band')} {kw} numbers"
+            r["level"] = "green" if sc >= 6.5 else "amber" if sc >= 4 else "red"
+            r["top_flag"] = next((ti for lv in ("red", "amber") for lv2, ti in chk if lv2 == lv), None)
+            r["red"] = sum(lv == "red" for lv, _ in chk)
+            r["amber"] = sum(lv == "amber" for lv, _ in chk)
         if r.get("error"):
             r["_why"] = side_problem(typed, t, r["error"])[0].replace("**", "")
         rows.append(r)
@@ -2658,7 +2667,9 @@ _pdf: dict = {}  # filled in at the end of the report; the PDF itself is only bu
 
 
 def _pdf_bytes() -> bytes:
-    return pdfsummary.one_pager(_pdf)
+    # clicked before the report finished filling _pdf in: still hand back a valid page with what's known so far
+    return pdfsummary.one_pager({"ticker": ticker, "company": _pdf.get("company") or ticker,
+                                 "url": f"https://10k-forensic-auditor.streamlit.app/?ticker={ticker}", **_pdf})
 
 
 if _fscore and _fv and _fv["checks"]:
@@ -3710,6 +3721,22 @@ _mark("10-K + export tabs")
 _jump.markdown(ui.jump_links(_SECS), unsafe_allow_html=True)
 _zone_word = {"green": "Safe zone", "amber": "Grey zone", "red": "Danger zone"}
 _last = m.iloc[-1]
+def _pdf_fin_numbers() -> list:
+    out = [("Revenue, latest year", fx.fmt_money(_last.get("revenue"), cur)),
+           ("Net income, latest year", fx.fmt_money(_last.get("net_income"), cur))]
+    for lbl, ser, fmt in _fv["rows"]:
+        s_ = ser.dropna()
+        if not len(s_):
+            continue
+        v_ = float(s_.iloc[-1])
+        out.append((f"{lbl}, {fx.fy_label(s_.index[-1])}",
+                    f"{v_:.1%}" if fmt == "pct" else f"{fx.currency_prefix(currency)}{v_:,.2f}"
+                    if fmt == "per_share" else fx.fmt_money(v_, cur)))
+    if mkt.get("treasury_10y"):
+        out.append(("10-year Treasury", f"{mkt['treasury_10y']:.1%}"))
+    return [(a, b) for a, b in out if b and b not in ("n/a", "–")]
+
+
 _pdf.update({
     "company": company, "ticker": ticker, "years": f"{fy[0]}–{fy[-1]}" if fy else "", "currency": currency,
     "source": data.get("source"), "url": f"{APP_URL}/?ticker={ticker}",
@@ -3728,7 +3755,8 @@ _pdf.update({
                    if data_check is not None else None),
     "flags": ([(f.level, f.title, f.detail) for f in flags] if not financial else
               [(lv, t_, d_) for lv, t_, d_ in (_fv or {}).get("checks", [])]),
-    "numbers": [(lab, val_) for lab, val_ in (
+    "financial": _kind if financial else None,
+    "numbers": _pdf_fin_numbers() if financial and _fv and _fv.get("rows") else [(lab, val_) for lab, val_ in (
         ("Revenue, latest year", fx.fmt_money(_last.get("revenue"), cur)),
         ("Net income, latest year", fx.fmt_money(_last.get("net_income"), cur)),
         ("Owner earnings, latest year", None if financial else fx.fmt_money(_last.get("owner_earnings"), cur)),
