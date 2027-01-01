@@ -912,5 +912,26 @@ ok(_pdf[:5] == b"%PDF-" and _pdf.count(b"/Type /Page\n") + _pdf.count(b"/Type /P
    and len(_pdf) < 200_000, f"the one-page PDF builds ({len(_pdf):,} bytes)")
 ok(b"/FontFile2" in _pdf and b"CIDFontType2" in _pdf, "the PDF embeds TrueType fonts (no font-type mismatch)")
 
+# Year-over-year pills: losses and sign flips described in words, quiet lines left out
+_yy = pd.DataFrame({"revenue": [100.0, 110.0], "net_income": [-5.0, 8.0], "owner_earnings": [6.0, -2.0],
+                    "receivables": [10.0, 14.0], "inventory": [20.0, 20.02], "shares": [100.0, 95.0],
+                    "gross_margin": [0.40, 0.42], "long_term_debt": [50.0, 70.0]},
+                   index=pd.to_datetime(["2024-12-31", "2025-12-31"]))
+_y = fx.yoy_changes(_yy)
+_d = {n: (t, tone) for n, t, tone in _y["items"]}
+ok(_y["label"] == "FY2025 vs FY2024" and _d["Net income"] == ("turned positive", "good")
+   and _d["Owner earnings"] == ("turned negative", "bad") and "faster than sales" in _d["Receivables"][0]
+   and "Inventory" not in _d and _d["Share count"][1] == "good" and _d["Long-term debt"][1] == "bad"
+   and _d["Gross margin"] == ("+2.0 pts", "good"), f"year-over-year changes read right ({_y})")
+ok(fx.yoy_changes(_yy.iloc[:1]) is None, "no year-over-year line with a single year")
+
+# PDF: crowded page stays on one page, chart and minimal data both build
+_many = pdfsummary.one_pager({"ticker": "T", "score": 4.0, "band": "Mixed", "level": "amber", "head": "h", "sub": "s",
+                              "flags": [("red", "Flag " * 10, "Detail " * 40)] * 6,
+                              "numbers": [("n", "$1B")] * 12, "bars": [("FY24", 5e9, -1e9), ("FY25", -2e9, 3e9)]})
+ok(_many.count(b"/Type /Page\n") + _many.count(b"/Type /Page ") + _many.count(b"/Type /Page>") <= 1,
+   "a crowded PDF still fits one page")
+ok(len(pdfsummary.one_pager({"ticker": "X"})) > 5000, "the PDF builds from almost nothing")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall quality checks passed")
 sys.exit(1 if FAILS else 0)

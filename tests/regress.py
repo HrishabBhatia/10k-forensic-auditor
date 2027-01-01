@@ -514,5 +514,39 @@ _labels = [getattr(b, "label", None) or b.proto.label for b in at.get("download_
 ok(not at.exception and not any("Score card" in (x or "") or "score card" in (x or "") for x in _labels),
    "banks (not scored) get no score card")
 
+# Portfolio with financials: judged on their own checks, not "Not a fit"
+at = AppTest.from_file(H, default_timeout=120); at.query_params["portfolio"] = "COST,BANK,REIT"; at.run()
+_t = text(at)
+ok(not at.exception and "Strong bank numbers" in _t and "REIT score" in _t and "Not a fit" not in _t,
+   "a bank or REIT in a portfolio is judged on its own checks")
+
+# The PDF builds from a full report, and from a click before the report has finished
+import pdfsummary as _ps
+ok(len(_ps.one_pager({"ticker": "X"})) > 5000, "the PDF still builds from almost nothing (an early click)")
+
+# Portfolio amounts: weighted averages, percentages (never money figures) in the link, a weight column, sector mix
+at = AppTest.from_file(H, default_timeout=120); at.query_params["portfolio"] = "COST:6000,BANK:3000,REIT:1000"; at.run()
+_t = text(at)
+ok(not at.exception and "Weighted by what you hold" in _t and "<th>Weight</th>" in _t and "60.0%" in _t
+   and at.query_params.get("portfolio") == "COST:60,BANK:30,REIT:10" and "Sector mix by amount held" in _t,
+   "amounts weight the portfolio and become percentages in the link")
+at = AppTest.from_file(H, default_timeout=120); at.query_params["portfolio"] = "COST:5000,BANK"; at.run()
+ok(not at.exception and any("Amounts given for 1 of 2" in i.value for i in at.info)
+   and at.query_params.get("portfolio") == "COST,BANK", "amounts for only some holdings: equal weights, no money in the link")
+at = AppTest.from_file(H, default_timeout=120); at.query_params["portfolio"] = "COST,BANK"; at.run()
+ok(not at.exception and "by number of holdings" in text(at) and "<th>Weight</th>" not in text(at),
+   "without amounts the sector mix counts holdings")
+# Report: latest year against the one before
+at = fresh("COST")
+ok(not at.exception and 'class="yoy"' in text(at) and "FY2025 vs FY2024" in text(at)
+   and "faster than sales" in text(at), "the report shows the latest year against the year before")
+# Compare: swap sides
+at = AppTest.from_file(H, default_timeout=120); at.query_params["vs"] = "COST,BANK"; at.run()
+_sw = [b for b in at.button if b.label == "Swap sides"]
+ok(bool(_sw), "a comparison has a Swap sides button")
+if _sw:
+    _sw[0].click(); at.run()
+    ok(not at.exception and list(at.session_state["vs"]) == ["BANK", "COST"], "Swap sides flips the two companies")
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall checks passed")
 sys.exit(1 if FAILS else 0)
