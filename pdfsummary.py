@@ -45,6 +45,53 @@ class _Page(FPDF):
         return y + 7.5
 
 
+def _short(v: float, cur: str) -> str:
+    a = abs(v)
+    t = (f"{a / 1e12:.1f}T" if a >= 1e12 else f"{a / 1e9:.1f}B" if a >= 1e9 else f"{a / 1e6:.0f}M" if a >= 1e6
+         else f"{a:,.0f}")
+    return ("-" if v < 0 else "") + cur + t
+
+
+def _bars(pdf: "_Page", kicker_y: float, bars: list, w: float, cur: str) -> None:
+    """Net income (dark) beside owner earnings (blue) for each year, on one scale, with a zero line."""
+    y = pdf.kicker(kicker_y, "Reported profit against owner cash, by year")
+    H, x0, cw = 16.0, 16.0, w * 0.64
+    hi = max([max(b[1], b[2], 0) for b in bars] + [0])
+    lo = max([max(-b[1], -b[2], 0) for b in bars] + [0])
+    span = (hi + lo) or 1.0
+    zero = y + 3 + H * hi / span
+    gw = cw / len(bars)
+    bw = min(gw * 0.3, 9)
+    pdf.set_draw_color(*C["line"])
+    pdf.line(x0, zero, x0 + cw, zero)
+    for i, (lab, ni, oe) in enumerate(bars):
+        gx = x0 + i * gw + (gw - 2 * bw - 1.2) / 2
+        for j, (v, col) in enumerate(((ni, "navy"), (oe, "blue"))):
+            h = abs(v) / span * H
+            pdf.set_fill_color(*C[col])
+            pdf.rect(gx + j * (bw + 1.2), zero - h if v >= 0 else zero, bw, max(h, 0.3), "F")
+        pdf.set_xy(x0 + i * gw, y + 3 + H + 1.2)
+        pdf.set_font("Inter", "", 7.2)
+        pdf.ink("muted")
+        pdf.cell(gw, 3.5, str(lab), align="C")
+    # legend and the latest pair, to the right of the chart
+    lx = x0 + cw + 8
+    for k, (name, col) in enumerate((("Net income (reported profit)", "navy"), ("Owner earnings (cash)", "blue"))):
+        pdf.set_fill_color(*C[col])
+        pdf.rect(lx, y + 4 + k * 6, 3, 3, "F")
+        pdf.set_xy(lx + 5, y + 3.3 + k * 6)
+        pdf.set_font("Inter", "", 7.8)
+        pdf.ink("soft")
+        pdf.cell(w - cw - 14, 4.4, name)
+    lab, ni, oe = bars[-1]
+    pdf.set_xy(lx, y + 15)
+    pdf.set_font("Inter", "", 7.6)
+    pdf.ink("muted")
+    pdf.multi_cell(w - cw - 10, 3.6, f"{lab}: profit {_short(ni, cur)}, owner earnings {_short(oe, cur)}. Blue bars "
+                   "as tall as the dark ones mean the profit is backed by cash.", align="L")
+    pdf.set_y(max(pdf.get_y(), y + 3 + H + 4.5))
+
+
 def one_pager(d: dict) -> bytes:
     """d: company, ticker, years, currency, source, url, price, mcap, sector, rank, score (or None), band,
     score_label, level, head, sub, checks ('5 of 7'), data_check, flags [(level, title, detail)],
@@ -193,6 +240,20 @@ def one_pager(d: dict) -> bytes:
         pdf.ink("muted")
         pdf.multi_cell(w, 4, _clip(str(d.get("ttm") or ""), 240), align="L")
         y = pdf.get_y() + 1
+    yoy = d.get("yoy") or {}
+    if yoy.get("items"):
+        pdf.set_xy(16, y)
+        pdf.set_font("Inter", "", 8.2)
+        pdf.ink("muted")
+        pdf.multi_cell(w, 4, _clip(f"{yoy.get('label')}: " + ", ".join(f"{n} {t}" for n, t, _ in yoy["items"])
+                                   + ".", 260), align="L")
+        y = pdf.get_y() + 1
+
+    # Profit against owner cash, year by year: the whole idea of the score in one small picture
+    bars = [b for b in (d.get("bars") or []) if b[1] is not None and b[2] is not None][-6:]
+    if len(bars) >= 2 and y + 33 < 222:
+        _bars(pdf, kicker_y=y + 2, bars=bars, w=w, cur=str(d.get("cur_sym") or "$"))
+        y = pdf.get_y() + 1
 
     # Classic scores
     classic = [c for c in (d.get("classic") or []) if c[1]]
@@ -213,30 +274,32 @@ def one_pager(d: dict) -> bytes:
             pdf.ink("soft")
             pdf.multi_cell(cw - 4, 3.6, _clip(note, 90), align="L")
 
-    # How to read it, for someone holding the printout without the site
+    # How to read it, for someone holding the printout without the site (left out when it wouldn't fit above the
+    # footer: a crowded page keeps its flags and numbers instead)
+    if fin:
+        how = (f"Owner earnings and the cash-flow checks don't describe a {fin.lower()}: its operating cash flow "
+               "swings with deposits, loans and investments, not with how well it runs. "
+               + ("So this one is scored out of 10 on its own lines instead: returns, capital, costs, credit losses "
+                  "and funding for a bank; dividend cover and FFO for a REIT; underwriting for an insurer. 8 or more "
+                  "is strong, 6 to 8 solid, 4 to 6 mixed, under 4 weak. " if d.get("score") is not None else
+                  "There isn't a fair score for this kind of company from public filings, so read the checks above "
+                  "line by line. ") + "A weak line is a question to ask, not proof of trouble.")
+    else:
+        how = ("The score (out of 10, the same scale for every company) asks one question: is reported profit backed "
+               "by real cash? 8 or more is strong, 6 to 8 solid, 4 to 6 mixed, under 4 weak. Owner earnings is "
+               "Buffett's measure of the cash a business could hand its owners: operating cash flow minus the "
+               "spending needed to keep it running and the stock it pays staff with. A red flag is a pattern that "
+               "often comes before trouble, not proof of it. A strong score doesn't mean the stock is cheap: compare "
+               "the owner-earnings yield with what a Treasury bond pays.")
     y = max(pdf.get_y() + 6, 236)
-    if y < 262:
+    pdf.set_font("Inter", "", 7.8)
+    n_lines = len(pdf.multi_cell(w, 3.7, how, align="L", dry_run=True, output="LINES"))
+    if y + 7.5 + n_lines * 3.7 <= 277:
         y = pdf.kicker(y, "How to read this")
         pdf.set_xy(16, y)
         pdf.set_font("Inter", "", 7.8)
         pdf.ink("soft")
-        if fin:
-            pdf.multi_cell(w, 3.7, f"Owner earnings and the cash-flow checks don't describe a {fin.lower()}: its "
-                           "operating cash flow swings with deposits, loans and investments, not with how well it "
-                           "runs. " + ("So this one is scored out of 10 on its own lines instead: returns, capital, "
-                           "costs, credit losses and funding for a bank; dividend cover and FFO for a REIT; "
-                           "underwriting for an insurer. 8 or more is strong, 6 to 8 solid, 4 to 6 mixed, under 4 "
-                           "weak. " if d.get("score") is not None else "There isn't a fair score for this kind of "
-                           "company from public filings, so read the checks above line by line. ") + "A weak line "
-                           "is a question to ask, not proof of trouble.", align="L")
-        else:
-            pdf.multi_cell(w, 3.7, "The score (out of 10, the same scale for every company) asks one question: is reported "
-                           "profit backed by real cash? 8 or more is strong, 6 to 8 solid, 4 to 6 mixed, under 4 weak. "
-                           "Owner earnings is Buffett's measure of the cash a business could hand its owners: operating "
-                           "cash flow minus the spending needed to keep it running and the stock it pays staff with. A red "
-                           "flag is a pattern that often comes before trouble, not proof of it. A strong score doesn't "
-                           "mean the stock is cheap: compare the owner-earnings yield with what a Treasury bond pays.",
-                           align="L")
+        pdf.multi_cell(w, 3.7, how, align="L")
 
     # Footer
     pdf.set_draw_color(*C["line"])

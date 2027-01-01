@@ -216,6 +216,20 @@ button[data-testid^="stBaseButton-secondary"]:hover {border-color: var(--blue); 
 .jump a {color:var(--text) !important; text-decoration:none !important; border:1px solid var(--line); background:#fff;
   border-radius:999px; padding:3px 10px; font-weight:600; transition:border-color .15s, color .15s;}
 .jump a:hover {border-color:var(--blue); color:var(--blue) !important;}
+.mix {margin:10px 0 6px;}
+.mix-h {font-size:.78rem; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.06em; margin-bottom:6px;}
+.mix-bar {display:flex; height:10px; border-radius:999px; overflow:hidden; background:var(--line);}
+.mix-bar i {display:block; height:100%;}
+.mix-leg {display:flex; flex-wrap:wrap; gap:4px 14px; margin-top:8px; font-size:.84rem; color:var(--soft);}
+.mix-leg span {display:inline-flex; align-items:center; gap:6px; white-space:nowrap;}
+.mix-leg i {width:9px; height:9px; border-radius:3px; display:inline-block;}
+.mix-leg b {font-weight:600; color:var(--text);}
+.yoy {display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; margin:10px 0 2px; font-size:.84rem;}
+.yoy > span {color:var(--muted); font-weight:600; margin-right:2px;}
+.yoy b {font-weight:600;}
+.yoy i {font-style:normal; border:1px solid var(--line); background:#fff; border-radius:999px; padding:3px 10px;
+  color:var(--soft); white-space:nowrap;}
+.yoy i.good b {color:var(--g);} .yoy i.bad {border-color:#F3C2C7; background:#FFF6F7;} .yoy i.bad b {color:var(--r);}
 .sec {scroll-margin-top:14px;}
 .st-key-tk_list_wrap {position:absolute !important; width:0; height:0; overflow:hidden; margin:0; padding:0;}
 .vs-mid {text-align:center; font-weight:800; color:var(--muted); letter-spacing:.04em; text-transform:uppercase;
@@ -594,7 +608,30 @@ def leaderboard_table(items: list[dict]) -> str:
     return f'<div class="lbwrap"><table class="lb"><thead>{head}</thead><tbody>{"".join(rows)}</tbody></table></div>'
 
 
-def portfolio_table(items: list[dict]) -> str:
+def sector_mix(mix: dict[str, float], weighted: bool = False) -> str:
+    """A portfolio's sectors as one stacked bar with a legend, by weight when amounts were given, else by count."""
+    tot = sum(mix.values())
+    if not tot:
+        return ""
+    items = sorted(mix.items(), key=lambda kv: -kv[1])
+    shades = ["#0E66F0", "#5AA2FF", "#0A1120", "#7C8DA6", "#A9C8FF", "#334155", "#CBD5E1", "#1E3A8A", "#94A3B8",
+              "#60A5FA", "#475569", "#E2E8F0"]
+    bar = "".join(f'<i style="width:{v / tot * 100:.2f}%;background:{shades[i % len(shades)]}" title="{e(k)}"></i>'
+                  for i, (k, v) in enumerate(items))
+    leg = "".join(f'<span><i style="background:{shades[i % len(shades)]}"></i>{e(k)} <b>{v / tot:.0%}</b></span>'
+                  for i, (k, v) in enumerate(items))
+    top_k, top_v = items[0]
+    warn = ("" if top_v / tot <= 0.5 else
+            f'<div class="note">All of it is in one sector ({e(top_k)}), so one industry\'s bad year hits the lot.</div>'
+            if len(items) == 1 else
+            f'<div class="note">More than half of the portfolio is in one sector ({e(top_k)}), so one industry\'s '
+            'bad year hits most of it.</div>')
+    return (f'<div class="mix"><div class="mix-h">Sector mix {"by amount held" if weighted else "by number of holdings"}'
+            f'</div><div class="mix-bar" role="img" aria-label="Sector mix">{bar}</div><div class="mix-leg">{leg}</div>'
+            f'</div>{warn}')
+
+
+def portfolio_table(items: list[dict], weighted: bool = False) -> str:
     """The portfolio check: one row per holding, weakest first, with its biggest issue spelled out. Banks, REITs
     and insurers carry their own score (marked); a company that couldn't be checked says why."""
     def pct(v):
@@ -604,8 +641,10 @@ def portfolio_table(items: list[dict]) -> str:
         co = (f'<div class="lb-co">{logo_tag(it["logo"], it["name"], "logo", it.get("light", False))}'
               f'<div style="min-width:0"><a href="{e(it["link"])}" target="_top">{e(it["ticker"])}</a> '
               f'<span class="sub">{e(it["name"])}</span></div></div>')
+        wcell = (f'<td class="num">{it["weight"]:.1f}%</td>' if weighted and it.get("weight") is not None
+                 else '<td class="num">–</td>' if weighted else "")
         if it.get("error"):
-            rows.append(f'<tr><td class="rk">{i}</td><td>{co}</td><td colspan="6" class="muted">'
+            rows.append(f'<tr><td class="rk">{i}</td><td>{co}</td>{wcell}<td colspan="6" class="muted">'
                         f'{e(it["error"])}</td></tr>')
             continue
         sc = it["score"]
@@ -619,11 +658,12 @@ def portfolio_table(items: list[dict]) -> str:
         main = it["kind"] in (None, "main")
         issue = e(it["issue"]) if it["issue"] else '<span class="muted">–</span>'
         rows.append(
-            f'<tr><td class="rk">{i}</td><td>{co}</td><td>{score}</td>'
+            f'<tr><td class="rk">{i}</td><td>{co}</td>{wcell}<td>{score}</td>'
             f'<td><span class="pill {e(it["level"])}">{e(it["head"]) or "–"}</span></td><td>{issue}</td>'
             f'<td class="num">{pct(it["cash"]) if main else "–"}</td><td class="num">{e(it["flags"] or "–")}</td>'
             f'<td class="num">{pct(it["yield"]) if main else "–"}</td></tr>')
-    head = ("<tr><th>#</th><th>Company</th><th>Score / 10</th><th>Verdict</th><th>Biggest issue</th>"
+    head = ("<tr><th>#</th><th>Company</th>" + ("<th>Weight</th>" if weighted else "") +
+            "<th>Score / 10</th><th>Verdict</th><th>Biggest issue</th>"
             "<th>Cash backing</th><th>Red / amber</th><th>Owner-earnings yield</th></tr>")
     return (f'<div class="lbwrap"><table class="lb pf"><thead>{head}</thead><tbody>{"".join(rows)}</tbody>'
             f'</table></div>')
@@ -801,6 +841,15 @@ def jump_links(sections: list[tuple[str, str]]) -> str:
         return ""
     links = "".join(f'<a href="#{e(a)}">{e(name)}</a>' for name, a in sections)
     return f'<nav class="jump" aria-label="On this page"><span>On this page</span>{links}</nav>'
+
+
+def yoy_strip(d: dict | None) -> str:
+    """The latest year against the one before, as a row of small pills: green for a good move, red for one worth a
+    look, plain for the rest."""
+    if not d or not d.get("items"):
+        return ""
+    pills = "".join(f'<i class="{e(tone)}">{e(name)} <b>{e(txt)}</b></i>' for name, txt, tone in d["items"])
+    return f'<div class="yoy" role="list" aria-label="Latest year against the year before"><span>{e(d["label"])}</span>{pills}</div>'
 
 
 def verdict_card(level: str, head: str, sub: str, passed: int, total: int, score: dict | None = None,
@@ -1135,5 +1184,79 @@ export default function (component) {
   }
   showLogo();
   return () => ac.abort();
+}
+"""
+
+
+# "My portfolio", kept in the visitor's own browser (localStorage), never on the server: the portfolio page saves
+# the list it just checked, the home page offers it back, and each report has an "Add to my portfolio" button.
+PFMEM_HTML = '<div class="pfm"></div>'
+PFMEM_CSS = """
+.pfm {font-family: Inter, system-ui, sans-serif; font-size: .9rem; color: var(--text, #0F172A);}
+.pfm:empty {display: none;}
+.pfm .card {display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; background: #fff;
+  border: 1px solid var(--line, #E3E8EF); border-radius: 12px; padding: 12px 14px; margin: 4px 0 2px;}
+.pfm .lab {color: var(--muted, #5B6B7F); font-weight: 600; font-size: .78rem; text-transform: uppercase;
+  letter-spacing: .06em;}
+.pfm .list {flex: 1 1 220px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: 600;}
+.pfm button {font: inherit; font-weight: 600; cursor: pointer; border-radius: 8px; padding: 7px 14px;
+  border: 1px solid var(--blue, #0E66F0); background: var(--blue, #0E66F0); color: #fff;}
+.pfm button:hover {background: var(--blue-d, #0A55CC);}
+.pfm button.ghost {background: #fff; color: var(--blue, #0E66F0);}
+.pfm button.ghost:hover {background: #F1F6FF;}
+.pfm button.link {border: 0; background: none; color: var(--muted, #5B6B7F); padding: 7px 4px; font-weight: 500;}
+.pfm button.link:hover {color: var(--text, #0F172A); text-decoration: underline;}
+.pfm .ok {color: var(--g, #0F9F6E); font-weight: 600;}
+.pfm .row {display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;}
+"""
+PFMEM_JS = """
+export default function (component) {
+  const { data, setTriggerValue, parentElement } = component;
+  const d = data || {}, KEY = 'tk_pf_v1', MAX = 15;
+  const root = parentElement.querySelector('.pfm');
+  const get = () => { try { return String(localStorage.getItem(KEY) || ''); } catch (e) { return ''; } };
+  const put = (v) => { try { v ? localStorage.setItem(KEY, v) : localStorage.removeItem(KEY); } catch (e) {} };
+  const items = (v) => v.split(',').map((x) => x.trim()).filter(Boolean);
+  const name = (x) => x.split(':')[0].toUpperCase();
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+  const open = (v) => setTriggerValue('open', v + '|' + Date.now());
+  if (d.mode === 'save') {  // the portfolio page: remember what was just checked
+    if (d.v) put(String(d.v));
+    root.innerHTML = '';
+    return;
+  }
+  if (d.mode === 'offer') {  // the home page: offer the saved list back
+    const v = get(), L = items(v);
+    if (!L.length) { root.innerHTML = ''; return; }
+    const shown = L.slice(0, 6).map(name).join(', ') + (L.length > 6 ? ' +' + (L.length - 6) + ' more' : '');
+    root.innerHTML = '<div class="card"><span class="lab">Your portfolio</span><span class="list" title="' +
+      esc(L.map(name).join(', ')) + '">' + esc(shown) + '</span><button class="go">Check it again</button>' +
+      '<button class="link forget" title="Remove it from this browser">Forget</button></div>';
+    root.querySelector('.go').onclick = () => open(get());
+    root.querySelector('.forget').onclick = () => { put(''); root.innerHTML = ''; };
+    return;
+  }
+  if (d.mode === 'add') {  // a report: add this company to the saved list
+    const t = String(d.t || '').toUpperCase();
+    const draw = () => {
+      const L = items(get()), has = L.some((x) => name(x) === t);
+      if (has) {
+        root.innerHTML = '<div class="row"><span class="ok">✓ In your portfolio</span>' +
+          '<button class="ghost open">Open my portfolio (' + L.length + ')</button></div>';
+        root.querySelector('.open').onclick = () => open(get());
+      } else if (L.length >= MAX) {
+        root.innerHTML = '<div class="row"><span class="lab">Your portfolio is full (' + MAX + ')</span>' +
+          '<button class="ghost open">Open it</button></div>';
+        root.querySelector('.open').onclick = () => open(get());
+      } else {
+        root.innerHTML = '<div class="row"><button class="ghost add">+ Add ' + esc(t) + ' to my portfolio</button>' +
+          (L.length ? '<button class="link open">Open my portfolio (' + L.length + ')</button>' : '') + '</div>';
+        root.querySelector('.add').onclick = () => { put(items(get()).concat([t]).join(',')); draw(); };
+        const o = root.querySelector('.open'); if (o) o.onclick = () => open(get());
+      }
+    };
+    draw();
+  }
 }
 """

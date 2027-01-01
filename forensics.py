@@ -2049,6 +2049,73 @@ def implied_growth(oe: float, market_cap: float, discount: float, terminal: floa
     return (lo + hi) / 2
 
 
+def yoy_changes(m: pd.DataFrame, financial: bool = False) -> dict | None:
+    """The latest annual report against the one before, in a few plain lines: what grew, what shrank, and which
+    moves are worth a look. Returns {"label": "FY2025 vs FY2024", "items": [(name, text, tone)]} with tone
+    good / bad / neutral, or None with fewer than two years. A line is left out when either year is missing."""
+    if len(m) < 2:
+        return None
+    cur, prev = m.iloc[-1], m.iloc[-2]
+
+    def val(col):
+        a, b = cur.get(col, np.nan), prev.get(col, np.nan)
+        return (float(a), float(b)) if pd.notna(a) and pd.notna(b) else (None, None)
+
+    def pct(a, b):
+        return (a - b) / abs(b) if b else None
+
+    items: list[tuple[str, str, str]] = []
+    rg = None
+    a, b = val("revenue")
+    if a is not None and b and b > 0:
+        rg = pct(a, b)
+        items.append(("Revenue", f"{rg:+.1%}", "good" if rg > 0.005 else "bad" if rg < -0.005 else "neutral"))
+    for col, name in (("net_income", "Net income"), ("owner_earnings", "Owner earnings")):
+        if financial and col == "owner_earnings":
+            continue
+        a, b = val(col)
+        if a is None:
+            continue
+        if b > 0 and a > 0:
+            g = pct(a, b)
+            items.append((name, f"{g:+.1%}", "good" if g > 0.005 else "bad" if g < -0.005 else "neutral"))
+        elif b <= 0 < a:
+            items.append((name, "turned positive", "good"))
+        elif a <= 0 < b:
+            items.append((name, "turned negative", "bad"))
+        elif a < 0 and b < 0:
+            items.append((name, "loss narrowed" if a > b else "loss widened", "good" if a > b else "bad"))
+    if not financial:
+        a, b = val("gross_margin")
+        if a is not None:
+            d = (a - b) * 100
+            if abs(d) >= 0.1:
+                items.append(("Gross margin", f"{d:+.1f} pts", "good" if d >= 1 else "bad" if d <= -1 else "neutral"))
+        for col, name in (("receivables", "Receivables"), ("inventory", "Inventory")):
+            a, b = val(col)
+            if a is None or b <= 0:
+                continue
+            g = pct(a, b)
+            if abs(g) < 0.005:
+                continue
+            faster = rg is not None and g > rg + 0.10 and g > 0.05
+            items.append((name, f"{g:+.1%}" + (" (faster than sales)" if faster else ""), "bad" if faster else "neutral"))
+    a, b = val("shares")
+    if a is not None and b > 0:
+        g = pct(a, b)
+        if abs(g) >= 0.002:
+            items.append(("Share count", f"{g:+.1%}", "good" if g <= -0.005 else "bad" if g >= 0.02 else "neutral"))
+    if not financial:
+        a, b = val("long_term_debt")
+        if a is not None and b > 0:
+            g = pct(a, b)
+            if abs(g) >= 0.01:
+                items.append(("Long-term debt", f"{g:+.1%}", "good" if g <= -0.05 else "bad" if g >= 0.25 else "neutral"))
+    if not items:
+        return None
+    return {"label": f"{fy_label(m.index[-1])} vs {fy_label(m.index[-2])}", "items": items}
+
+
 def cagr(series: pd.Series) -> float | None:
     s = series.dropna()
     s = s[s > 0]
