@@ -1023,6 +1023,25 @@ _nv = _eps_facts({2024: 3_300_000, 2025: 3_250_000, 2026: 3_200_000}, {2024: 484
                  {2024: 1.6e9, 2025: 1.8e9, 2026: 2.0e9})
 ok(abs(_nv["shares"].iloc[-1] - 3.2e6) < 1, "a genuinely small share count (NVR, ~3 million) is left alone")
 
+# Currency from revenue: a single loose hit in an old currency doesn't win (Diageo moved from GBP to USD)
+_rv = pd.Series([20.555e9, 20.269e9, 20.245e9], index=pd.to_datetime(["2023-06-30", "2024-06-30", "2025-06-30"]))
+ok(fx.match_currency({"GBP": {"2022-06-30": 22.448e9, "2023-06-30": 23.515e9},
+                      "USD": {"2023-06-30": 28.27e9, "2024-06-30": 27.891e9, "2025-06-30": 27.964e9}}, _rv) is None,
+   "one loose revenue hit in a currency the filer dropped doesn't set the currency")
+ok(fx.match_currency({"TWD": {"2024-12-31": 2.894e12, "2025-12-31": 3.809e12}, "USD": {"2025-12-31": 1.2e11}},
+                     pd.Series([2.89e12, 3.81e12], index=pd.to_datetime(["2024-12-31", "2025-12-31"]))) == "TWD",
+   "a close revenue match picks the currency")
+
+# ADRs: a whole-number share gap for a foreign filer is the depositary ratio, not a split error (TSMC: 1 ADR = 5)
+_adr = yc2.assign(shares=[5.186e9, 5.186e9, 5.187e9])
+_fa, _ra = fx.reconcile(_adr, sc2.assign(shares=[25.93e9, 25.93e9, 25.93e9]), foreign=True)
+ok(list(_fa["shares"]) == [5.186e9, 5.186e9, 5.187e9], "a foreign filer's ADR share count is kept")
+# A split error fixed from the filing also rescales a year the filing doesn't cover, so no fake buyback appears
+_yx = pd.concat([yc2, yc2.iloc[[-1]].set_axis([yc2.index[-1] + pd.Timedelta(days=365)])]).assign(
+    shares=[2.08e9, 2.06e9, 2.04e9, 2.03e9])
+_fb, _ = fx.reconcile(_yx, sc2.assign(shares=[1.04e9, 1.03e9, 1.02e9]))
+ok(abs(_fb["shares"].iloc[-1] - 1.015e9) < 1e7, f"an uncovered year gets the same split factor ({list(_fb['shares'])})")
+
 # Receivables several times the filing's trade receivables (PayPal counts customer funds and loans)
 _rc = yc2.assign(receivables=[37e9, 40e9, 39e9], shares=[1.0e9, 0.99e9, 0.98e9])
 _f8, _r8 = fx.reconcile(_rc, sc2.assign(receivables=[0.96e9, 1.07e9, 0.84e9]))

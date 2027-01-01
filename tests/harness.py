@@ -129,6 +129,10 @@ def _fake_sec(t, ua=None):
         inc, bal, cf = forensics.statements_from_companyfacts(facts)
         inc.attrs["fin"] = forensics.fin_extras(facts, "USD")  # as the real sec_statements attaches them
         return inc, bal, cf, "BANK CORP"
+    if t == "FORN":  # a euro filer: its XBRL carries euros, as the revenue-by-currency fake says
+        for f in facts["facts"]["us-gaap"].values():
+            if "USD" in f.get("units", {}):
+                f["units"]["EUR"] = f["units"].pop("USD")
     return (*forensics.statements_from_companyfacts(facts), "COSTCO WHOLESALE CORP /NEW")
 forensics.sec_statements = _fake_sec
 _FORN = {"form": "20-F", "name": "FOREIGN CO NV", "industry": "Semiconductors", "sic": 3674, "financial": False}
