@@ -975,6 +975,8 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple,
         "implied": fx.implied_growth(oe.iloc[-1], mcap_f, 0.09) if v and len(oe) else None,
         "rev_growth": fx.cagr(pm["revenue"]), "financial": fin_co, "capex_ocf": fx.cumulative_capex_ratio(pm),
         "sector": LB_SECTOR.get(t) or fx.sic_sector(prof.get("sic")) or _yahoo_sector(mk.get("sector")),
+        # figures where Yahoo disagreed with the filing and the filing's number was used (see fx.reconcile)
+        "sec_fixed": len((pm.attrs.get("data_check") or {}).get("corrected") or []),
     }
 
 
@@ -989,7 +991,7 @@ def _lb_state() -> dict:
 
 CARRY_MAX = 36 * 3600  # a company that fails to load keeps its last good row for up to this long
 LB_BOOT_GRACE = 600  # seconds after a restart before a loaded copy is rescored
-LB_FIELDS = ("capex_ocf", "cur", "sector")  # newest row field; rows without it are refreshed once
+LB_FIELDS = ("capex_ocf", "cur", "sector", "sec_fixed")  # newest row field; rows without it are refreshed once
 
 
 def _lb_run(ua: str):
@@ -3732,7 +3734,7 @@ with tab_s:
         _mark("scores: filings + insiders")
         st.markdown("#### Data check: Yahoo's numbers against the SEC filings")
         _yrs = [d for d in m.index if d in data_check["years"]]
-        _diff = {(x["date"], x["item"]): x for x in data_check["diffs"]}
+        _diff = {(x["date"], x["item"]): x for x in data_check["diffs"] + (data_check.get("corrected") or [])}
         _cellmap = {"match": "<span class='pill green'>✓</span>", "filled": "<span class='pill gray'>filled</span>",
                     "alt": "<span class='pill green'>✓</span><br><span class='muted'>other line</span>",
                     "no_sec": "<span class='muted'>not in filing</span>", "missing": "<span class='muted'>missing</span>"}
@@ -3741,9 +3743,11 @@ with tab_s:
             _cells = ""
             for _d in _yrs:
                 _st = data_check["years"][_d].get(_k)
-                if _st == "differs":
+                if _st in ("differs", "corrected"):
                     _x = _diff[(_d, _k)]
-                    _cells += (f"<td class='num'><span class='pill amber'>{_x['gap']:+.1%}</span><br><span class='muted'>"
+                    _tag = (f"<span class='pill amber'>{_x['gap']:+.1%}</span>" if _st == "differs" else
+                            "<span class='pill green'>SEC used</span>")
+                    _cells += (f"<td class='num'>{_tag}<br><span class='muted'>"
                                f"Yahoo {fx.fmt_money(_x['main'], cur)} · SEC {fx.fmt_money(_x['sec'], cur)}</span></td>")
                 else:
                     _cells += f"<td class='num'>{_cellmap.get(_st, '–')}</td>"
@@ -3753,8 +3757,17 @@ with tab_s:
              f"<tbody>{_rows}</tbody></table></div>")
         _nf = [f for f in data_check["filled"] if f["date"] in m.index]
         _notes = ("Each figure is compared with the company's own XBRL filing for the same year (the latest filing "
-                  "wins, so restated numbers count). A gap over 2% often means a restatement, a reclassification or a "
-                  "line Yahoo defines differently.")
+                  "wins, so restated numbers count). Where Yahoo's revenue, operating cash flow, CapEx or total assets "
+                  "differ from the filing by more than 2% and no other line of the filing explains it, the report "
+                  "uses the filing's number ('SEC used'): Yahoo's CapEx, for instance, sometimes folds in acquisitions "
+                  "or licences, which would make owner earnings look smaller than they are. Net income is compared "
+                  "but not replaced, since the report uses profit from continuing operations in years with a sale "
+                  "of a business.")
+        if any(x.get("item") == "shares" for x in data_check.get("corrected") or []):
+            _x = next(x for x in data_check["corrected"] if x["item"] == "shares")
+            _notes += (f" The share count also comes from the filing: Yahoo's ({fx.fmt_count(_x['main'])}) was "
+                       f"{_x['main'] / _x['sec']:.1f}× the filing's ({fx.fmt_count(_x['sec'])}), usually a stock split "
+                       "counted twice.")
         _na = [x for x in data_check.get("alt", []) if x["date"] in m.index]
         if _na:
             _seen = []

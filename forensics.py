@@ -981,6 +981,14 @@ def sec_submissions(cik: int, user_agent: str | None = None) -> dict:
         f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", user_agent).json()))
 
 
+# A company that reorganised under a new holding company keeps its ticker, but the SEC lists the ticker under the new
+# registrant, which has no annual report (or XBRL history) until its first 10-K. Until then the filings that matter
+# are the old registrant's. new CIK -> predecessor CIK.
+PREDECESSOR_CIK = {
+    2115436: 34088,  # ExxonMobil Holdings Corp (2026 holding-company reorganisation) -> Exxon Mobil Corp
+}
+
+
 def sec_cik(ticker: str, user_agent: str | None = None) -> int:
     cik = sec_ticker_map(user_agent).get(ticker.upper().replace(".", "-"))
     if cik is None:
@@ -1004,6 +1012,11 @@ def sec_filing_events(ticker: str, user_agent: str | None = None, years: int = 5
     sub = sec_submissions(cik, user_agent)
     cutoff = (pd.Timestamp.today() - pd.DateOffset(years=years)).strftime("%Y-%m-%d")
     blocks = [sub["filings"]["recent"]]
+    if cik in PREDECESSOR_CIK:  # a new holding company: its history is the predecessor's
+        try:
+            blocks.append(sec_submissions(PREDECESSOR_CIK[cik], user_agent)["filings"]["recent"])
+        except Exception:
+            pass
     if blocks[0]["filingDate"] and min(blocks[0]["filingDate"]) > cutoff:
         for f in sub["filings"].get("files", [])[:3]:
             if f.get("filingTo", "") >= cutoff:
@@ -1166,6 +1179,9 @@ def edgar_latest_annual(ticker: str, user_agent: str | None = None) -> dict:
     foreign ones. Canadian 40-F filers keep the annual report and MD&A in exhibits, so they get a clear message."""
     cik = sec_cik(ticker, user_agent)
     sub = sec_submissions(cik, user_agent)
+    if cik in PREDECESSOR_CIK and not any(f in ANNUAL_FORMS for f in sub["filings"]["recent"]["form"]):
+        cik = PREDECESSOR_CIK[cik]  # no annual report of its own yet: the predecessor's latest one
+        sub = sec_submissions(cik, user_agent)
     recent = sub["filings"]["recent"]
     for i, form in enumerate(recent["form"]):
         if form not in ANNUAL_FORMS:
@@ -1558,14 +1574,19 @@ def statements_from_companyfacts(facts: dict):
         idx = sorted(set().union(*[set(p.index) for p, _ in parts]))
         return sum(p.reindex(idx).fillna(0) * sign for p, sign in parts)
 
-    # D&A split into depreciation and intangible amortisation (Broadcom), else depreciation alone
+    # D&A: the fullest total the filing gives for each year. Companies tag a narrow piece under a broad-sounding
+    # name (Valero's "DepreciationAndAmortization" is $45M of corporate D&A; its cash-flow add-back, $2.5B, sits
+    # under DepreciationAmortizationAndAccretionNet), so taking the first tag found picked the piece. A component
+    # is never larger than the total, so the largest candidate per year is the total. Else depreciation plus
+    # intangible amortisation (Broadcom), else depreciation alone.
     if taxonomy == "us-gaap":
         dep = annual("Depreciation", "da")
         amort = annual("AmortizationOfIntangibleAssets", "da")
         comp = dep + amort.reindex(dep.index) if dep is not None and amort is not None else None
-        for extra in (comp, dep):
-            if extra is not None:
-                series["da"] = series["da"].combine_first(extra) if "da" in series else extra.dropna()
+        cands = [c for c in [annual(t, "da") for t in tags["da"]] + [comp, dep] if c is not None]
+        if cands:
+            frame = pd.concat([c.abs() for c in cands], axis=1)
+            series["da"] = frame.max(axis=1, skipna=True).dropna().sort_index()
 
     # EBIT for companies whose income statement has no operating-income line (Nike): pre-tax profit plus
     # interest expense
@@ -1642,12 +1663,19 @@ def sec_statements(ticker: str, user_agent: str | None = None):
     t0 = time.perf_counter()
     cik = sec_cik(ticker, user_agent)
     t1 = time.perf_counter()
-    r = _sec_get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json", user_agent, timeout=60)
-    raw = r.content
-    t2 = time.perf_counter()
-    facts = r.json()
-    t3 = time.perf_counter()
-    inc, bal, cf = statements_from_companyfacts(facts)
+    raw, facts, inc = b"", {}, None
+    for c in [cik] + ([PREDECESSOR_CIK[cik]] if cik in PREDECESSOR_CIK else []):
+        try:
+            r = _sec_get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{c:010d}.json", user_agent, timeout=60)
+            raw, facts = r.content, r.json()
+            inc, bal, cf = statements_from_companyfacts(facts)
+        except Exception:
+            if c == cik and cik in PREDECESSOR_CIK:
+                continue  # a new holding company with no XBRL yet: its predecessor's filings
+            raise
+        if inc is not None and len(inc.columns) >= 2:
+            break
+    t2 = t3 = time.perf_counter()
     try:
         inc.attrs["fin"] = fin_extras(facts, inc.attrs.get("currency"))
     except Exception:
@@ -1756,6 +1784,7 @@ _ABS_METRICS = {"capex", "da", "sbc", "dividends", "buybacks", "issuance", "acqu
 _NO_FILL = {"change_wc"}                       # Yahoo's line and the SEC's balance-sheet version aren't the same thing
 _SUM_ITEMS = {"change_wc", "impairment", "da"}
 SAME_TOL = 0.02
+CORRECT_ITEMS = {"revenue", "ocf", "capex", "total_assets"}  # Yahoo's figure is replaced by the filing's when they differ
 
 
 def _align_years(primary: pd.DatetimeIndex, other: pd.DatetimeIndex) -> dict:
@@ -1791,7 +1820,7 @@ def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL
       that matches one of them is marked "alt": the same number under a different heading.
     Returns the filled frame and a report: {"years": {date: {item: status}}, "filled": [...], "diffs": [...],
     "alt": [...], "sec_newer": date or None}."""
-    rep = {"years": {}, "filled": [], "diffs": [], "alt": [], "sec_newer": None, "checked": False}
+    rep = {"years": {}, "filled": [], "diffs": [], "alt": [], "corrected": [], "sec_newer": None, "checked": False}
     if sec is None or sec.empty or fin.empty:
         return fin, rep
     out = fin.copy()
@@ -1837,6 +1866,54 @@ def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL
                 st = "differs"
                 rep["diffs"].append({"date": d, "item": m, "main": a, "sec": b, "gap": a / b - 1 if b else np.nan})
             rep["years"].setdefault(d, {})[m] = st
+    # Where Yahoo's figure differs from the filing's and no other line of the filing explains it, the report uses
+    # the filing's: the 10-K is the audited source and what a reader checks against. Found in January 2027: Yahoo's
+    # "capital expenditure" folds in acquisitions (Devon 2024: $7.5B against $3.6B of property spending, the rest
+    # the Grayson Mill deal), drug licences and investments (Regeneron, J&J, Boston Scientific), and leaves out
+    # refinery turnarounds (Valero). Net income is left alone: the report deliberately uses profit from continuing
+    # operations in a year with a divestiture, and minority interests are handled separately.
+    rep["corrected"] = []
+    # Only when the two sources plainly describe the same company on the same basis: most figures match and net
+    # income agrees in most years. When most items disagree (a foreign filer's home-country accounts against its
+    # US GAAP 20-F, or a ticker matched to another registrant) nothing is swapped: the mix would be worse than either.
+    _cells = [st for d in amap for st in (rep["years"].get(d) or {}).values()]
+    _cmp = [st for st in _cells if st in ("match", "alt", "differs")]
+    _ni = [rep["years"][d].get("net_income") for d in amap]
+    _ni_ok = sum(1 for st in _ni if st in ("match", "alt")) / max(1, sum(1 for st in _ni if st in ("match", "alt", "differs")))
+    same_company = bool(_cmp) and sum(1 for st in _cmp if st == "differs") / len(_cmp) <= 0.35 and _ni_ok >= 0.5
+    disc_years = set()
+    if "net_income_disc" in sec.columns:
+        disc_years = {s for s in sec.index if pd.notna(sec.at[s, "net_income_disc"]) and sec.at[s, "net_income_disc"] != 0}
+    for x in list(rep["diffs"]) if same_company else []:
+        m, d = x["item"], x["date"]
+        if m not in CORRECT_ITEMS:
+            continue
+        s = amap[d]
+        if m in ("ocf", "revenue") and s in disc_years:
+            continue  # a divestiture year: the filing's restated figure and Yahoo's may cover different businesses
+        b = val(sec, s, m)
+        out.at[d, m] = -b if m == "capex" else b
+        rep["years"][d][m] = "corrected"
+        rep["corrected"].append({**x})
+        rep["diffs"].remove(x)
+    # A share count off by a whole split factor (Monster's 2023 two-for-one applied twice by Yahoo: 2.1 billion
+    # against the filing's 1.1 billion) skews every per-share figure and the market cap estimated from it. Both
+    # sources give the diluted weighted average, so the filing's row replaces Yahoo's whole row.
+    if same_company and "shares" in fin.columns and "shares" in sec.columns:
+        pairs = [(fin.at[d, "shares"], sec.at[s, "shares"]) for d, s in amap.items()]
+        pairs = [(a, b) for a, b in pairs if pd.notna(a) and pd.notna(b) and b > 0]
+        ratios = [a / b for a, b in pairs]
+
+        def split_factor(r: float) -> bool:  # 2-for-1, 3-for-1 ... 10-for-1, or the reverse
+            return any(abs(r / f - 1) <= 0.06 for f in (2, 3, 4, 5, 10, 1 / 2, 1 / 3, 1 / 4, 1 / 5, 1 / 10))
+        # Only a whole split factor, the same in every year: a filing that tags its share count in millions
+        # (McDonald's: 741 rather than 741 million) must never replace a correct count.
+        if len(ratios) >= 2 and all(split_factor(r) for r in ratios) and max(ratios) / min(ratios) <= 1.08 and \
+                all(pd.notna(sec.at[s, "shares"]) for s in amap.values()):
+            for d, s in amap.items():
+                out.at[d, "shares"] = sec.at[s, "shares"]
+            rep["corrected"].append({"date": max(amap), "item": "shares", "main": pairs[-1][0], "sec": pairs[-1][1],
+                                     "gap": pairs[-1][0] / pairs[-1][1] - 1})
     newer = [s for s in sec.index if s > fin.index.max() + pd.Timedelta(days=10)
              and pd.notna(sec.at[s, "net_income"]) and pd.notna(sec.at[s, "ocf"])]
     rep["sec_newer"] = max(newer) if newer else None
@@ -1849,13 +1926,22 @@ def data_check_summary(rep: dict, years: list[pd.Timestamp] | None = None) -> tu
         return "gray", "Not checked against SEC filings (this company's filings use a different format)."
     ys = [d for d in rep["years"] if years is None or d in years]
     cells = [(d, m, rep["years"][d].get(m)) for d in ys for m, _ in CHECK_ITEMS]
-    compared = [c for c in cells if c[2] in ("match", "alt", "differs")]
+    compared = [c for c in cells if c[2] in ("match", "alt", "differs", "corrected")]
     n_alt = sum(1 for c in compared if c[2] == "alt")
     if not compared:
         return "gray", "Couldn't compare with the SEC filings for these years."
     diffs = [c for c in cells if c[2] == "differs"]
+    fixed = [c for c in cells if c[2] == "corrected"]
+    sh_fixed = any(x.get("item") == "shares" for x in rep.get("corrected") or [])
     filled = [f for f in rep["filled"] if years is None or f["date"] in years]
     label = dict(CHECK_ITEMS)
+    parts = []
+    if fixed or sh_fixed:
+        what = sorted({label[m].lower() for _, m, _ in fixed} | ({"share count"} if sh_fixed else set()))
+        n = len(fixed) + (1 if sh_fixed else 0)
+        parts.append(f"{n} figure{'s' if n != 1 else ''} where Yahoo's number differed from the SEC filing by more "
+                     f"than 2% ({_join(what)}) now use{'s' if n == 1 else ''} the filing's, so the scores rest on the "
+                     "audited numbers.")
     if diffs:
         what = sorted({label[m] for _, m, _ in diffs})
         line = (f"{len(diffs)} of {len(compared)} key figures differ from the SEC filings by more than 2% "
@@ -1865,14 +1951,21 @@ def data_check_summary(rep: dict, years: list[pd.Timestamp] | None = None) -> tu
                      "the SEC filing (MUFG: Japanese rules against its 20-F's US GAAP), so read the scores with "
                      "care; the year-by-year table is under Scores & filings.")
         else:
-            line += ("Often a restatement or a different line definition; the year-by-year table is under Scores & "
-                     "filings.")
+            line += ("Usually a divestiture year or a different line definition; the year-by-year table is under "
+                     "Scores & filings.")
+        parts.insert(0, line)
         lvl = "amber"
     else:
-        line = (f"All {len(compared)} key figures (revenue, net income, operating cash flow, CapEx, total assets) "
-                f"match the SEC filings within 2%"
-                + (f", {n_alt} of them under a differently named line of the filing." if n_alt else "."))
+        n_ok = len(compared) - len(fixed)
+        parts.insert(0, f"{n_ok} of {len(compared)} key figures (revenue, net income, operating cash flow, CapEx, total "
+                        f"assets) match the SEC filings within 2%"
+                        + (f", {n_alt} of them under a differently named line of the filing." if n_alt else ".")
+                        if fixed else
+                        f"All {len(compared)} key figures (revenue, net income, operating cash flow, CapEx, total "
+                        f"assets) match the SEC filings within 2%"
+                        + (f", {n_alt} of them under a differently named line of the filing." if n_alt else "."))
         lvl = "green"
+    line = " ".join(parts)
     if filled:
         line += f" {len(filled)} gap{'s' if len(filled) != 1 else ''} in Yahoo's data filled from the filings."
     return lvl, line
