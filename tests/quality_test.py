@@ -967,6 +967,9 @@ ok(list(_f4["shares"]) == [741e6, 732e6, 722e6], "a filing that tags shares in m
 _f5, _ = fx.reconcile(yc2.assign(shares=[4.5e9, 4.4e9, 4.3e9]), sc2.assign(shares=[0.45e9, 4.4e9, 4.3e9]))
 ok(list(_f5["shares"]) == [4.5e9, 4.4e9, 4.3e9], "one old pre-split year in the filing doesn't replace the row")
 
+_f7, _r7 = fx.reconcile(yc2, sc2.assign(capex=[5e9, 5.5e9, np.nan]))
+ok(_f7.at[ci[1], "capex"] == -9.2e9 and not any(x["item"] == "capex" for x in _r7["corrected"]),
+   "an item the filing lacks for one year isn't corrected in the others (no mixed definitions in one trend)")
 _other = sc2.assign(revenue=[60e9, 64e9, 70e9], net_income=[4e9, 5e9, 6e9], ocf=[7e9, 8e9, 9e9], capex=[2e9, 2e9, 3e9],
                     total_assets=[90e9, 95e9, 99e9])
 _f6, _r6 = fx.reconcile(yc2, _other)
