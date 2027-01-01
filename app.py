@@ -944,6 +944,7 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple,
             try:
                 sd = load_sec_frames(t, ua, fx.SEC_FACTS_VERSION)
                 if fx.same_basis(d["inc"], sd["inc"], sd.get("currency"), mk.get("fin_currency")):
+                    sd["inc"].attrs.update(currency=sd.get("currency"), taxonomy=sd.get("taxonomy"))
                     backup, alts = (sd["inc"], sd["bal"], sd["cf"]), sd.get("alts")
             except Exception:
                 pass
@@ -2653,6 +2654,7 @@ try:
             # profile the currency is unknown, so only dollar filings are compared (as before).
             if isinstance(_sd, dict) and fx.same_basis(data["inc"], _sd["inc"], _sd.get("currency"),
                                                        mkt.get("fin_currency")):
+                _sd["inc"].attrs.update(currency=_sd.get("currency"), taxonomy=_sd.get("taxonomy"))  # foreign filer?
                 _backup, _alts = (_sd["inc"], _sd["bal"], _sd["cf"]), _sd.get("alts")
         except FutureTimeout:
             pass
@@ -2755,6 +2757,12 @@ profile = load_profile(ticker, sec_ua) if not (mkt.get("fin_currency") and mkt.g
 currency, ccy_verified = mkt.get("fin_currency"), True
 if not currency and data.get("currency"):  # statements straight from the SEC filing say their own currency
     currency = data["currency"]
+if not currency and isinstance(_sd, dict) and _sd.get("currency"):
+    # Net income matching the filing to within 2% in two or more years settles the currency: it's the filing's.
+    # (Revenue alone can mislead: Diageo's net sales sit within 15% of its old pound-sterling gross sales.)
+    _yrs = ((m.attrs.get("data_check") or {}).get("years") or {}).values()
+    if sum(1 for y in _yrs if isinstance(y, dict) and y.get("net_income") in ("match", "alt")) >= 2:
+        currency = _sd["currency"]
 if not currency:
     if profile.get("form") == "10-K":
         currency = "USD"

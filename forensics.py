@@ -357,7 +357,9 @@ def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total",
     if backup is not None:
         try:
             sec = build_financials(*backup)
-            fin, rep = reconcile(fin, sec, alts=backup_alts)
+            _at = getattr(backup[0], "attrs", {}) or {}
+            fin, rep = reconcile(fin, sec, alts=backup_alts,
+                                 foreign=_at.get("taxonomy") == "ifrs-full" or (_at.get("currency") or "USD") != "USD")
             # The filing's own figures for the same lines, as plain numbers (for checking, see ?figures=json)
             _near = set((rep or {}).get("years") or {}) and {s_ for s_ in sec.index
                                                             if any(abs((s_ - d).days) <= 10 for d in fin.index)}
@@ -1145,15 +1147,20 @@ def match_currency(rev_by_ccy: dict[str, dict[str, float]], revenue: pd.Series, 
     """The currency whose SEC-reported revenue matches the statements' revenue for the same fiscal year (within
     15%). Matching on numbers, not just picking the most common unit, catches companies whose SEC filings and
     Yahoo data use different currencies."""
-    best: tuple[str, int] | None = None
     rev = revenue.dropna()
-    for unit, by_end in rev_by_ccy.items():
-        ends = [(pd.Timestamp(e), v) for e, v in by_end.items()]
-        hits = sum(1 for d, v in rev.items()
-                   if any(abs((e - pd.Timestamp(d)).days) <= 10 and sv and abs(v / sv - 1) <= tol for e, sv in ends))
-        if hits and (best is None or hits > best[1]):
-            best = (unit, hits)
-    return best[0] if best else None
+
+    def pick(t: float, need: int) -> str | None:
+        best: tuple[str, int] | None = None
+        for unit, by_end in rev_by_ccy.items():
+            ends = [(pd.Timestamp(e), v) for e, v in by_end.items()]
+            hits = sum(1 for d, v in rev.items()
+                       if any(abs((e - pd.Timestamp(d)).days) <= 10 and sv and abs(v / sv - 1) <= t for e, sv in ends))
+            if hits >= need and (best is None or hits > best[1]):
+                best = (unit, hits)
+        return best[0] if best else None
+    # A close match first; a loose one (gross against net sales) must hold in two years when the filer has used more
+    # than one currency, since one loose hit can be chance (Diageo's net sales in dollars near its old sterling gross)
+    return pick(0.02, 1) or pick(tol, 2 if len(rev_by_ccy) > 1 else 1)
 
 
 def sic_is_financial(sic: int | None) -> bool:
@@ -1353,7 +1360,7 @@ WC_SKIP = re.compile(r"Cash|OperatingCapital$|OperatingAssets$|OperatingLiabilit
                      r"Deposits|Securities|Loans|Investments|FinanceReceivable|Derivative", re.I)
 WC_LIAB = re.compile(r"Liabilit|Payable|Accrued|DeferredRevenue|DeferredIncome|CustomerAdvances|Customer.*Deposit|"
                      r"ContractWithCustomerLiability|DueTo|Provision", re.I)
-SEC_FACTS_VERSION = "2026-12-28a"  # bump when the tags or alternates change, so cached SEC data is rebuilt
+SEC_FACTS_VERSION = "2027-01-02a"  # bump when the tags or alternates change, so cached SEC data is rebuilt
 ANNUAL_XBRL_FORMS = ("10-K", "10-K/A", "10-KT", "10-KT/A", "20-F", "20-F/A", "40-F", "40-F/A")
 XBRL_DURATION = {"revenue", "gross_profit", "net_income", "net_income_cont", "net_income_disc", "da", "impairment",
                  "dividends", "buybacks", "issuance", "acquisitions",
@@ -1634,8 +1641,9 @@ def statements_from_companyfacts(facts: dict):
     # earnings per share tell which: profit divided by the count should give the EPS the filing states.
     sh, rv = series.get("shares"), series.get("revenue")
     if sh is not None and len(sh.dropna()):
-        eps_tags = (["EarningsPerShareDiluted", "EarningsPerShareBasic"] if taxonomy == "us-gaap" else
-                    ["DilutedEarningsLossPerShare", "BasicEarningsLossPerShare"])
+        eps_tags = (["EarningsPerShareDiluted", "EarningsPerShareBasic", "EarningsPerShareBasicAndDiluted"]
+                    if taxonomy == "us-gaap" else
+                    ["DilutedEarningsLossPerShare", "BasicEarningsLossPerShare", "BasicAndDilutedEarningsLossPerShare"])
         eps = next((e for t in eps_tags if t in tax and (e := _eps_annual(tax[t], currency)) is not None), None)
         factor = None
         if eps is not None:
@@ -1896,7 +1904,7 @@ def _alt_match(alts: dict | None, item: str, s: pd.Timestamp, a: float, tol: flo
 
 
 def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL,
-              alts: dict | None = None) -> tuple[pd.DataFrame, dict]:
+              alts: dict | None = None, foreign: bool = False) -> tuple[pd.DataFrame, dict]:
     """Check the main data against the SEC's XBRL filings, and fill gaps from them.
 
     - For the headline items, each year is marked as matching (within 2%), differing, or filled.
@@ -1989,7 +1997,9 @@ def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL
     # A share count off by a whole split factor (Monster's 2023 two-for-one applied twice by Yahoo: 2.1 billion
     # against the filing's 1.1 billion) skews every per-share figure and the market cap estimated from it. Both
     # sources give the diluted weighted average, so the filing's row replaces Yahoo's whole row.
-    if same_company and "shares" in fin.columns and "shares" in sec.columns:
+    # Not for foreign filers: there a whole-number gap is the depositary-receipt ratio (TSMC: one ADR is five shares),
+    # and Yahoo's count in ADRs is the one that goes with the ADR's price.
+    if same_company and not foreign and "shares" in fin.columns and "shares" in sec.columns:
         pairs = [(fin.at[d, "shares"], sec.at[s, "shares"]) for d, s in amap.items()]
         pairs = [(a, b) for a, b in pairs if pd.notna(a) and pd.notna(b) and b > 0]
         ratios = [a / b for a, b in pairs]
@@ -2002,6 +2012,11 @@ def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL
                 all(pd.notna(sec.at[s, "shares"]) for s in amap.values()):
             for d, s in amap.items():
                 out.at[d, "shares"] = sec.at[s, "shares"]
+            # Years the filing doesn't cover get the same factor, so the row stays on one basis (no fake buyback)
+            f = float(np.median(ratios))
+            for d in fin.index:
+                if d not in amap and pd.notna(fin.at[d, "shares"]):
+                    out.at[d, "shares"] = fin.at[d, "shares"] / f
             rep["corrected"].append({"date": max(amap), "item": "shares", "main": pairs[-1][0], "sec": pairs[-1][1],
                                      "gap": pairs[-1][0] / pairs[-1][1] - 1})
     # Receivables that are several times the filing's trade receivables in every year: Yahoo counts customer funds and
