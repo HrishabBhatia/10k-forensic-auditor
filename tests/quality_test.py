@@ -997,6 +997,52 @@ _ai, _ab, _ac = fx.statements_from_companyfacts(_facts({**_base, "Depreciation":
 ok(abs(fx.build_financials(_ai, _ab, _ac)["da"].iloc[-1] - 4.2e9) < 1e6,
    "depreciation plus intangible amortisation still adds up when there's no total (Broadcom)")
 
+_mfacts = _facts(_base)
+_mfacts["facts"]["us-gaap"]["WeightedAverageNumberOfDilutedSharesOutstanding"] = {"units": {"shares": [
+    {"start": f"{y - 1}-01-01", "end": f"{y - 1}-12-31", "val": v, "form": "10-K", "fy": y, "fp": "FY",
+     "filed": f"{y}-02-20", "accn": f"0000-{y}"} for y, v in {2024: 741.0, 2025: 732.0, 2026: 722.0}.items()]}}
+_mi, _mb, _mc = fx.statements_from_companyfacts(_mfacts)
+_mf = fx.build_financials(_mi, _mb, _mc)
+ok(abs(_mf["shares"].iloc[-1] - 722e6) < 1, f"a share count tagged in millions is scaled to shares ({list(_mf['shares'])})")
+
+# Share count in thousands, caught through reported EPS (Vale); a genuinely small count is left alone (NVR)
+def _eps_facts(shares, eps, ni):
+    f = _facts({**_base, "NetIncomeLoss": ni})
+    g = f["facts"]["us-gaap"]
+    g["WeightedAverageNumberOfDilutedSharesOutstanding"] = {"units": {"shares": [
+        {"start": f"{y - 1}-01-01", "end": f"{y - 1}-12-31", "val": v, "form": "10-K", "fy": y, "fp": "FY",
+         "filed": f"{y}-02-20", "accn": f"0000-{y}"} for y, v in shares.items()]}}
+    g["EarningsPerShareDiluted"] = {"units": {"USD/shares": [
+        {"start": f"{y - 1}-01-01", "end": f"{y - 1}-12-31", "val": v, "form": "10-K", "fy": y, "fp": "FY",
+         "filed": f"{y}-02-20", "accn": f"0000-{y}"} for y, v in eps.items()]}}
+    return fx.build_financials(*fx.statements_from_companyfacts(f))
+_vt = _eps_facts({2024: 4_300_000, 2025: 4_280_000, 2026: 4_270_000}, {2024: 1.86, 2025: 2.10, 2026: 2.34},
+                 {2024: 8e9, 2025: 9e9, 2026: 10e9})
+ok(abs(_vt["shares"].iloc[-1] - 4.27e9) < 1e3, f"a share count tagged in thousands is scaled ({list(_vt['shares'])})")
+_nv = _eps_facts({2024: 3_300_000, 2025: 3_250_000, 2026: 3_200_000}, {2024: 484.8, 2025: 553.8, 2026: 625.0},
+                 {2024: 1.6e9, 2025: 1.8e9, 2026: 2.0e9})
+ok(abs(_nv["shares"].iloc[-1] - 3.2e6) < 1, "a genuinely small share count (NVR, ~3 million) is left alone")
+
+# Receivables several times the filing's trade receivables (PayPal counts customer funds and loans)
+_rc = yc2.assign(receivables=[37e9, 40e9, 39e9], shares=[1.0e9, 0.99e9, 0.98e9])
+_f8, _r8 = fx.reconcile(_rc, sc2.assign(receivables=[0.96e9, 1.07e9, 0.84e9]))
+ok(list(_f8["receivables"]) == [0.96e9, 1.07e9, 0.84e9] and any(x["item"] == "receivables" for x in _r8["corrected"]),
+   "receivables inflated by customer funds take the filing's trade receivables")
+_f9, _ = fx.reconcile(_rc.assign(receivables=[1.5e9, 1.6e9, 1.7e9]), sc2.assign(receivables=[1.0e9, 1.1e9, 1.2e9]))
+ok(list(_f9["receivables"]) == [1.5e9, 1.6e9, 1.7e9], "an ordinary definition gap in receivables is left alone")
+# Revenue is compared but never replaced
+_f10, _r10 = fx.reconcile(yc2.assign(revenue=[20e9, 20.3e9, 20.2e9]), sc2.assign(revenue=[27.9e9, 28.3e9, 28.0e9]))
+ok(list(_f10["revenue"]) == [20e9, 20.3e9, 20.2e9] and not any(x["item"] == "revenue" for x in _r10["corrected"]),
+   "revenue that differs from the filing (excise duties) is flagged, not replaced")
+
+# Foreign filers: checked when revenue shows the same currency, even without Yahoo's currency
+_yi = pd.DataFrame({pd.Timestamp("2024-12-31"): [2.89e12], pd.Timestamp("2025-12-31"): [3.81e12]}, index=["Total Revenue"])
+_si = pd.DataFrame({pd.Timestamp("2024-12-31"): [2.894e12], pd.Timestamp("2025-12-31"): [3.809e12]}, index=["Total Revenue"])
+ok(fx.same_basis(_yi, _si, "TWD", None), "TSMC-like: TWD filing checked when revenue matches and Yahoo's currency is unknown")
+ok(not fx.same_basis(_yi / 32, _si, "TWD", None), "a dollar-vs-TWD pair is not treated as the same basis")
+ok(fx.same_basis(_yi, _si, "USD", None) and not fx.same_basis(_yi, _si, "TWD", "USD"),
+   "known currencies are compared directly")
+
 # A new holding company with no XBRL of its own: its predecessor's filings (ExxonMobil Holdings -> Exxon Mobil)
 _calls = []
 _orig_get, _orig_cik = fx._sec_get, fx.sec_cik
