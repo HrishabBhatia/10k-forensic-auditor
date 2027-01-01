@@ -19,3 +19,6 @@ toolbarMode = "minimal"
 
 [server]
 maxUploadSize = 60
+# Compress what the app sends to the browser over its live connection (HTML, chart data, the search list): several
+# hundred kilobytes per report, mostly text, shrink three to five times, which matters on a slow or distant link
+enableWebsocketCompression = true
