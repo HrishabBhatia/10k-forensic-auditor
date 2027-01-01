@@ -1554,6 +1554,48 @@ def sec_ttm(tax: dict, currency: str | None) -> dict | None:
     return out
 
 
+def _eps_annual(fact: dict, currency: str | None) -> pd.Series | None:
+    """Annual earnings per share from a fact (units like 'USD/shares'), by fiscal year-end."""
+    units = fact.get("units") or {}
+    key = next((k for k in units if k.endswith("/shares") and (currency is None or k.startswith(currency))), None)
+    if key is None:
+        return None
+    vals = {}
+    for x in units[key]:
+        if x.get("form") not in ("10-K", "20-F", "40-F", "10-K/A", "20-F/A") or not x.get("start") or not x.get("end"):
+            continue
+        if (pd.Timestamp(x["end"]) - pd.Timestamp(x["start"])).days < 300:
+            continue
+        vals[pd.Timestamp(x["end"])] = float(x["val"])  # later filings overwrite: restated figures win
+    return pd.Series(vals).sort_index() if vals else None
+
+
+def same_basis(yahoo_inc: pd.DataFrame, sec_inc: pd.DataFrame, sec_ccy: str | None, fin_ccy: str | None) -> bool:
+    """Whether the SEC statements can check Yahoo's: the same reporting currency. Known currencies are compared
+    directly. When Yahoo's currency is unknown (its profile is often blocked on cloud servers), revenue that agrees
+    within 5% in two or more years shows the two are in the same currency (TSMC in TWD, Alibaba in CNY), so foreign
+    filers get checked too instead of only dollar filers."""
+    if fin_ccy:
+        return (sec_ccy or "USD") == fin_ccy
+    if (sec_ccy or "USD") == "USD":
+        return True
+
+    def rev(f):
+        for lab in LABELS["revenue"]:
+            if lab in f.index:
+                return pd.to_numeric(f.loc[lab], errors="coerce").dropna()
+        return pd.Series(dtype=float)
+    a, b = rev(yahoo_inc), rev(sec_inc)
+    hits = 0
+    for d, v in a.items():
+        near = [x for x in b.index if abs((pd.Timestamp(x) - pd.Timestamp(d)).days) <= 10]
+        if near and b[near[0]]:
+            if abs(v / b[near[0]] - 1) > 0.05:
+                return False
+            hits += 1
+    return hits >= 2
+
+
 def statements_from_companyfacts(facts: dict):
     """Turn SEC company-facts JSON into yfinance-shaped statements so the rest
     of the pipeline doesn't care where the numbers came from.
@@ -1586,6 +1628,28 @@ def statements_from_companyfacts(facts: dict):
             series[metric] = s.sort_index()
     if "net_income" not in series or "ocf" not in series:
         raise ValueError("SEC filings don't tag annual net income and operating cash flow in a standard way")
+    # A share count tagged in millions (McDonald's files 741 for 741 million shares): no listed company with real
+    # revenue has under 100,000 shares (Seaboard, among the fewest, has about a million), so scale those up
+    # Some filings tag the share count in thousands (Vale) or millions (McDonald's: 741 for 741 million). Reported
+    # earnings per share tell which: profit divided by the count should give the EPS the filing states.
+    sh, rv = series.get("shares"), series.get("revenue")
+    if sh is not None and len(sh.dropna()):
+        eps_tags = (["EarningsPerShareDiluted", "EarningsPerShareBasic"] if taxonomy == "us-gaap" else
+                    ["DilutedEarningsLossPerShare", "BasicEarningsLossPerShare"])
+        eps = next((e for t in eps_tags if t in tax and (e := _eps_annual(tax[t], currency)) is not None), None)
+        factor = None
+        if eps is not None:
+            ni = series["net_income"]
+            ratios = [(ni[d] / sh[d]) / eps[d] for d in sh.dropna().index
+                      if d in ni.index and d in eps.index and pd.notna(ni[d]) and pd.notna(eps[d])
+                      and abs(eps[d]) > 0.05 and abs(ni[d]) > 0]
+            for f in (1e3, 1e6):
+                if len(ratios) >= 2 and all(abs(r / f - 1) <= 0.15 for r in ratios):
+                    factor = f
+        elif rv is not None and len(rv.dropna()) and sh.dropna().median() < 1e5 and rv.dropna().median() > 1e8:
+            factor = 1e6  # no EPS to check against: no real company has under 100,000 shares
+        if factor and 1e6 <= (sh * factor).dropna().median() <= 5e10:
+            series["shares"] = sh * factor
 
     def years_sum(parts: list[tuple[pd.Series, float]]) -> pd.Series | None:
         parts = [(p, sign) for p, sign in parts if p is not None]
@@ -1804,7 +1868,9 @@ _ABS_METRICS = {"capex", "da", "sbc", "dividends", "buybacks", "issuance", "acqu
 _NO_FILL = {"change_wc"}                       # Yahoo's line and the SEC's balance-sheet version aren't the same thing
 _SUM_ITEMS = {"change_wc", "impairment", "da"}
 SAME_TOL = 0.02
-CORRECT_ITEMS = {"revenue", "ocf", "capex", "total_assets"}  # Yahoo's figure is replaced by the filing's when they differ
+# Yahoo's figure is replaced by the filing's when they differ. Not revenue: there a gap is usually a definition (Diageo's
+# filing counts excise duties, $28B against $20B of net sales; oil majors add other income), not an error.
+CORRECT_ITEMS = {"ocf", "capex", "total_assets"}
 
 
 def _align_years(primary: pd.DatetimeIndex, other: pd.DatetimeIndex) -> dict:
@@ -1913,7 +1979,7 @@ def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL
         if m not in CORRECT_ITEMS or m in partial:
             continue
         s = amap[d]
-        if m in ("ocf", "revenue") and s in disc_years:
+        if m == "ocf" and s in disc_years:
             continue  # a divestiture year: the filing's restated figure and Yahoo's may cover different businesses
         b = val(sec, s, m)
         out.at[d, m] = -b if m == "capex" else b
@@ -1938,6 +2004,18 @@ def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL
                 out.at[d, "shares"] = sec.at[s, "shares"]
             rep["corrected"].append({"date": max(amap), "item": "shares", "main": pairs[-1][0], "sec": pairs[-1][1],
                                      "gap": pairs[-1][0] / pairs[-1][1] - 1})
+    # Receivables that are several times the filing's trade receivables in every year: Yahoo counts customer funds and
+    # loans (PayPal: $39B against $1B owed by customers for sales; Block, Etsy), which makes days-sales-outstanding
+    # absurd and lets loan growth pass for receivables piling up. The filing's trade line replaces the row.
+    if same_company and "receivables" in fin.columns and "receivables" in sec.columns:
+        rp = [(fin.at[d, "receivables"], sec.at[s, "receivables"]) for d, s in amap.items()]
+        rp = [(a, b) for a, b in rp if pd.notna(a) and pd.notna(b) and b > 0]
+        if len(rp) >= 2 and all(a / b >= 5 for a, b in rp) and \
+                all(pd.notna(sec.at[s, "receivables"]) for d, s in amap.items() if pd.notna(fin.at[d, "receivables"])):
+            for d, s in amap.items():
+                out.at[d, "receivables"] = sec.at[s, "receivables"]
+            rep["corrected"].append({"date": max(amap), "item": "receivables", "main": rp[-1][0], "sec": rp[-1][1],
+                                     "gap": rp[-1][0] / rp[-1][1] - 1})
     newer = [s for s in sec.index if s > fin.index.max() + pd.Timedelta(days=10)
              and pd.notna(sec.at[s, "net_income"]) and pd.notna(sec.at[s, "ocf"])]
     rep["sec_newer"] = max(newer) if newer else None
@@ -1960,9 +2038,11 @@ def data_check_summary(rep: dict, years: list[pd.Timestamp] | None = None) -> tu
     filled = [f for f in rep["filled"] if years is None or f["date"] in years]
     label = dict(CHECK_ITEMS)
     parts = []
-    if fixed or sh_fixed:
-        what = sorted({label[m].lower() for _, m, _ in fixed} | ({"share count"} if sh_fixed else set()))
-        n = len(fixed) + (1 if sh_fixed else 0)
+    if fixed or sh_fixed or any(x.get("item") == "receivables" for x in rep.get("corrected") or []):
+        rc_fixed = any(x.get("item") == "receivables" for x in rep.get("corrected") or [])
+        what = sorted({label[m].lower() for _, m, _ in fixed} | ({"share count"} if sh_fixed else set())
+                      | ({"receivables"} if rc_fixed else set()))
+        n = len(fixed) + (1 if sh_fixed else 0) + (1 if rc_fixed else 0)
         parts.append(f"{n} figure{'s' if n != 1 else ''} where Yahoo's number differed from the SEC filing by more "
                      f"than 2% ({_join(what)}) now use{'s' if n == 1 else ''} the filing's, so the scores rest on the "
                      "audited numbers.")

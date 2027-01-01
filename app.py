@@ -35,6 +35,8 @@ import logging
 # yfinance prints every refused Yahoo request (HTTP 401 'Invalid Crumb', hundreds a day on shared cloud servers)
 # to the log, burying real errors. The app handles those failures itself, so keep only yfinance's critical lines.
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+for _lg in [n for n in logging.root.manager.loggerDict if str(n).startswith("yfinance")]:
+    logging.getLogger(_lg).setLevel(logging.CRITICAL)  # newer yfinance logs from child loggers with their own level
 import importlib
 import os
 import sys
@@ -941,7 +943,7 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple,
             # lines), so a company's score here matches the one on its own report.
             try:
                 sd = load_sec_frames(t, ua, fx.SEC_FACTS_VERSION)
-                if (sd.get("currency") or "USD") == (mk.get("fin_currency") or "USD"):
+                if fx.same_basis(d["inc"], sd["inc"], sd.get("currency"), mk.get("fin_currency")):
                     backup, alts = (sd["inc"], sd["bal"], sd["cf"]), sd.get("alts")
             except Exception:
                 pass
@@ -2649,7 +2651,8 @@ try:
             _sd = _f_sec.result(timeout=8)
             # Same currency only: Yahoo's Sony figures are in yen, and so are Sony's IFRS filings. Without Yahoo's
             # profile the currency is unknown, so only dollar filings are compared (as before).
-            if isinstance(_sd, dict) and (_sd.get("currency") or "USD") == (mkt.get("fin_currency") or "USD"):
+            if isinstance(_sd, dict) and fx.same_basis(data["inc"], _sd["inc"], _sd.get("currency"),
+                                                       mkt.get("fin_currency")):
                 _backup, _alts = (_sd["inc"], _sd["bal"], _sd["cf"]), _sd.get("alts")
         except FutureTimeout:
             pass
@@ -3801,12 +3804,18 @@ with tab_s:
              f"<tbody>{_rows}</tbody></table></div>")
         _nf = [f for f in data_check["filled"] if f["date"] in m.index]
         _notes = ("Each figure is compared with the company's own XBRL filing for the same year (the latest filing "
-                  "wins, so restated numbers count). Where Yahoo's revenue, operating cash flow, CapEx or total assets "
+                  "wins, so restated numbers count). Where Yahoo's operating cash flow, CapEx or total assets "
                   "differ from the filing by more than 2% and no other line of the filing explains it, the report "
                   "uses the filing's number ('SEC used'): Yahoo's CapEx, for instance, sometimes folds in acquisitions "
-                  "or licences, which would make owner earnings look smaller than they are. Net income is compared "
-                  "but not replaced, since the report uses profit from continuing operations in years with a sale "
-                  "of a business.")
+                  "or licences, which would make owner earnings look smaller than they are. Revenue and net income "
+                  "are compared but not replaced: a revenue gap is usually a definition (excise duties, other "
+                  "income), and the report uses profit from continuing operations in years with a sale of a "
+                  "business.")
+        if any(x.get("item") == "receivables" for x in data_check.get("corrected") or []):
+            _x = next(x for x in data_check["corrected"] if x["item"] == "receivables")
+            _notes += (f" Receivables come from the filing's amounts owed by customers: Yahoo's figure "
+                       f"({fx.fmt_money(_x['main'], cur)}) also counts customer funds or loans, "
+                       f"{_x['main'] / _x['sec']:.0f}× the filing's ({fx.fmt_money(_x['sec'], cur)}).")
         if any(x.get("item") == "shares" for x in data_check.get("corrected") or []):
             _x = next(x for x in data_check["corrected"] if x["item"] == "shares")
             _notes += (f" The share count also comes from the filing: Yahoo's ({fx.fmt_count(_x['main'])}) was "
