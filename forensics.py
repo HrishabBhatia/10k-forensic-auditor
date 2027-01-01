@@ -326,6 +326,23 @@ def compute_metrics(fin: pd.DataFrame, capex_basis: str = "total") -> pd.DataFra
     return m
 
 
+class Shared(dict):
+    """A dict that pandas shares instead of copying. pandas deep-copies a DataFrame's attrs on nearly every
+    operation (each column read, slice or sum), so the cross-check report, the filing's figures and the
+    alternate lines riding on a statement were copied hundreds of times per report, about half a second of
+    work. They're written once and only read afterwards, so sharing them changes nothing else."""
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __copy__(self):
+        return self
+
+
+def _shared(v):
+    return Shared(v) if isinstance(v, dict) and not isinstance(v, Shared) else v
+
+
 CHECK_COLS = ("revenue", "gross_profit", "net_income", "ocf", "capex", "sbc", "da", "receivables", "inventory",
               "total_assets", "shares", "long_term_debt", "current_assets", "current_liabilities", "cash")
 
@@ -342,12 +359,15 @@ def audit(income, balance, cashflow, years: int = 4, capex_basis: str = "total",
             sec = build_financials(*backup)
             fin, rep = reconcile(fin, sec, alts=backup_alts)
             # The filing's own figures for the same lines, as plain numbers (for checking, see ?figures=json)
+            _near = set((rep or {}).get("years") or {}) and {s_ for s_ in sec.index
+                                                            if any(abs((s_ - d).days) <= 10 for d in fin.index)}
             sec_vals = {str(d)[:10]: {c: float(sec.at[d, c]) for c in CHECK_COLS
-                                      if c in sec.columns and pd.notna(sec.at[d, c])} for d in sec.index}
+                                      if c in sec.columns and pd.notna(sec.at[d, c])}
+                        for d in sec.index if not _near or d in _near}
         except Exception:
             rep, sec_vals = None, None
-        fin.attrs["data_check"] = rep
-        fin.attrs["sec_vals"] = sec_vals
+        fin.attrs["data_check"] = _shared(rep)
+        fin.attrs["sec_vals"] = _shared(sec_vals)
     m = compute_metrics(fin, capex_basis)
     attrs = dict(m.attrs)
     m = m.dropna(subset=["net_income", "ocf"])
@@ -1652,7 +1672,7 @@ def statements_from_companyfacts(facts: dict):
         ttm = sec_ttm(tax, currency) if taxonomy == "us-gaap" else None
     except Exception:
         ttm = None
-    out[0].attrs.update(currency=currency, taxonomy=taxonomy, alts=alts, ttm=ttm)
+    out[0].attrs.update(currency=currency, taxonomy=taxonomy, alts=_shared(alts), ttm=_shared(ttm))
     return tuple(out)
 
 
@@ -1677,7 +1697,7 @@ def sec_statements(ticker: str, user_agent: str | None = None):
             break
     t2 = t3 = time.perf_counter()
     try:
-        inc.attrs["fin"] = fin_extras(facts, inc.attrs.get("currency"))
+        inc.attrs["fin"] = _shared(fin_extras(facts, inc.attrs.get("currency")))
     except Exception:
         inc.attrs["fin"] = {}
     if len(SEC_TIMING) > 200:

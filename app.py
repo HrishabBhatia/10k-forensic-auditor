@@ -16,10 +16,16 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import plotly.io as pio
+# The report's charts all use plotly_white. As the default it's applied once when a figure is made; naming it in
+# update_layout made plotly copy and re-check the whole template for every chart, about half of each chart's build
+# time. Charts that used plotly's own default (the treemap and the score radar) now ask for it by name.
+pio.templates.default = "plotly_white"
 import requests
 import streamlit as st
 import threading
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
+from concurrent.futures import wait as futures_wait
 try:
     from streamlit.runtime.scriptrunner_utils.script_run_context import add_script_run_ctx, get_script_run_ctx
 except ImportError:  # older Streamlit
@@ -334,7 +340,8 @@ def _chart(ticker: str, period: str = "5d") -> dict:
         lb = pd.Timestamp(closes.index[-1])
         last_bar = (lb.tz_localize("UTC") if lb.tzinfo is None else lb.tz_convert("UTC")).to_pydatetime()
     return {"price": float(price), "currency": md.get("currency"), "time": when, "last_bar": last_bar,
-            "prev_close": float(closes.iloc[-2]) if len(closes) >= 2 else None, "_tk": tk}
+            "prev_close": float(closes.iloc[-2]) if len(closes) >= 2 else None, "_tk": tk,
+            "name": md.get("longName") or md.get("shortName")}
 
 
 def _yahoo_shares(tk) -> float | None:
@@ -435,6 +442,16 @@ def load_sec_frames(ticker: str, ua: str, facts_version: str = fx.SEC_FACTS_VERS
     return {"inc": inc, "bal": bal, "cf": cf, "name": name.title() if name.isupper() else name, **meta}
 
 
+@st.cache_data(ttl=43200, max_entries=3000, show_spinner=False)
+def yahoo_shares_cached(ticker: str) -> float | None:
+    """Shares outstanding for the market-cap estimate. The count changes a few times a year (buybacks, issuance),
+    so it's kept for 12 hours instead of being fetched again with every 15-minute price refresh."""
+    try:
+        return _yahoo_shares(yf.Ticker(ticker))
+    except Exception:
+        return None
+
+
 @st.cache_data(ttl=900, max_entries=600, show_spinner=False)
 def load_market(ticker: str) -> dict:
     """Price, market cap and Yahoo's company profile. The price (chart endpoint) and the profile (quoteSummary) are
@@ -445,7 +462,7 @@ def load_market(ticker: str) -> dict:
         for attempt in range(2):  # Yahoo's chart endpoint blips under load: one quick retry
             try:
                 c = _chart(ticker)
-                return {"price": c["price"], "price_currency": c["currency"], "_tk": c["_tk"]}
+                return {"price": c["price"], "price_currency": c["currency"], "_tk": c["_tk"], "_name": c.get("name")}
             except Exception:
                 if attempt == 0:
                     time.sleep(0.6)
@@ -474,6 +491,13 @@ def load_market(ticker: str) -> dict:
     # running in the shared pool and counts as a failure for the switch above.
     t0 = time.monotonic()
     f_prof = _profile_pool().submit(profile_part)
+    ctx = get_script_run_ctx(suppress_warning=True)
+
+    def shares_part():  # alongside the price, not after it: needed whenever the profile has no market cap
+        if ctx is not None:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        return yahoo_shares_cached(ticker)
+    f_sh = _profile_pool().submit(shares_part)
     pr = price_part()
     try:
         prof = f_prof.result(timeout=max(0.8, PROFILE_WAIT - (time.monotonic() - t0)))
@@ -486,19 +510,15 @@ def load_market(ticker: str) -> dict:
     cap = prof.get("_cap")
     if cap and cap > 0 and (prof.get("_cap_ccy") in (None, pr.get("price_currency"))):
         out["market_cap"] = float(cap)
-    elif pr.get("_tk") is not None and pr.get("price"):
-        try:  # market cap needs a separate share-count lookup; keep the price even if that part fails
-            sh = _yahoo_shares(pr["_tk"])
+    elif pr.get("price"):
+        try:  # market cap needs the share count (fetched alongside the price); keep the price if that part fails
+            sh = f_sh.result(timeout=8)
             if sh:
                 out["market_cap"] = sh * pr["price"] * _PENCE.get(pr.get("price_currency"), 1)
         except Exception:
             pass
-    if not out.get("name"):
-        try:
-            meta = yf.Ticker(ticker).get_history_metadata()
-            out["name"] = meta.get("longName") or meta.get("shortName")
-        except Exception:
-            pass
+    if not out.get("name") and pr.get("_name"):
+        out["name"] = pr["_name"]  # from the same chart response as the price, not a second request
     out["treasury_10y"] = treasury_10y()
     pc, fc = out.get("price_currency"), out.get("fin_currency")
     if pc and fc and pc != fc:
@@ -775,7 +795,7 @@ def _daily_closes(symbol: str) -> pd.Series | None:
     return c[~c.index.duplicated(keep="last")]
 
 
-@st.cache_data(ttl=3600, max_entries=200, show_spinner=False)
+@st.cache_data(ttl=21600, max_entries=500, show_spinner=False)  # as long as the statements it is built from
 def audit_cached(ticker: str, source: str, latest: str, n_years: int, years: int, basis: str, has_backup: bool,
                  version: str, code: float, _inc, _bal, _cf, _backup, _alts) -> pd.DataFrame:
     """The audit (owner earnings, accruals, the cross-check against the filings) for one company and setting.
@@ -921,7 +941,12 @@ def peer_summary(t: str, src: str, ua: str, years: int, basis: str, th: tuple,
                     backup, alts = (sd["inc"], sd["bal"], sd["cf"]), sd.get("alts")
             except Exception:
                 pass
-        pm = fx.audit(d["inc"], d["bal"], d["cf"], years=years, capex_basis=basis, backup=backup, backup_alts=alts)
+        # Through the report's own cache, with the same key a report with default settings uses, so the
+        # leaderboard's background run leaves each company's audit ready and its report skips the 0.4s of number
+        # crunching
+        pm = audit_cached(t, d.get("source") or "", str(list(d["inc"].columns[:1])), len(d["inc"].columns), years,
+                          basis, backup is not None, version, getattr(fx, "_FILE_MTIME", 0.0),
+                          d["inc"], d["bal"], d["cf"], backup, alts)
     except Exception as e:
         return {"ticker": t, "error": str(e)[:160]}
     fc, prof = resolve_currency(t, mk, ua, pm["revenue"] if "revenue" in pm.columns else None)
@@ -1198,7 +1223,7 @@ def scale_for(values) -> tuple[float, str]:
 def style(fig: go.Figure, title: str, ytitle: str = "", pct: bool = False, h: int = 400) -> go.Figure:
     fig.update_layout(
         title=dict(text=title, x=0.02, font=dict(size=15, color="#0F172A", family=FONT)),
-        template="plotly_white", height=h, font=dict(size=13, family=FONT, color="#334155"),
+        height=h, font=dict(size=13, family=FONT, color="#334155"),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
         margin=dict(l=16, r=18, t=52, b=10), barcornerradius=4,
         legend=dict(orientation="h", yanchor="top", y=-0.12, xanchor="left", x=0, font=dict(size=12)),
@@ -1264,7 +1289,7 @@ def leaderboard_map(rows: list[dict], group_of: dict, short: dict) -> go.Figure:
         textfont=dict(family=FONT, size=15, color=["#334155" if i.startswith("g:") else "#FFFFFF" for i in ids]),
         hovertext=hover, hoverinfo="text",
         pathbar=dict(visible=False), tiling=dict(packing="squarify"), root=dict(color="rgba(0,0,0,0)")))
-    fig.update_layout(height=560 if len(rows) <= 60 else 760, margin=dict(l=0, r=0, t=6, b=0),
+    fig.update_layout(template="plotly", height=560 if len(rows) <= 60 else 760, margin=dict(l=0, r=0, t=6, b=0),
                       paper_bgcolor="rgba(0,0,0,0)", font=dict(family=FONT, size=13, color="#334155"),
                       uniformtext=dict(minsize=9, mode="hide"),  # tiny tiles drop their label instead of a smudge
                       hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="#CBD5E1", font=dict(family=FONT, color="#0F172A")))
@@ -1289,7 +1314,8 @@ def score_web(q: dict) -> go.Figure:
         customdata=[f"{p_['points']:.1f} of {p_['max']:.1f} points" for p_ in parts + parts[:1]],
         hovertemplate="<b>%{theta}</b><br>%{customdata}<extra></extra>"))
     fig.update_layout(
-        height=300, margin=dict(l=84, r=84, t=24, b=24), showlegend=False, paper_bgcolor="rgba(0,0,0,0)",
+        template="plotly", height=300, margin=dict(l=84, r=84, t=24, b=24), showlegend=False,
+        paper_bgcolor="rgba(0,0,0,0)",
         font=dict(size=12, family=FONT, color="#334155"),
         hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="#CBD5E1", font=dict(family=FONT, color="#0F172A")),
         polar=dict(bgcolor="rgba(0,0,0,0)",
@@ -2282,7 +2308,7 @@ def portfolio_page(entries: list[str]) -> None:
         st.download_button("Save as a one-page PDF", lambda: pdfsummary.portfolio_pager(_pf_pdf_data),
                            file_name="portfolio-check.pdf", mime="application/pdf", icon=":material/picture_as_pdf:",
                            key="pf_pdf", on_click="ignore", type="primary")
-        st.download_button("Download as a spreadsheet (CSV)", _pf_csv(rows, wts if weighted else None),
+        st.download_button("Download as a spreadsheet (CSV)", lambda r_=rows, w_=(wts if weighted else None): _pf_csv(r_, w_),
                            file_name="portfolio-check.csv",
                            mime="text/csv", icon=":material/download:", key="pf_csv", on_click="ignore")
     with c2:
@@ -2535,7 +2561,8 @@ if not ss["ticker"]:
             note += f" Left out as not a fit for these tests: {', '.join(not_fit)}."
         show(f"<div class='note'>{html.escape(note)}</div>")
         if complete:  # the whole table as a spreadsheet, built once per scoring run
-            st.download_button(f"Download all {len(ok_rows)} as a spreadsheet (CSV)", _lb_csv(ok_rows, scored),
+            st.download_button(f"Download all {len(ok_rows)} as a spreadsheet (CSV)",
+                               lambda r_=ok_rows, s_=scored: _lb_csv(r_, s_),
                                file_name=f"cash-backed-leaderboard-{pd.Timestamp(scored, unit='s'):%Y-%m-%d}.csv",
                                mime="text/csv", icon=":material/download:", key="lb_csv", on_click="ignore")
 
@@ -2570,7 +2597,8 @@ _sd = None
 # Fire every independent request at once; the code below picks the answers up from the cache as it needs them.
 _f_kind = _bg(instrument_type, ticker)  # first: a fund or index has no statements, so find out before waiting on them
 _f_sec = _bg(load_sec_frames, ticker, sec_ua, fx.SEC_FACTS_VERSION) if cfg["src_key"] != "SEC" else None
-for _fn, _args in ((load_financials, (ticker, cfg["src_key"], sec_ua, fx.SEC_FACTS_VERSION)), (load_market, (ticker,)),
+_f_fin = _bg(load_financials, ticker, cfg["src_key"], sec_ua, fx.SEC_FACTS_VERSION)
+for _fn, _args in ((load_market, (ticker,)),
                    (load_filing_events, (ticker, sec_ua)), (load_insiders, (ticker,)), (load_profile, (ticker, sec_ua)),
                    (logo_url, (ticker,)), (logo_light, (ticker,)), (live_quote, (ticker, refresh_key())),
                    (load_closes, (ticker,)), (load_bench, ())):
@@ -2589,8 +2617,14 @@ if _other:
     st.stop()
 
 load_error = None
+# Whichever answers first: cached statements (most reports) go straight on without waiting for the instrument
+# type; a fund's statement requests take seconds of retries, so its type arrives first and skips them
+_kind0 = None
 try:
-    _kind0 = _f_kind.result(timeout=1.5)
+    _done, _ = futures_wait([_f_fin, _f_kind], timeout=1.5, return_when=FIRST_COMPLETED)
+    if not (_f_fin in _done and not isinstance(_f_fin.result(), Exception)):
+        _r = _f_kind.result(timeout=1.5)
+        _kind0 = _r if isinstance(_r, str) else None
 except Exception:
     _kind0 = None
 try:
@@ -3633,14 +3667,15 @@ with tab_s:
                      "story (9:16).</div>")
                 b1, b2 = st.columns(2)
                 with b1:
-                    st.download_button("For a post (4:5)", card_png, file_name=f"{ticker}_score_card.png",
+                    st.download_button("For a post (4:5)", lambda b=card_png: b, file_name=f"{ticker}_score_card.png",
                                        mime="image/png", icon=":material/image:", key="card_dl_scores",
-                                       width="stretch")
+                                       width="stretch", on_click="ignore")
                 with b2:
                     if story_png:
-                        st.download_button("For a story (9:16)", story_png, file_name=f"{ticker}_score_story.png",
+                        st.download_button("For a story (9:16)", lambda b=story_png: b,
+                                           file_name=f"{ticker}_score_story.png",
                                            mime="image/png", icon=":material/smartphone:", key="story_dl_scores",
-                                           width="stretch")
+                                           width="stretch", on_click="ignore")
                 st.caption("Or share the link to this report (copy button on the right):")
                 st.code(f"{APP_URL}/?ticker={ticker}", language=None)
 
@@ -4007,19 +4042,23 @@ with tab_d:
         st.download_button("One-page summary (.pdf)", _pdf_bytes, file_name=f"{ticker}_forensic_summary.pdf",
                            mime="application/pdf", type="primary", icon=":material/picture_as_pdf:",
                            key="pdf_dl_export", on_click="ignore")
-        st.download_button("Download report (.md)", report, file_name=f"{ticker}_forensic_audit.md",
-                           mime="text/markdown", icon=":material/download:")
-        st.download_button("Download (.txt)", report, file_name=f"{ticker}_forensic_audit.txt", mime="text/plain",
-                           icon=":material/description:")
-        st.download_button("Numbers for Excel (.csv)", fx.metrics_csv(m, currency),
+        # Every file here is handed over when its button is clicked. With the contents passed directly,
+        # the browser fetched all of them (about half a megabyte, mostly the two score pictures) on every report
+        # visit, and each click reran the whole report
+        st.download_button("Download report (.md)", lambda r=report: r, file_name=f"{ticker}_forensic_audit.md",
+                           mime="text/markdown", icon=":material/download:", on_click="ignore")
+        st.download_button("Download (.txt)", lambda r=report: r, file_name=f"{ticker}_forensic_audit.txt",
+                           mime="text/plain", icon=":material/description:", on_click="ignore")
+        st.download_button("Numbers for Excel (.csv)", lambda m_=m, c_=currency: fx.metrics_csv(m_, c_),
                            file_name=f"{ticker}_owner_earnings_{fy[0]}-{fy[-1]}.csv", mime="text/csv",
-                           icon=":material/table_view:")
+                           icon=":material/table_view:", on_click="ignore")
         if card_png:
-            st.download_button("Score card (.png)", card_png, file_name=f"{ticker}_score_card.png", mime="image/png",
-                               icon=":material/image:", key="card_dl_export")
+            st.download_button("Score card (.png)", lambda b=card_png: b, file_name=f"{ticker}_score_card.png",
+                               mime="image/png", icon=":material/image:", key="card_dl_export", on_click="ignore")
         if story_png:
-            st.download_button("Story card (.png)", story_png, file_name=f"{ticker}_score_story.png",
-                               mime="image/png", icon=":material/smartphone:", key="story_dl_export")
+            st.download_button("Story card (.png)", lambda b=story_png: b, file_name=f"{ticker}_score_story.png",
+                               mime="image/png", icon=":material/smartphone:", key="story_dl_export",
+                               on_click="ignore")
     if not memo_state:
         show(f"<div class='note'>Run the {form_hint} analysis first if you want the filing review in the export.</div>")
     with st.container(border=True, key="report"):
