@@ -572,5 +572,19 @@ ok(not at.exception and at.session_state["ticker"] == "COST", "?ticker=costco op
 at = AppTest.from_file(H, default_timeout=120); at.query_params["ticker"] = "SPY"; at.run()
 ok(not at.exception and any("is an ETF, not a company" in w.value for w in at.warning), "a fund gets its explanation")
 
+# Visitors' reports draw a tab the first time it's opened: only Owner earnings on arrival, placeholders elsewhere
+os.environ["FA_EAGER_TABS"] = "0"
+at = fresh("COST")
+_caps = " ".join(c.value for c in at.caption)
+ok(not at.exception and _caps.count("Loading this section") == 5 and "Beneish M-Score" not in text(at)
+   and "Reported profit" not in _caps, "only the first report tab is drawn on arrival; the other five wait")
+ok(at.session_state["_tabs_opened"][1] == {0}, "the first tab is recorded as opened")
+at.session_state["_tabs_opened"] = ("COST", {0, 2})  # as after a click on Scores & filings
+at.run()
+ok(not at.exception and "Beneish M-Score" in text(at)
+   and " ".join(c.value for c in at.caption).count("Loading this section") == 4,
+   "an opened tab is drawn on the next run and the rest still wait")
+os.environ["FA_EAGER_TABS"] = "1"
+
 print(f"\n{len(FAILS)} failed" if FAILS else "\nall checks passed")
 sys.exit(1 if FAILS else 0)

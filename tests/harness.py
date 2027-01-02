@@ -1,5 +1,6 @@
 """Runs app.py with fake Yahoo, SEC and Anthropic clients, so the tests need no network or keys."""
 import os, sys, types, runpy, contextlib, tempfile
+os.environ.setdefault("FA_EAGER_TABS", "1")  # every report tab in one run (visitors get them on first open)
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, ROOT]
