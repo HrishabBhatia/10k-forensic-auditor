@@ -1042,6 +1042,23 @@ _yx = pd.concat([yc2, yc2.iloc[[-1]].set_axis([yc2.index[-1] + pd.Timedelta(days
 _fb, _ = fx.reconcile(_yx, sc2.assign(shares=[1.04e9, 1.03e9, 1.02e9]))
 ok(abs(_fb["shares"].iloc[-1] - 1.015e9) < 1e7, f"an uncovered year gets the same split factor ({list(_fb['shares'])})")
 
+# Mixed history: real counts in older years, millions in recent ones (McDonald's from 2021)
+_mx = _facts({**_base, "NetIncomeLoss": {2022: 7.5e9, 2023: 6.2e9, 2024: 8.5e9, 2025: 8.2e9, 2026: 8.6e9},
+              "Revenues": {2022: 23e9, 2023: 23e9, 2024: 25e9, 2025: 26e9, 2026: 26e9},
+              "NetCashProvidedByUsedInOperatingActivities": {y: 9e9 for y in range(2022, 2027)}})
+_g = _mx["facts"]["us-gaap"]
+_g["WeightedAverageNumberOfDilutedSharesOutstanding"] = {"units": {"shares": [
+    {"start": f"{y - 1}-01-01", "end": f"{y - 1}-12-31", "val": v, "form": "10-K", "fy": y, "fp": "FY",
+     "filed": f"{y}-02-20", "accn": f"0000-{y}"} for y, v in {2022: 750_100_000, 2023: 741.3, 2024: 732.3,
+                                                             2025: 721.9, 2026: 716.4}.items()]}}
+_g["EarningsPerShareDiluted"] = {"units": {"USD/shares": [
+    {"start": f"{y - 1}-01-01", "end": f"{y - 1}-12-31", "val": v, "form": "10-K", "fy": y, "fp": "FY",
+     "filed": f"{y}-02-20", "accn": f"0000-{y}"} for y, v in {2022: 10.0, 2023: 8.33, 2024: 11.56,
+                                                             2025: 11.39, 2026: 11.95}.items()]}}
+_mi, _mb, _mc = fx.statements_from_companyfacts(_mx)
+_msh = [float(v) for v in pd.to_numeric(_mi.loc[[i for i in _mi.index if "hare" in i][0]], errors="coerce").dropna()]
+ok(all(7e8 < v < 8e8 for v in _msh), f"a share count that switches to millions partway is scaled year by year ({_msh})")
+
 # No EPS: the year-end shares outstanding show the count is in thousands (Vale)
 _vf = _facts({**_base, "NetIncomeLoss": {2024: 8e9, 2025: 9e9, 2026: 10e9}})
 _g = _vf["facts"]["us-gaap"]
@@ -1061,6 +1078,12 @@ ok(list(_f8["receivables"]) == [0.96e9, 1.07e9, 0.84e9] and any(x["item"] == "re
    "receivables inflated by customer funds take the filing's trade receivables")
 _f9, _ = fx.reconcile(_rc.assign(receivables=[1.5e9, 1.6e9, 1.7e9]), sc2.assign(receivables=[1.0e9, 1.1e9, 1.2e9]))
 ok(list(_f9["receivables"]) == [1.5e9, 1.6e9, 1.7e9], "an ordinary definition gap in receivables is left alone")
+_fc, _ = fx.reconcile(_rc.assign(receivables=[17.9e9, 18.8e9, 18.9e9]), sc2.assign(receivables=[8.9e9, 9.3e9, 9.3e9]))
+ok(list(_fc["receivables"]) == [8.9e9, 9.3e9, 9.3e9], "a finance arm's loans (Caterpillar, 2x trade receivables) are dropped")
+_fv, _ = fx.reconcile(_rc.assign(receivables=[11.7e9, 15.6e9, 14.6e9]), sc2.assign(receivables=[27.3e9, 35.2e9, 36.5e9]))
+ok(list(_fv["receivables"]) == [27.3e9, 35.2e9, 36.5e9], "a receivables line Yahoo splits (CVS) takes the filing's total")
+_fd, _ = fx.reconcile(_rc.assign(receivables=[4.4e9, 4.1e9, 4.6e9]), sc2.assign(receivables=[3.1e9, 3.0e9, 1.9e9]))
+ok(list(_fd["receivables"]) == [4.4e9, 4.1e9, 4.6e9], "a gap that swings from year to year (a filing tag change) is left alone")
 # Revenue is compared but never replaced
 _f10, _r10 = fx.reconcile(yc2.assign(revenue=[20e9, 20.3e9, 20.2e9]), sc2.assign(revenue=[27.9e9, 28.3e9, 28.0e9]))
 ok(list(_f10["revenue"]) == [20e9, 20.3e9, 20.2e9] and not any(x["item"] == "revenue" for x in _r10["corrected"]),
