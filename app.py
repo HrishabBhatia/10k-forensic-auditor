@@ -1263,7 +1263,7 @@ def style(fig: go.Figure, title: str, ytitle: str = "", pct: bool = False, h: in
     return fig
 
 
-def metrics_grid(df: pd.DataFrame, highlight: tuple = ("Owner earnings",)) -> None:
+def metrics_grid(df: pd.DataFrame, highlight: tuple = ("= ",)) -> None:
     """A year-by-year numbers table as plain HTML. st.dataframe's grid made the browser fetch and start a 1.5 MB
     library (plus Arrow) for a table of a dozen rows; this draws instantly and reads the same."""
     head = "".join(f"<th>{html.escape(str(c))}</th>" for c in df.columns)
