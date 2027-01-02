@@ -607,7 +607,6 @@ def logo_light(ticker: str) -> bool:
     return ui.is_light_logo(png) if png else False
 
 
-@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=300)
 def _card_or_empty(args: tuple) -> bytes:
     try:
         return score_cards(*args)[0] or b""
@@ -615,6 +614,7 @@ def _card_or_empty(args: tuple) -> bytes:
         return b""
 
 
+@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=300)
 def score_cards(company: str, ticker: str, subtitle: str, score: float, band: str, head: str, level: str,
                 stats: tuple, rank_line: str | None, asof: str) -> tuple[bytes, bytes]:
     """The shareable score cards (see sharecard.py), drawn once: (1080 x 1350 post, 1080 x 1920 story)."""
