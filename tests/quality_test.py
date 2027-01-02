@@ -286,6 +286,17 @@ nosga = fm.drop(columns=["sga"])
 ms2 = fx.beneish_m(nosga)
 ok(ms2 is not None and ms2["imputed"] == ["SGAI"] and ms2["parts"]["SGAI"] == 1.0, "missing SG&A is set to neutral and listed")
 ok(fx.beneish_m(fm.drop(columns=["receivables"])) is None, "no receivables -> no M-Score (a core input)")
+_fm9 = fm.copy()
+_fm9.iloc[-1, _fm9.columns.get_loc("gross_profit")] = _fm9["revenue"].iloc[-1] * (_fm9["gross_profit"].iloc[-2]
+                                                                                  / _fm9["revenue"].iloc[-2]) / 9.3
+_ms9 = fx.beneish_m(_fm9)
+ok(_ms9 is not None and _ms9["parts"]["GMI"] == 3.0 and abs(_ms9["capped"]["GMI"] - 9.3) < 0.01
+   and abs(_ms9["score"] - (ms["score"] + 0.528 * (3.0 - ms["parts"]["GMI"]))) < 1e-9,
+   "an index far outside the model's range (Ford's gross margin index 9.3) counts as 3, raw value kept")
+_fm10 = fm.copy()
+_fm10.iloc[-1, _fm10.columns.get_loc("gross_profit")] = -1e9
+ok(fx.beneish_m(_fm10)["parts"]["GMI"] == 3.0, "a gross margin turning negative counts as the worst case, not an improvement")
+ok(not ms["capped"], "ordinary indices are not capped")
 zs = fx.altman_z(fm, 430e9)
 hand_z = 1.2 * (38 - 35) / 77 + 1.4 * 20 / 77 + 3.3 * 10.6 / 77 + 0.6 * 430 / 52 + 1.0 * 275 / 77
 ok(zs is not None and abs(zs["score"] - hand_z) < 1e-9 and zs["zone"] == "green", f"Altman Z matches by hand ({hand_z:.3f})")
