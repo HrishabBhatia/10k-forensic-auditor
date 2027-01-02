@@ -572,6 +572,14 @@ ok(not at.exception and at.session_state["ticker"] == "COST", "?ticker=costco op
 at = AppTest.from_file(H, default_timeout=120); at.query_params["ticker"] = "SPY"; at.run()
 ok(not at.exception and any("is an ETF, not a company" in w.value for w in at.warning), "a fund gets its explanation")
 
+# The slow drawing and download helpers keep their caches (an edit once slid a helper between score_cards and its
+# decorator, so every report drew the two score pictures twice)
+import ast as _ast
+_tree = _ast.parse(open(os.path.join(os.path.dirname(HERE), "app.py")).read())
+_dec = {f.name: [_ast.unparse(d) for d in f.decorator_list] for f in _tree.body if isinstance(f, _ast.FunctionDef)}
+for _fn in ("score_cards", "logo_png", "logo_light", "load_market", "audit_cached", "load_financials", "load_sec_frames"):
+    ok(any("cache" in d for d in _dec.get(_fn, [])), f"{_fn} is cached")
+
 # Visitors' reports draw a tab the first time it's opened: only Owner earnings on arrival, placeholders elsewhere
 os.environ["FA_EAGER_TABS"] = "0"
 at = fresh("COST")
