@@ -358,6 +358,10 @@ table.dcf th, table.scoretbl th {text-align:left; font-weight:650; color:#475467
   padding:8px 10px; font-size:.82rem; text-transform:uppercase; letter-spacing:.02em;}
 table.dcf td, table.scoretbl td {padding:9px 10px; border-bottom:1px solid #F2F4F7; vertical-align:top;}
 table.scoretbl td.num {font-variant-numeric:tabular-nums; white-space:nowrap;}
+.tab-wait {min-height:420px; padding:16px 2px; color:var(--soft); font-size:.9rem; display:flex; gap:10px; align-items:flex-start;}
+.tab-wait .spin {width:14px; height:14px; border-radius:50%; border:2px solid #D0D5DD; border-top-color:#0E66F0;
+  animation:spin .8s linear infinite; flex:none; margin-top:2px;}
+table.mtbl {background:var(--card, #fff);}
 /* Year-by-year numbers: figures right-aligned, the row names stay put while the years scroll sideways on phones */
 [data-testid="stMarkdownContainer"] table.mtbl {display:table; width:100%;}  /* full width; .tblwrap scrolls on phones */
 table.mtbl th:not(:first-child), table.mtbl td.num {text-align:right;}

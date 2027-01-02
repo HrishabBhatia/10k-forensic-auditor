@@ -3543,8 +3543,8 @@ class _LazyTab:
     def __enter__(self):
         if _EAGER_TABS or self.i in _opened[1]:
             return self.tab.__enter__()
-        with self.tab:
-            st.caption("Loading this section…")
+        with self.tab:  # holds the tab's usual height, so the page doesn't jump while the section comes in
+            show("<div class='tab-wait'><span class='spin'></span>Loading this section…</div>")
         raise _SkipTab
 
     def __exit__(self, *exc):
