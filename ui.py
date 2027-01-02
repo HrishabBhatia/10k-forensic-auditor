@@ -358,6 +358,12 @@ table.dcf th, table.scoretbl th {text-align:left; font-weight:650; color:#475467
   padding:8px 10px; font-size:.82rem; text-transform:uppercase; letter-spacing:.02em;}
 table.dcf td, table.scoretbl td {padding:9px 10px; border-bottom:1px solid #F2F4F7; vertical-align:top;}
 table.scoretbl td.num {font-variant-numeric:tabular-nums; white-space:nowrap;}
+/* Year-by-year numbers: figures right-aligned, the row names stay put while the years scroll sideways on phones */
+table.mtbl th:not(:first-child), table.mtbl td.num {text-align:right;}
+table.mtbl td:first-child {color:#344054; white-space:nowrap;}
+table.mtbl td:first-child, table.mtbl th:first-child {position:sticky; left:0; background:var(--card, #fff); z-index:1;}
+table.mtbl tr.hl td {background:#F3F8FF; font-weight:700; color:#0F172A;}
+table.mtbl tbody tr:hover td {background:#F8FAFC;} table.mtbl tbody tr.hl:hover td {background:#EAF3FF;}
 .pill {display:inline-block; padding:2px 9px; border-radius:999px; font-size:.78rem; font-weight:650;}
 .datacheck {display:flex; gap:9px; align-items:baseline; font-size:.86rem; color:var(--soft); line-height:1.5;
   background:var(--card); border:1px solid var(--line); border-radius:10px; padding:9px 13px; margin:2px 0 14px;}

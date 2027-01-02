@@ -20,7 +20,19 @@ import plotly.io as pio
 # The report's charts all use plotly_white. As the default it's applied once when a figure is made; naming it in
 # update_layout made plotly copy and re-check the whole template for every chart, about half of each chart's build
 # time. Charts that used plotly's own default (the treemap and the score radar) now ask for it by name.
-pio.templates.default = "plotly_white"
+# Each chart carries its template to the browser, which merges it in while drawing. plotly_white's full template
+# is 7 KB of styles for two dozen chart types (maps, 3D, contours...); these copies keep only what the app's charts
+# use, so each chart is about 6 KB lighter and quicker to draw, and looks the same.
+def _lean_template(name: str, traces: tuple, drop: tuple):
+    t = pio.templates[name].to_plotly_json()
+    return go.layout.Template(data={k: v for k, v in t["data"].items() if k in traces},
+                              layout={k: v for k, v in t["layout"].items() if k not in drop})
+
+
+_UNUSED_LAYOUT = ("geo", "mapbox", "scene", "ternary", "coloraxis", "colorscale")
+pio.templates["fa_white"] = _lean_template("plotly_white", ("bar", "scatter"), _UNUSED_LAYOUT + ("polar",))
+pio.templates["fa_plotly"] = _lean_template("plotly", ("scatterpolar", "treemap"), _UNUSED_LAYOUT)
+pio.templates.default = "fa_white"
 import requests
 import streamlit as st
 import threading
@@ -1251,6 +1263,18 @@ def style(fig: go.Figure, title: str, ytitle: str = "", pct: bool = False, h: in
     return fig
 
 
+def metrics_grid(df: pd.DataFrame, highlight: tuple = ("Owner earnings",)) -> None:
+    """A year-by-year numbers table as plain HTML. st.dataframe's grid made the browser fetch and start a 1.5 MB
+    library (plus Arrow) for a table of a dozen rows; this draws instantly and reads the same."""
+    head = "".join(f"<th>{html.escape(str(c))}</th>" for c in df.columns)
+    body = "".join(
+        ("<tr class='hl'>" if str(i).startswith(highlight) else "<tr>") + f"<td>{html.escape(str(i))}</td>"
+        + "".join(f"<td class='num'>{html.escape(str(v))}</td>" for v in row) + "</tr>"
+        for i, row in zip(df.index, df.itertuples(index=False)))
+    show(f"<div class='tblwrap'><table class='scoretbl mtbl'><thead><tr><th></th>{head}</tr></thead>"
+         f"<tbody>{body}</tbody></table></div>")
+
+
 def chart(fig: go.Figure):
     st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
 
@@ -1304,7 +1328,7 @@ def leaderboard_map(rows: list[dict], group_of: dict, short: dict) -> go.Figure:
         textfont=dict(family=FONT, size=15, color=["#334155" if i.startswith("g:") else "#FFFFFF" for i in ids]),
         hovertext=hover, hoverinfo="text",
         pathbar=dict(visible=False), tiling=dict(packing="squarify"), root=dict(color="rgba(0,0,0,0)")))
-    fig.update_layout(template="plotly", height=560 if len(rows) <= 60 else 760, margin=dict(l=0, r=0, t=6, b=0),
+    fig.update_layout(template="fa_plotly", height=560 if len(rows) <= 60 else 760, margin=dict(l=0, r=0, t=6, b=0),
                       paper_bgcolor="rgba(0,0,0,0)", font=dict(family=FONT, size=13, color="#334155"),
                       uniformtext=dict(minsize=9, mode="hide"),  # tiny tiles drop their label instead of a smudge
                       hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="#CBD5E1", font=dict(family=FONT, color="#0F172A")))
@@ -1329,7 +1353,7 @@ def score_web(q: dict) -> go.Figure:
         customdata=[f"{p_['points']:.1f} of {p_['max']:.1f} points" for p_ in parts + parts[:1]],
         hovertemplate="<b>%{theta}</b><br>%{customdata}<extra></extra>"))
     fig.update_layout(
-        template="plotly", height=300, margin=dict(l=84, r=84, t=24, b=24), showlegend=False,
+        template="fa_plotly", height=300, margin=dict(l=84, r=84, t=24, b=24), showlegend=False,
         paper_bgcolor="rgba(0,0,0,0)",
         font=dict(size=12, family=FONT, color="#334155"),
         hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="#CBD5E1", font=dict(family=FONT, color="#0F172A")),
@@ -3583,7 +3607,7 @@ with tab_a:
     a_rows = [r for r in fx.TABLE_ROWS if r[1] in
               ("net_income", "da", "da_netted_paid", "capex_used", "wc_investment", "owner_earnings", "ocf", "fcf",
                "sbc", "fcf_after_sbc", "oe_to_ni") or (r[1] == "impairment" and _imp_shown)]
-    st.dataframe(fx.metrics_table(m, cur, a_rows), width="stretch")
+    metrics_grid(fx.metrics_table(m, cur, a_rows))
     show("<div class='note'>Stock-based compensation is already deducted in net income, so owner earnings account for "
          "it. Operating cash flow adds it back, which is why 'FCF after stock comp' is the fairer cash figure for tech "
          "companies.</div>")
@@ -3654,7 +3678,7 @@ with suppress(_SkipTab), _LazyTab(tab_b, 1):
     chart(style(fig, "Working-capital bloat: are receivables or inventory outrunning sales?", pct=True, h=380))
 
     with st.expander("Full metrics table (screen-reader friendly view of every chart)"):
-        st.dataframe(fx.metrics_table(m, cur), width="stretch")
+        metrics_grid(fx.metrics_table(m, cur))
 
 # ---------------------------------------------------------------------------
 # Scores & filings: the workings behind the second-opinion row
