@@ -39,6 +39,7 @@ for _lg in [n for n in logging.root.manager.loggerDict if str(n).startswith("yfi
     logging.getLogger(_lg).setLevel(logging.CRITICAL)  # newer yfinance logs from child loggers with their own level
 import importlib
 import os
+from contextlib import suppress
 import sys
 
 
@@ -260,20 +261,8 @@ HELP = {
 PLOTLY_CONFIG = {"displaylogo": False, "displayModeBar": False}
 
 
-# Plain HTML blocks skip the browser's markdown parser (st.html inserts them as they are); measured on ?render=html
-# before becoming the default. Kept on markdown: inline snippets (markdown inside works there), anything with a blank
-# line (markdown resumes after it), and SVG (st.html's sanitiser drops it: icons, sparklines).
-_BLOCK_HTML = re.compile(r"^<(div|table|section|p|h[1-6]|ul|ol|details|figure|nav|header|footer|article|aside|"
-                         r"blockquote|hr)[\s>/]", re.I)
-_RENDER = st.query_params.get("render", "md")
-
-
 def show(markup: str):
-    m = markup.lstrip()
-    if _RENDER == "html" and _BLOCK_HTML.match(m) and "\n\n" not in m and "<svg" not in m:
-        st.html(m)
-    else:
-        st.markdown(markup, unsafe_allow_html=True)
+    st.markdown(markup, unsafe_allow_html=True)
 
 
 show(ui.CSS)
@@ -619,6 +608,13 @@ def logo_light(ticker: str) -> bool:
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=300)
+def _card_or_empty(args: tuple) -> bytes:
+    try:
+        return score_cards(*args)[0] or b""
+    except Exception:
+        return b""
+
+
 def score_cards(company: str, ticker: str, subtitle: str, score: float, band: str, head: str, level: str,
                 stats: tuple, rank_line: str | None, asof: str) -> tuple[bytes, bytes]:
     """The shareable score cards (see sharecard.py), drawn once: (1080 x 1350 post, 1080 x 1920 story)."""
@@ -1256,8 +1252,6 @@ def style(fig: go.Figure, title: str, ytitle: str = "", pct: bool = False, h: in
 
 
 def chart(fig: go.Figure):
-    if st.query_params.get("charts") == "off":  # timing experiments only: how much of a page's load is charts
-        return
     st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
 
 
@@ -3495,11 +3489,43 @@ sh2.code(f"{APP_URL}/?ticker={ticker}", language=None)
 _mark("scores + valuation")
 _sec("Deep dive")
 
-tab_a, tab_b, tab_s, tab_p, tab_c, tab_d = st.tabs([
+_deep = st.tabs([
     ":material/account_balance_wallet: Owner earnings", ":material/flag: Red flags",
     ":material/fact_check: Scores & filings", ":material/compare_arrows: Compare",
     f":material/plagiarism: {'10-K' if form_hint == 'annual report' else form_hint} analysis", ":material/download: Export",
-])
+], key="deep_tabs", on_change="rerun")
+tab_a, tab_b, tab_s, tab_p, tab_c, tab_d = _deep
+# Tabs are drawn the first time they're opened, then kept. Drawing all six up front cost the browser about a second
+# of work (four charts and some 1,700 page elements nobody had asked to see yet) before the page settled. The first
+# click on a tab waits for one quick rerun; every later switch is instant, since the tab is already there.
+_opened = ss.get("_tabs_opened")
+if not _opened or _opened[0] != ticker:
+    _opened = (ticker, {0})
+_opened[1].update(i for i, t_ in enumerate(_deep) if getattr(t_, "open", False))
+ss["_tabs_opened"] = _opened
+_EAGER_TABS = os.environ.get("FA_EAGER_TABS") == "1"  # the test suite checks every tab in one run
+
+
+class _SkipTab(Exception):
+    pass
+
+
+class _LazyTab:
+    """`with suppress(_SkipTab), _LazyTab(tab, i):` runs the body inside the tab if it has been opened; otherwise it
+    leaves a short placeholder there and skips the body."""
+    def __init__(self, tab, i: int):
+        self.tab, self.i = tab, i
+
+    def __enter__(self):
+        if _EAGER_TABS or self.i in _opened[1]:
+            return self.tab.__enter__()
+        with self.tab:
+            st.caption("Loading this section…")
+        raise _SkipTab
+
+    def __exit__(self, *exc):
+        return self.tab.__exit__(*exc)
+
 
 # ---------------------------------------------------------------------------
 # Module A: Owner earnings
@@ -3587,7 +3613,7 @@ with tab_a:
 # ---------------------------------------------------------------------------
 
 _mark("owner earnings tab")
-with tab_b:
+with suppress(_SkipTab), _LazyTab(tab_b, 1):
     cols = st.columns(2)
     for i, f in enumerate(flags):
         cols[i % 2].markdown(badge(f), unsafe_allow_html=True)
@@ -3637,7 +3663,7 @@ with tab_b:
 
 _mark("red flags tab")
 card_png = story_png = None  # the shareable score cards, made in the Scores tab and offered again under Export
-with tab_s:
+with suppress(_SkipTab), _LazyTab(tab_s, 2):
     show("<div class='lead-in'>Three scoring models from academic research that sites like GuruFocus, "
          "Stockopedia and Stock Rover show side by side, plus the company's filing record with the SEC. Each is a "
          "screen, not a conclusion: a bad score is a reason to read the 10-K closely, not proof of anything.</div>")
@@ -3953,7 +3979,7 @@ def compare_panel():
 
 
 _mark("scores tab")
-with tab_p:
+with suppress(_SkipTab), _LazyTab(tab_p, 3):
     compare_panel()
 
 # ---------------------------------------------------------------------------
@@ -3964,7 +3990,7 @@ filing_key, memo_key = f"filing_{ticker}", f"memo_{ticker}"
 api_key, model = cfg["api_key"], cfg["model"]
 
 _mark("compare tab")
-with tab_c:
+with suppress(_SkipTab), _LazyTab(tab_c, 4):
     show(f"<div class='lead-in'>Pull the company's latest {form_hint} and cross-examine it against the numbers above: "
          "numbers vs narrative, hidden footnote risks, a moat verdict and a management candor score. <b>Free, no "
          "account or API key needed.</b> Works with US 10-Ks and the 20-F annual reports foreign companies file. Every "
@@ -4066,7 +4092,7 @@ with tab_c:
 # Module D: Export
 # ---------------------------------------------------------------------------
 
-with tab_d:
+with suppress(_SkipTab), _LazyTab(tab_d, 5):
     exp = ss.get("export_memo") or {}
     memo_state = exp if exp.get("ticker") == ticker else {}
     report = fx.build_report(ticker, company, m, flags, memo_state.get("text"), memo_state.get("note"),
@@ -4095,8 +4121,10 @@ with tab_d:
         st.download_button("Numbers for Excel (.csv)", lambda m_=m, c_=currency: fx.metrics_csv(m_, c_),
                            file_name=f"{ticker}_owner_earnings_{fy[0]}-{fy[-1]}.csv", mime="text/csv",
                            icon=":material/table_view:", on_click="ignore")
-        if card_png:
-            st.download_button("Score card (.png)", lambda b=card_png: b, file_name=f"{ticker}_score_card.png",
+        if card_png or _card_args:  # drawn in the Scores tab, or here on click if that tab wasn't opened
+            st.download_button("Score card (.png)",
+                               (lambda b=card_png: b) if card_png else (lambda a=_card_args: _card_or_empty(a)),
+                               file_name=f"{ticker}_score_card.png",
                                mime="image/png", icon=":material/image:", key="card_dl_export", on_click="ignore")
         if story_png:
             st.download_button("Story card (.png)", lambda b=story_png: b, file_name=f"{ticker}_score_story.png",
