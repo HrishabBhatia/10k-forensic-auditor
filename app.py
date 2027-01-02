@@ -260,8 +260,20 @@ HELP = {
 PLOTLY_CONFIG = {"displaylogo": False, "displayModeBar": False}
 
 
+# Plain HTML blocks skip the browser's markdown parser (st.html inserts them as they are); measured on ?render=html
+# before becoming the default. Kept on markdown: inline snippets (markdown inside works there), anything with a blank
+# line (markdown resumes after it), and SVG (st.html's sanitiser drops it: icons, sparklines).
+_BLOCK_HTML = re.compile(r"^<(div|table|section|p|h[1-6]|ul|ol|details|figure|nav|header|footer|article|aside|"
+                         r"blockquote|hr)[\s>/]", re.I)
+_RENDER = st.query_params.get("render", "md")
+
+
 def show(markup: str):
-    st.markdown(markup, unsafe_allow_html=True)
+    m = markup.lstrip()
+    if _RENDER == "html" and _BLOCK_HTML.match(m) and "\n\n" not in m and "<svg" not in m:
+        st.html(m)
+    else:
+        st.markdown(markup, unsafe_allow_html=True)
 
 
 show(ui.CSS)
@@ -1244,6 +1256,8 @@ def style(fig: go.Figure, title: str, ytitle: str = "", pct: bool = False, h: in
 
 
 def chart(fig: go.Figure):
+    if st.query_params.get("charts") == "off":  # timing experiments only: how much of a page's load is charts
+        return
     st.plotly_chart(fig, width="stretch", config=PLOTLY_CONFIG)
 
 

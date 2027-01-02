@@ -350,7 +350,7 @@ table.lb td.rk {color:#667085; font-weight:700; width:44px; font-variant-numeric
 .muted {color:#667085; font-size:.86rem;}
 .tblwrap {overflow-x:auto; -webkit-overflow-scrolling:touch;} table.cmp {min-width:980px;}
 /* Markdown tables (the report preview under Export) scroll sideways on phones instead of being cut off */
-[data-testid="stMarkdownContainer"] table {display:block; max-width:100%; overflow-x:auto;}
+[data-testid="stMarkdownContainer"] table, [data-testid="stHtml"] table {display:block; max-width:100%; overflow-x:auto;}
 table.cmp td a {text-decoration:none;}
 ul.events {margin:4px 0 10px 18px; padding:0; font-size:.9rem;} ul.events li {margin:3px 0;}
 table.dcf, table.scoretbl {width:100%; border-collapse:collapse; margin:10px 0 6px; font-size:.92rem;}
