@@ -1353,7 +1353,7 @@ def score_web(q: dict) -> go.Figure:
         customdata=[f"{p_['points']:.1f} of {p_['max']:.1f} points" for p_ in parts + parts[:1]],
         hovertemplate="<b>%{theta}</b><br>%{customdata}<extra></extra>"))
     fig.update_layout(
-        template="fa_plotly", height=300, margin=dict(l=84, r=84, t=24, b=24), showlegend=False,
+        template="fa_plotly", height=300, margin=dict(l=100, r=100, t=24, b=24), showlegend=False,  # room for "Beneish M"
         paper_bgcolor="rgba(0,0,0,0)",
         font=dict(size=12, family=FONT, color="#334155"),
         hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="#CBD5E1", font=dict(family=FONT, color="#0F172A")),
