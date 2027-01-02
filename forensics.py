@@ -2158,6 +2158,9 @@ BENEISH_LABEL = {
 }
 
 
+BENEISH_CAP = 3.0  # the most any one index counts for (see beneish_m)
+
+
 def beneish_m(m: pd.DataFrame, i: int = -1) -> dict | None:
     """Beneish (1999) eight-variable M-Score for year i against the year before. Above -1.78 = likely
     manipulator in Beneish's sample. Indices that can't be computed (no inventory-style margins, no SG&A line)
@@ -2186,9 +2189,19 @@ def beneish_m(m: pd.DataFrame, i: int = -1) -> dict | None:
     imputed = [k for k, x in v.items() if pd.isna(x) or not np.isfinite(x)]
     for k in imputed:
         v[k] = 1.0
+    # Gross margin turning negative gives a negative index, which would read as margins improving: it's the worst case
+    gm_t, gm_p = _r(g(t, "gross_profit"), g(t, "revenue")), _r(g(p, "gross_profit"), g(p, "revenue"))
+    if "GMI" not in imputed and pd.notna(gm_t) and pd.notna(gm_p) and gm_t <= 0 < gm_p:
+        v["GMI"] = BENEISH_CAP
+    # The weights were fitted on trimmed data, so an index far outside that range (Ford's gross margin index of 9.3
+    # after a one-off $19B charge in cost of sales) says more about one bad year than about manipulation. Indices
+    # are held between 0 and 3 so no single one can decide the score; the raw value is kept for display.
+    capped = {k: x for k, x in v.items() if k != "TATA" and k not in imputed and not 0 <= x <= BENEISH_CAP}
+    for k, x in capped.items():
+        v[k] = min(max(x, 0.0), BENEISH_CAP)
     score = -4.84 + sum(BENEISH_W[k] * v[k] for k in BENEISH_W)
     zone = "red" if score > -1.78 else "amber" if score > -2.22 else "green"
-    return {"score": score, "zone": zone, "parts": v, "imputed": imputed, "year": m.index[i],
+    return {"score": score, "zone": zone, "parts": v, "imputed": imputed, "capped": capped, "year": m.index[i],
             "label": {"red": "Likely manipulator zone", "amber": "Grey zone", "green": "Unlikely manipulator"}[zone]}
 
 

@@ -3697,9 +3697,11 @@ with tab_s:
     _mark("scores: card")
     st.markdown("#### Beneish M-Score: was profit dressed up?")
     if mscore:
+        _mc = mscore.get("capped") or {}
         rows = "".join(
             f"<tr><td><b>{k}</b> · {fx.BENEISH_LABEL[k][0]}<br><span class='muted'>{fx.BENEISH_LABEL[k][1]}</span></td>"
-            f"<td class='num'>{v:.3f}{' (no data, set to 1)' if k in mscore['imputed'] else ''}</td>"
+            f"<td class='num'>{v:.3f}{' (no data, set to 1)' if k in mscore['imputed'] else ''}"
+            f"{f' (actual {_mc[k]:.2f}, counted as {v:.0f})' if k in _mc else ''}</td>"
             f"<td class='num'>{fx.BENEISH_W[k]:+.3f}</td><td class='num'>{fx.BENEISH_W[k] * v:+.3f}</td></tr>"
             for k, v in mscore["parts"].items())
         show(f"<p>{fx.fy_label(mscore['year'])} against the year before: <b>{mscore['score']:.2f}</b> "
@@ -3709,6 +3711,11 @@ with tab_s:
              "<div class='tblwrap'><table class='scoretbl'><thead><tr><th>Input</th><th>Value</th><th>Weight</th><th>Adds</th></tr></thead>"
              f"<tbody>{rows}<tr><td><b>Constant</b></td><td></td><td></td><td class='num'>−4.840</td></tr></tbody>"
              "</table></div>")
+        if mscore.get("capped"):
+            show("<div class='note'>" + ", ".join(sorted(mscore["capped"])) + " came out far outside the range "
+                 "Beneish's sample covered, so it counts as " + f"{fx.BENEISH_CAP:.0f}" + " at most. A swing that "
+                 "big usually comes from one unusual year (a large write-down in cost of sales, a big acquisition), "
+                 "which the model wasn't built to read.</div>")
     else:
         show("<div class='note'>Not shown: " + ("Beneish built the model on industrial companies; it doesn't fit a "
              "bank's balance sheet." if financial else "needs at least two years of receivables, sales, total "
