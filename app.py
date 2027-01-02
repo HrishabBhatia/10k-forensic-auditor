@@ -3821,9 +3821,10 @@ with tab_s:
                   "business.")
         if any(x.get("item") == "receivables" for x in data_check.get("corrected") or []):
             _x = next(x for x in data_check["corrected"] if x["item"] == "receivables")
-            _notes += (f" Receivables come from the filing's amounts owed by customers: Yahoo's figure "
-                       f"({fx.fmt_money(_x['main'], cur)}) also counts customer funds or loans, "
-                       f"{_x['main'] / _x['sec']:.0f}× the filing's ({fx.fmt_money(_x['sec'], cur)}).")
+            _notes += (f" Receivables come from the filing's accounts receivable ({fx.fmt_money(_x['sec'], cur)} "
+                       f"in the latest year): Yahoo's figure ({fx.fmt_money(_x['main'], cur)}) "
+                       + ("also counts customer funds or loans, so days-to-collect would mean little."
+                          if _x['main'] > _x['sec'] else "leaves part of the line out.") )
         if any(x.get("item") == "shares" for x in data_check.get("corrected") or []):
             _x = next(x for x in data_check["corrected"] if x["item"] == "shares")
             _notes += (f" The share count also comes from the filing: Yahoo's ({fx.fmt_count(_x['main'])}) was "

@@ -1360,7 +1360,7 @@ WC_SKIP = re.compile(r"Cash|OperatingCapital$|OperatingAssets$|OperatingLiabilit
                      r"Deposits|Securities|Loans|Investments|FinanceReceivable|Derivative", re.I)
 WC_LIAB = re.compile(r"Liabilit|Payable|Accrued|DeferredRevenue|DeferredIncome|CustomerAdvances|Customer.*Deposit|"
                      r"ContractWithCustomerLiability|DueTo|Provision", re.I)
-SEC_FACTS_VERSION = "2027-01-02b"  # bump when the tags or alternates change, so cached SEC data is rebuilt
+SEC_FACTS_VERSION = "2027-01-02c"  # bump when the tags or alternates change, so cached SEC data is rebuilt
 ANNUAL_XBRL_FORMS = ("10-K", "10-K/A", "10-KT", "10-KT/A", "20-F", "20-F/A", "40-F", "40-F/A")
 XBRL_DURATION = {"revenue", "gross_profit", "net_income", "net_income_cont", "net_income_disc", "da", "impairment",
                  "dividends", "buybacks", "issuance", "acquisitions",
@@ -1645,30 +1645,37 @@ def statements_from_companyfacts(facts: dict):
                     if taxonomy == "us-gaap" else
                     ["DilutedEarningsLossPerShare", "BasicEarningsLossPerShare", "BasicAndDilutedEarningsLossPerShare"])
         eps = next((e for t in eps_tags if t in tax and (e := _eps_annual(tax[t], currency)) is not None), None)
-        factor = None
+        # Year by year: McDonald's tagged real counts up to 2020 and millions from 2021 (751.8 for 751.8 million)
+        ni, facs = series["net_income"], {}
         if eps is not None:
-            ni = series["net_income"]
-            ratios = [(ni[d] / sh[d]) / eps[d] for d in sh.dropna().index
-                      if d in ni.index and d in eps.index and pd.notna(ni[d]) and pd.notna(eps[d])
-                      and abs(eps[d]) > 0.05 and abs(ni[d]) > 0]
-            for f in (1e3, 1e6):
-                if len(ratios) >= 2 and all(abs(r / f - 1) <= 0.15 for r in ratios):
-                    factor = f
-        if factor is None:  # no usable EPS (Vale's carries no annual-report values): the shares outstanding at year-end
-            out_tag = "NumberOfSharesOutstanding" if taxonomy != "us-gaap" else "CommonStockSharesOutstanding"
-            pts = {}
-            for x in ((tax.get(out_tag) or {}).get("units") or {}).get("shares", []):
-                if x.get("end") and x.get("val"):
-                    pts[pd.Timestamp(x["end"])] = float(x["val"])
-            ratios = [pts[d] / sh[d] for d in sh.dropna().index if d in pts and sh[d] > 0]
-            for f in (1e3, 1e6):
-                if ratios and all(abs(r / f - 1) <= 0.15 for r in ratios):
-                    factor = f
-        if factor is None and eps is None and rv is not None and len(rv.dropna()) \
-                and sh.dropna().median() < 1e5 and rv.dropna().median() > 1e8:
-            factor = 1e6  # nothing to check against: no real company has under 100,000 shares
-        if factor and 1e6 <= (sh * factor).dropna().median() <= 5e10:
-            series["shares"] = sh * factor
+            for d in sh.dropna().index:
+                if d in ni.index and d in eps.index and pd.notna(ni[d]) and pd.notna(eps[d]) \
+                        and abs(eps[d]) > 0.05 and abs(ni[d]) > 0 and sh[d] > 0:
+                    r = (ni[d] / sh[d]) / eps[d]
+                    facs.update({d: f for f in (1.0, 1e3, 1e6) if abs(r / f - 1) <= 0.15})
+        # No usable EPS for a year (Vale's carries no annual-report values): the shares outstanding at year-end
+        out_tag = "NumberOfSharesOutstanding" if taxonomy != "us-gaap" else "CommonStockSharesOutstanding"
+        pts = {pd.Timestamp(x["end"]): float(x["val"])
+               for x in ((tax.get(out_tag) or {}).get("units") or {}).get("shares", []) if x.get("end") and x.get("val")}
+        for d in sh.dropna().index:
+            if d not in facs and d in pts and sh[d] > 0:
+                r = pts[d] / sh[d]
+                facs.update({d: f for f in (1.0, 1e3, 1e6) if abs(r / f - 1) <= 0.15})
+        known = sorted(facs)
+        scaled = sh.copy()
+        for d in sh.dropna().index:
+            if d in facs:
+                f = facs[d]
+            elif known:  # the nearest checked year's factor, if this year's raw count is on the same scale
+                k = min(known, key=lambda x: abs((x - d).days))
+                f = facs[k] if 1 / 3 <= sh[d] / sh[k] <= 3 else 1.0
+            elif rv is not None and len(rv.dropna()) and sh[d] < 1e5 and rv.dropna().median() > 1e8:
+                f = 1e6  # nothing to check against: no real company has under 100,000 shares
+            else:
+                f = 1.0
+            if f != 1.0 and 1e6 <= sh[d] * f <= 5e10:
+                scaled[d] = sh[d] * f
+        series["shares"] = scaled
 
     def years_sum(parts: list[tuple[pd.Series, float]]) -> pd.Series | None:
         parts = [(p, sign) for p, sign in parts if p is not None]
@@ -2030,13 +2037,17 @@ def reconcile(fin: pd.DataFrame, sec: pd.DataFrame | None, tol: float = SAME_TOL
                     out.at[d, "shares"] = fin.at[d, "shares"] / f
             rep["corrected"].append({"date": max(amap), "item": "shares", "main": pairs[-1][0], "sec": pairs[-1][1],
                                      "gap": pairs[-1][0] / pairs[-1][1] - 1})
-    # Receivables that are several times the filing's trade receivables in every year: Yahoo counts customer funds and
-    # loans (PayPal: $39B against $1B owed by customers for sales; Block, Etsy), which makes days-sales-outstanding
-    # absurd and lets loan growth pass for receivables piling up. The filing's trade line replaces the row.
+    # Receivables far from the filing's accounts receivable, on the same side in every year: Yahoo counts customer
+    # funds and loans (PayPal: $39B against $1B owed by customers for sales) or a captive finance arm's loans (Ford,
+    # GM, Caterpillar: two to four times trade receivables), or splits the line (CVS: $15B against $36B). That makes
+    # days-sales-outstanding meaningless and lets loan growth pass for receivables piling up, so the filing's row
+    # replaces it. A gap that swings from year to year is a tag change in the filing (Duke), and is left alone.
     if same_company and "receivables" in fin.columns and "receivables" in sec.columns:
         rp = [(fin.at[d, "receivables"], sec.at[s, "receivables"]) for d, s in amap.items()]
-        rp = [(a, b) for a, b in rp if pd.notna(a) and pd.notna(b) and b > 0]
-        if len(rp) >= 2 and all(a / b >= 5 for a, b in rp) and \
+        rp = [(a, b) for a, b in rp if pd.notna(a) and pd.notna(b) and b > 0 and a > 0]
+        rr = [a / b for a, b in rp]
+        if len(rp) >= 2 and (all(r >= 1.8 for r in rr) or all(r <= 1 / 1.8 for r in rr)) and \
+                max(rr) / min(rr) <= 1.6 and \
                 all(pd.notna(sec.at[s, "receivables"]) for d, s in amap.items() if pd.notna(fin.at[d, "receivables"])):
             for d, s in amap.items():
                 out.at[d, "receivables"] = sec.at[s, "receivables"]
